@@ -1,0 +1,19 @@
+# 凭证与本机配置
+.env
+*.env.local
+
+# 运行数据（数据库、会话、媒体、日志）
+/data/
+/napcat/
+/claude/
+/logs/
+*.db
+*.db-wal
+*.db-shm
+
+# 构建产物
+/bin/
+/dist/
+
+# 实验的临时输出
+/experiments/**/out/
