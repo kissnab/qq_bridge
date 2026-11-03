@@ -17,3 +17,4 @@
 
 # 实验的临时输出
 /experiments/**/out/
+/experiments/**/*.log
