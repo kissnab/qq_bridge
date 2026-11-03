@@ -1,0 +1,41 @@
+# V0-b 实验用。不是正式部署文件。
+name: v0b
+services:
+  bridge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.bridge
+    env_file: ../../../.env          # 只有 CLAUDE_CODE_OAUTH_TOKEN
+    environment:
+      HTTP_PROXY: http://host.docker.internal:${PROXY_PORT:-10809}
+      HTTPS_PROXY: http://host.docker.internal:${PROXY_PORT:-10809}
+      NO_PROXY: 127.0.0.1,localhost,embedding,napcat
+      EMBED_SECRET: ${EMBED_SECRET:?}
+    extra_hosts:
+      - host.docker.internal:host-gateway   # Linux 上迁移时需要；Docker Desktop 上应与默认解析一致
+    volumes:
+      - ./out/data:/data
+    restart: unless-stopped
+  embedding:
+    image: v0b-bridge
+    command: ["python3", "-I", "/exp/docker/embed_stub.py"]
+    environment:
+      EMBED_SECRET: ${EMBED_SECRET:?}
+    restart: unless-stopped
+  napcat:
+    profiles: [napcat]
+    image: mlikiowa/napcat-docker@sha256:696e9574a0f6fb2f86cbecba8a32048f2a5823117dc9b13c6c02637ad890fa8b
+    environment:
+      NAPCAT_UID: "1000"
+      NAPCAT_GID: "1000"
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      ALL_PROXY: ""
+    ports:
+      - 127.0.0.1:6099:6099          # 扫码页，只绑定回环
+    volumes:
+      - ./out/napcat/config:/app/napcat/config
+      - ./out/napcat/qq:/app/.config/QQ
+    restart: unless-stopped

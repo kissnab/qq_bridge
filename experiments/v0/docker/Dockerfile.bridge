@@ -1,0 +1,14 @@
+# V0-b 实验用的 bridge 容器。不是正式镜像。
+# 构建前由 run.sh 把本机固定版本的 claude 拷到 docker/out/claude。
+FROM python:3.12-slim-bookworm
+RUN useradd -m -u 1000 agent
+COPY docker/out/claude /usr/local/bin/claude
+COPY lib /exp/lib
+COPY docker/*.py /exp/docker/
+ENV CLAUDE_BIN=/usr/local/bin/claude \
+    CLAUDE_CONFIG_DIR=/data/claude \
+    DISABLE_AUTOUPDATER=1 \
+    TZ=Asia/Shanghai
+USER agent
+WORKDIR /data
+CMD ["sleep", "infinity"]

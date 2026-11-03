@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-CLAUDE = os.path.expanduser("~/.local/bin/claude")
+CLAUDE = os.environ.get("CLAUDE_BIN") or os.path.expanduser("~/.local/bin/claude")
 
 
 def main():
