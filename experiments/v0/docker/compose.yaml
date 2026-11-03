@@ -15,6 +15,8 @@ services:
       - host.docker.internal:host-gateway   # Linux 上迁移时需要；Docker Desktop 上应与默认解析一致
     volumes:
       - ./out/data:/data
+    # E07：每 30 秒写一行心跳，事后检查有没有中断
+    command: ["sh", "-c", "while true; do date '+%F %T' >> /data/heartbeat.log; sleep 30; done"]
     restart: unless-stopped
   embedding:
     image: v0b-bridge
