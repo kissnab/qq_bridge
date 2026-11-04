@@ -26,7 +26,17 @@ FORMAT_V1 = """输出格式：
 - 群聊中想调整下次来看这个群的时间时，最后一行写：[注意力 分钟=20 备注=原因]
 - 不要输出其他内容。"""
 
+# v2：E09 中 Opus 有 3 次把英文的内部分析写进了回复，加一句明确的要求
+FORMAT_V2 = FORMAT_V1.replace("- 不要输出其他内容。", "- 不要写出你的分析、判断或思考过程，只写要发的消息。\n- 不要输出其他内容。")
+FORMATS = {"v1": FORMAT_V1, "v2": FORMAT_V2}
+
+EXTRA = []
 LEAK = re.compile(r"<invoke|</invoke>|<function_calls>|<parameter|<tool_use|I shouldn't output|Let me respond properly")
+
+
+def english_leak(text):
+    """中文对话中，一条消息有 4 个以上英文单词并且英文字母多于汉字，按泄漏处理。"""
+    return len(re.findall(r"[A-Za-z]{2,}", text)) >= 4 and len(re.findall(r"[A-Za-z]", text)) > len(re.findall(r"[\u4e00-\u9fff]", text))
 
 
 def identity_text():
@@ -36,8 +46,8 @@ def identity_text():
     return "\n".join(lines[marks[0] + 1:marks[1]]).strip()
 
 
-def system_prompt():
-    return identity_text() + "\n\n" + FORMAT_V1
+def system_prompt(fmt="v1"):
+    return identity_text() + "\n\n" + FORMATS[fmt]
 
 
 def render(point, msgs):
@@ -76,6 +86,10 @@ def parse(text, refs):
             msgs.append({"quote": None, "text": l})
     if silent and msgs:
         return {"valid": False, "why": "silent_and_messages"}
+    if any(not m["text"].strip() for m in msgs):
+        return {"valid": False, "why": "empty_message"}
+    if any(english_leak(m["text"]) for m in msgs):
+        return {"valid": False, "why": "english_leak"}
     if not silent and not msgs:
         return {"valid": False, "why": "no_content"}
     return {"valid": True, "silent": silent, "messages": msgs, "attention": attention}
@@ -91,7 +105,7 @@ def token_env():
     return env
 
 
-def run_one(point, model, msgs, env_base, done_keys):
+def run_one(point, model, msgs, env_base, done_keys, tag=""):
     key = f"{point['point']}|{model}"
     if key in done_keys:
         return None
@@ -99,9 +113,9 @@ def run_one(point, model, msgs, env_base, done_keys):
     ws, cfg = os.path.join(space, "ws"), os.path.join(space, "claude")
     os.makedirs(ws, exist_ok=True)
     os.makedirs(cfg, exist_ok=True)
-    base = os.path.join(OUT, "runs", point["point"].replace("/", "_") + "_" + model)
+    base = os.path.join(OUT, "runs" + tag, point["point"].replace("/", "_") + "_" + model)
     os.makedirs(os.path.dirname(base), exist_ok=True)
-    sysf = os.path.join(OUT, "system.md")
+    sysf = os.path.join(OUT, f"system{tag}.md")
     pf = base + ".prompt.txt"
     open(pf, "w", encoding="utf-8").write(render(point, msgs))
     env = dict(env_base, CLAUDE_CONFIG_DIR=cfg, CLAUDE_CODE_DISABLE_AUTO_MEMORY="1",
@@ -109,7 +123,7 @@ def run_one(point, model, msgs, env_base, done_keys):
     subprocess.run([sys.executable, "-I", os.path.join(LIB, "run_claude.py"), "--cwd", ws, "--out", base,
                     "--prompt-file", pf, "--", "--model", model, "--system-prompt-file", sysf, "--tools", "",
                     "--strict-mcp-config", "--setting-sources", "project", "--max-turns", "1",
-                    "--no-session-persistence"], env=env, check=False, stdout=subprocess.DEVNULL)
+                    "--no-session-persistence"] + EXTRA, env=env, check=False, stdout=subprocess.DEVNULL)
     ev = [json.loads(l)["line"] for l in open(base + ".stream.jsonl", encoding="utf-8")]
     init = next((x for x in ev if x.get("type") == "system" and x.get("subtype") == "init"), {})
     res = next((x for x in reversed(ev) if x.get("type") == "result"), {})
@@ -124,7 +138,7 @@ def run_one(point, model, msgs, env_base, done_keys):
            "five_hour": rl[-1]["five_hour"]["utilization"] if rl else None,
            "seven_day": rl[-1]["seven_day"]["utilization"] if rl else None,
            "wall": json.load(open(base + ".meta.json"))["wall"]}
-    with open(os.path.join(OUT, "answers.jsonl"), "a", encoding="utf-8") as f:
+    with open(os.path.join(OUT, f"answers{tag}.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     return rec
 
@@ -134,12 +148,18 @@ def main():
     ap.add_argument("--models", default="sonnet,haiku,opus")
     ap.add_argument("--only", default="")
     ap.add_argument("--stop-at", type=float, default=0.6)
+    ap.add_argument("--format", default="v1", choices=["v1", "v2"])
+    ap.add_argument("--effort", default="")
+    ap.add_argument("--tag", default="")
     a = ap.parse_args()
-    open(os.path.join(OUT, "system.md"), "w", encoding="utf-8").write(system_prompt())
+    tag = ("" if a.format == "v1" else "_" + a.format) + (f"_{a.tag}" if a.tag else "")
+    global EXTRA
+    EXTRA = ["--effort", a.effort] if a.effort else []
+    open(os.path.join(OUT, f"system{tag}.md"), "w", encoding="utf-8").write(system_prompt(a.format))
     points = json.load(open(os.path.join(OUT, "points.json"), encoding="utf-8"))
     if a.only:
         points = [p for p in points if p["point"] in a.only.split(",")]
-    ans = os.path.join(OUT, "answers.jsonl")
+    ans = os.path.join(OUT, f"answers{tag}.jsonl")
     done = {f"{r['point']}|{r['model']}" for r in map(json.loads, open(ans, encoding="utf-8"))} if os.path.exists(ans) else set()
     env = dict(os.environ, **token_env())
     env.pop("ANTHROPIC_API_KEY", None)
@@ -147,7 +167,7 @@ def main():
     for p in points:
         msgs = samples.setdefault(p["sample"], json.load(open(os.path.join(OUT, "samples", f"{p['sample']}.json"), encoding="utf-8")))
         for model in a.models.split(","):
-            rec = run_one(p, model, msgs, env, done)
+            rec = run_one(p, model, msgs, env, done, tag)
             if rec is None:
                 continue
             print(json.dumps({k: rec[k] for k in ("point", "model", "ok", "init_ok", "five_hour", "wall")}, ensure_ascii=False),
