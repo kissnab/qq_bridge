@@ -93,6 +93,7 @@ class Bot:
     def __init__(self):
         self.ws = WS("napcat", 3001, TOKEN, timeout=None)
         self.lock = threading.Lock()          # 发送和动作调用共用一个连接
+        self.echo = 0
         self.self_id = self.call("get_login_info")["data"]["user_id"]
         self.history = []                      # (ref, message_id, user_id, nick, text, time)
         self.last_spoke = 0
@@ -101,7 +102,6 @@ class Bot:
         self.q = queue.Queue()
         self.pending_echo = {}
         self.seq = 0
-        self.echo = 0
 
     def call(self, action, params=None):
         with self.lock:
