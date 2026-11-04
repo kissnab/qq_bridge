@@ -32,6 +32,8 @@ def allowed(ev, allow):
     if ev.get("group_id") is not None:
         return ev["group_id"] in allow.get("groups", [])
     uid = ev.get("target_id") if ev.get("post_type") == "message_sent" else ev.get("user_id")
+    if ev.get("post_type") == "notice":  # 私聊撤回、私聊戳一戳等没有 message_type
+        return uid in allow.get("users", []) or ev.get("sender_id") in allow.get("users", [])
     return ev.get("message_type") == "private" and uid in allow.get("users", [])
 
 
