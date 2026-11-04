@@ -76,8 +76,8 @@ Windows 主机
 | 情况 | 谁负责恢复 |
 | --- | --- |
 | 容器进程退出 | Docker 重启策略 |
-| Docker 引擎停止或 WSL 退出 | Docker Desktop 重新拉起（重启引擎已实测通过；无人打开 WSL 时是否恢复，待实测）；拉不起来时由维护者重启 Docker Desktop |
-| 存放数据的 WSL 发行版空闲关闭 | 预期 Docker Desktop 的 WSL 集成会保持它运行 [待实测]；不成立时再加 Windows 计划任务 |
+| Docker 引擎停止或 WSL 退出 | Docker Desktop 重新拉起（V0 E07 实测通过）；拉不起来时由维护者重启 Docker Desktop |
+| 存放数据的 WSL 发行版空闲关闭 | Docker Desktop 的 WSL 集成会启动并保持它运行（V0 E07：重启后无人操作 96 分钟，心跳连续）；不需要 Windows 计划任务 |
 | Windows 重启 | 维护者登录后 Docker Desktop 自动启动，容器随之拉起；未登录期间她离线，这是维护者确认接受的取舍（2026-11-03） |
 
 状态文件带更新时间。程序完全停止后它不会再更新，维护者据此识别“状态已过期”，不需要外部监控服务。
