@@ -79,4 +79,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    while True:  # NapCat 掉线或重启后自动重连
+        try:
+            main()
+        except (ConnectionError, OSError) as e:
+            print("disconnected:", type(e).__name__, e, flush=True)
+            time.sleep(10)
