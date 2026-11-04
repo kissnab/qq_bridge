@@ -30,6 +30,7 @@ services:
     environment:
       NAPCAT_UID: "1000"
       NAPCAT_GID: "1000"
+      ACCOUNT: "${NAPCAT_ACCOUNT:-}"   # 填了就用保存的登录状态快速登录
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
       http_proxy: ""
