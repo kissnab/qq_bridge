@@ -214,3 +214,9 @@ func (db *DB) SentSince(ctx context.Context, since time.Time) ([]Outbox, error) 
 	}
 	return out, rows.Err()
 }
+
+// CountOutbox 统计某些状态的待发消息数。
+func (db *DB) CountOutbox(ctx context.Context, states ...OutState) (int, error) {
+	outs, err := db.OutboxByState(ctx, states...)
+	return len(outs), err
+}

@@ -201,11 +201,17 @@ func (c *Client) session(ctx context.Context) (wasOnline bool, end State, reason
 	lastFrame.Store(time.Now().UnixMilli())
 	heartbeat.Store(int64(c.opt.DefaultHeartbeat / time.Millisecond))
 	readErr := make(chan error, 1)
+	// 认证完成前连接断开时，立即结束认证请求，不等超时
+	actx, acancel := context.WithTimeout(sctx, c.opt.AuthTimeout)
+	defer acancel()
 
 	go func() {
 		for {
 			_, b, err := conn.Read(sctx)
 			if err != nil {
+				if !authed.Load() {
+					acancel()
+				}
 				readErr <- err
 				return
 			}
@@ -275,14 +281,16 @@ func (c *Client) session(ctx context.Context) (wasOnline bool, end State, reason
 	}()
 
 	// 认证：看连接后第一条响应，不看握手（E08、01 §2.2）
-	actx, acancel := context.WithTimeout(sctx, c.opt.AuthTimeout)
 	resp, err := c.call(actx, "get_login_info", nil, nil)
 	acancel()
-	if err != nil || resp.Retcode == 1403 || authRejected.Load() {
-		if err == nil || errors.Is(err, ErrDisconnected) || errors.Is(err, ErrTimeout) {
-			return false, StateAuthFailed, "认证失败或连接在认证前断开"
+	if resp.Retcode == 1403 || authRejected.Load() {
+		return false, StateAuthFailed, "OneBot 令牌错误（retcode=1403）"
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, StateDisconnected, "stopped"
 		}
-		return false, StateAuthFailed, err.Error()
+		return false, StateDisconnected, "认证完成之前连接断开或超时：" + err.Error()
 	}
 	var info struct {
 		UserID json.Number `json:"user_id"`

@@ -404,3 +404,26 @@ func Bigrams(s string) string {
 	flushWord()
 	return strings.Join(out, " ")
 }
+
+// CountMessagesSince 统计某个时间之后收到的消息数（运行状态用，只有数字）。fromSelf 为 nil 时不区分。
+func (db *DB) CountMessagesSince(ctx context.Context, since time.Time, fromSelf *bool) (int, error) {
+	q := `SELECT COUNT(*) FROM messages WHERE received_at>=? AND kind='chat'`
+	args := []any{core.Millis(since)}
+	if fromSelf != nil {
+		q += ` AND from_self=?`
+		args = append(args, b2i(*fromSelf))
+	}
+	var n int
+	err := db.r.QueryRowContext(ctx, q, args...).Scan(&n)
+	return n, err
+}
+
+// RecentDecisions 返回某个对象最近的决定（追溯用）。
+func (db *DB) RecentDecisions(ctx context.Context, subjectType, subjectID string, limit int) ([]Decision, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT dec_id,at,module,subject_type,subject_id,outcome,reason_code,refs_json,detail_json
+		FROM decisions WHERE subject_type=? AND subject_id=? ORDER BY at DESC, dec_id DESC LIMIT ?`, subjectType, subjectID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanDecisions(rows)
+}

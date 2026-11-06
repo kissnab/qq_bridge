@@ -559,3 +559,15 @@ func (p *Processor) SetStatus(ctx context.Context, k core.ChatKey, st store.Chat
 		return p.decide(ctx, tx, "chat", string(k), string(st), reason, map[string]any{"from": string(prev), "by": by})
 	})
 }
+
+// SetHooks 在创建之后接上发送模块（两者互相引用）。必须在开始处理事件之前调用。
+func (p *Processor) SetHooks(self SelfHooks, chats ...ChatHooks) {
+	p.d.Self = self
+	p.d.Chats = append(p.d.Chats, chats...)
+}
+
+// SetCommands 接上维护者命令的入口（12）。必须在开始处理事件之前调用。
+func (p *Processor) SetCommands(c CommandSink) { p.d.Commands = c }
+
+// SetAlerts 接上告警（12）。必须在开始处理事件之前调用。
+func (p *Processor) SetAlerts(a AlertSink) { p.d.Alerts = a }

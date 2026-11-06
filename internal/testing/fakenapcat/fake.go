@@ -351,10 +351,14 @@ func (f *Fake) PrivateMessage(user int64, nick string, segs ...map[string]any) m
 }
 
 // Text 构造 text 段。
-func Text(s string) map[string]any { return map[string]any{"type": "text", "data": map[string]any{"text": s}} }
+func Text(s string) map[string]any {
+	return map[string]any{"type": "text", "data": map[string]any{"text": s}}
+}
 
 // At 构造 at 段。
-func At(qq string) map[string]any { return map[string]any{"type": "at", "data": map[string]any{"qq": qq}} }
+func At(qq string) map[string]any {
+	return map[string]any{"type": "at", "data": map[string]any{"qq": qq}}
+}
 
 // Reply 构造 reply 段。
 func Reply(id int64) map[string]any {

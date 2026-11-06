@@ -28,13 +28,21 @@ type recRouter struct {
 	enriched []int64
 }
 
-func (r *recRouter) OnMessage(_ context.Context, s int64) { r.mu.Lock(); r.msgs = append(r.msgs, s); r.mu.Unlock() }
+func (r *recRouter) OnMessage(_ context.Context, s int64) {
+	r.mu.Lock()
+	r.msgs = append(r.msgs, s)
+	r.mu.Unlock()
+}
 func (r *recRouter) OnEnriched(_ context.Context, s int64) {
 	r.mu.Lock()
 	r.enriched = append(r.enriched, s)
 	r.mu.Unlock()
 }
-func (r *recRouter) count() (int, int) { r.mu.Lock(); defer r.mu.Unlock(); return len(r.msgs), len(r.enriched) }
+func (r *recRouter) count() (int, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.msgs), len(r.enriched)
+}
 
 type recCommands struct {
 	mu  sync.Mutex
