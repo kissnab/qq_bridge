@@ -24,7 +24,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `用法：
   bridge run    [-config config.toml] [-env .env]   运行
   bridge ctl    [-config config.toml] <命令> [参数]  把命令交给运行中的 bridge（12 §2.3）
-  bridge doctor [-config config.toml] [-env .env]   自检（12 §5）`)
+  bridge doctor [-config config.toml] [-env .env]   自检（12 §5）
+  bridge health [-config config.toml]               容器健康检查：状态文件 2 分钟内更新过（12 §4.1）`)
 	os.Exit(2)
 }
 
@@ -45,6 +46,8 @@ func main() {
 		err = ctl(*cfgPath, fs.Args())
 	case "doctor":
 		os.Exit(doctor(*cfgPath, *envPath))
+	case "health":
+		os.Exit(health(*cfgPath))
 	default:
 		usage()
 	}
@@ -145,4 +148,19 @@ func ctl(cfgPath string, args []string) error {
 	}
 	fmt.Println(resp.Text)
 	return nil
+}
+
+// health 用于容器的健康检查：状态文件的更新时间不超过 2 分钟（12 §4.1、§8.2）。
+func health(cfgPath string) int {
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	s, err := ops.ReadStatusFile(app.PathsFor(cfg).Status)
+	if err != nil || time.Since(s.UpdatedAt) > 2*time.Minute {
+		fmt.Fprintln(os.Stderr, "状态文件不存在或已过期")
+		return 1
+	}
+	return 0
 }

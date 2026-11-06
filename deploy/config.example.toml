@@ -1,0 +1,21 @@
+# bridge 的非敏感配置（00 §10）。修改后需要重启 bridge。
+# 凭证不写在这里，写在 .env 中（权限 600）。
+# 没写的项使用初始值，见各模块文件的“配置”一节。
+
+[identity]
+self_qq = 0          # 她的 QQ 号
+maintainer_qq = 0    # 维护者的 QQ 号：权限只认这个号码
+names = ["c小姐", "c 小姐", "C小姐", "C 小姐"]   # 点名识别（01 §5.5）
+timezone = "Asia/Shanghai"
+
+[paths]
+data = "/srv/data"
+
+[onebot]
+url = "ws://napcat:3001"   # 只在 Compose 内部网络中
+# action_timeout = "10s"
+# reconnect_max = "60s"
+
+# [backfill]
+# max_messages = 300
+# max_age = "24h"

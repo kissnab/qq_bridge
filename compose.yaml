@@ -1,0 +1,58 @@
+# 正式部署（12 §8.2）。由 deploy/install.sh 和 ./ctl 调用：
+#   docker compose --env-file deploy/versions.env --env-file deploy/local.env ...
+# deploy/local.env 由安装脚本生成，只有非敏感的设置；凭证在 .env 中，以只读文件挂载给 bridge，不进入环境变量。
+name: claude-bridge
+
+services:
+  napcat:
+    image: ${NAPCAT_IMAGE:?}
+    environment:
+      NAPCAT_UID: "1000"
+      NAPCAT_GID: "1000"
+      ACCOUNT: "${NAPCAT_ACCOUNT:-}"   # 填了就用保存的登录状态快速登录（E08）
+      TZ: Asia/Shanghai
+      # NapCat 不走代理。注意：Docker Desktop 下容器的外部流量仍由 Windows 代理客户端的规则决定，
+      # 必须为 QQ 和腾讯的域名设置直连规则（E06、T-34）
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      ALL_PROXY: ""
+    ports:
+      - 127.0.0.1:6099:6099          # 扫码页，只绑定回环；OneBot 端口不发布
+    volumes:
+      - ./napcat/config:/app/napcat/config
+      - ./napcat/qq:/app/.config/QQ
+    restart: unless-stopped
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  bridge:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      args:
+        GO_VERSION: ${GO_VERSION:?}
+        BRIDGE_VERSION: ${BRIDGE_VERSION:-dev}
+    image: claude-bridge:local
+    environment:
+      TZ: Asia/Shanghai
+      HTTPS_PROXY: http://host.docker.internal:${PROXY_PORT:?}
+      HTTP_PROXY: http://host.docker.internal:${PROXY_PORT:?}
+      NO_PROXY: 127.0.0.1,localhost,napcat,embedding,voice,host.docker.internal
+    extra_hosts:
+      - host.docker.internal:host-gateway   # 迁移到 Linux 时不用改写法（E06）
+    volumes:
+      - ./config.toml:/srv/config.toml:ro
+      - ./.env:/srv/.env:ro
+      - ./data:/srv/data
+      - ./mind:/srv/mind
+      - ./identity:/srv/identity:ro
+      - ./relations:/srv/relations:ro
+    depends_on:
+      - napcat
+    restart: unless-stopped
+    logging: *logging
