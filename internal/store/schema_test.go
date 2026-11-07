@@ -11,6 +11,7 @@ import (
 var allModels = []any{
 	&Decision{}, &Chat{}, &ChatAdmission{}, &SyncState{}, &Gap{}, &ChannelStateRow{}, &Person{}, &RawEvent{}, &RejectedRow{},
 	&Message{}, &ForwardNode{}, &PendingRecall{}, &Outbox{}, &Alert{},
+	&UsageRequest{}, &Reservation{}, &Settlement{}, &ProWindow{},
 }
 
 func TestModelsMatchSchema(t *testing.T) {

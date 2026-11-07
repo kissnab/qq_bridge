@@ -1,0 +1,478 @@
+// Package usage 是用量账本（00 §6.2–§6.6）：加权 token、按请求计入、预留与追加、超额终止、结算、Pro 使用率窗口。
+package usage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/store"
+)
+
+// Scope 是额度范围（00 §6.5）。
+type Scope string
+
+const (
+	ScopePrivate     Scope = "private"
+	ScopeMention     Scope = "mention"
+	ScopeFollowUp    Scope = "follow_up"
+	ScopeReplay      Scope = "replay"
+	ScopeMaintenance Scope = "maintenance"
+	ScopeTotal       Scope = "total" // 总上限：所有范围合计
+)
+
+// Config 是账本的参数 [初始值]。
+type Config struct {
+	WIn, WCW, WCR, WOut float64 // 加权 token 的经验权重（00 §6.2）
+	OutCap              int64   // CLAUDE_CODE_MAX_OUTPUT_TOKENS（00 §6.4）
+	Protocol            int64   // 协议余量 P
+	NewSessionExtraIn   int64   // 新会话的超限余量：后台 Haiku 请求等看不到的消耗
+	NewSessionExtraOut  int64
+	OverrunFraction     float64         // 每段运行再加一个请求上界的这一比例
+	Limits              map[Scope]int64 // 每个范围每天的上限；ScopeTotal 是总上限
+	RejectedBackoff     time.Duration   // 被拒绝但没有 resetsAt 时的等待（00 §6.2）
+	StaleAfter          time.Duration   // 没有 resetsAt 的使用率，观测多久后作废
+}
+
+// DefaultConfig 是初始值。权重只用于控制本程序自己的消耗，不代表 Pro 的剩余额度（T-17）。
+func DefaultConfig() Config {
+	return Config{WIn: 1, WCW: 1.25, WCR: 0.1, WOut: 5, OutCap: 4000, Protocol: 500, NewSessionExtraIn: 2000, NewSessionExtraOut: 1000,
+		OverrunFraction: 0.2, RejectedBackoff: 30 * time.Minute, StaleAfter: 6 * time.Hour,
+		Limits: map[Scope]int64{ScopeTotal: 3_000_000, ScopePrivate: 1_200_000, ScopeMention: 1_000_000, ScopeFollowUp: 400_000,
+			ScopeReplay: 300_000, ScopeMaintenance: 50_000}}
+}
+
+// ErrInsufficient 表示额度不足（预留失败）。
+type ErrInsufficient struct {
+	Scope Scope
+	Need  int64
+	Avail int64
+}
+
+func (e *ErrInsufficient) Error() string {
+	return fmt.Sprintf("额度不足：%s 需要 %d，剩余 %d", e.Scope, e.Need, e.Avail)
+}
+
+// Ledger 是账本。预留、追加和计入都在单写连接的事务中完成（00 §6.5）。
+type Ledger struct {
+	db    *store.DB
+	cfg   Config
+	clock core.Clock
+	log   *slog.Logger
+}
+
+// New 创建账本。
+func New(db *store.DB, cfg Config, clock core.Clock, log *slog.Logger) *Ledger {
+	if clock == nil {
+		clock = core.SystemClock{}
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Ledger{db: db, cfg: cfg, clock: clock, log: log.With("module", "usage")}
+}
+
+func (l *Ledger) windowKey(t time.Time) string { return t.In(time.Local).Format("2006-01-02") }
+
+// Weighted 计算加权 token（00 §6.2）。
+func (l *Ledger) Weighted(t brain.Tokens) int64 {
+	return int64(math.Ceil(float64(t.Input)*l.cfg.WIn + float64(t.CacheWrite)*l.cfg.WCW + float64(t.CacheRead)*l.cfg.WCR + float64(t.Output)*l.cfg.WOut))
+}
+
+// RequestBound 是一次请求的上界：输入部分全部按缓存写入的权重计算，输出按上限（00 §6.4）。
+func (l *Ledger) RequestBound(input int64) int64 {
+	return int64(math.Ceil(float64(input)*l.cfg.WCW + float64(l.cfg.OutCap)*l.cfg.WOut))
+}
+
+func (l *Ledger) overrun(bound int64, newSession bool) int64 {
+	m := int64(math.Ceil(float64(bound) * l.cfg.OverrunFraction))
+	if newSession {
+		m += int64(math.Ceil(float64(l.cfg.NewSessionExtraIn)*l.cfg.WCW + float64(l.cfg.NewSessionExtraOut)*l.cfg.WOut))
+	}
+	return m
+}
+
+// available 计算一个范围的可用额度：上限 − 已用 − 未结算预留（00 §6.5）。
+func (l *Ledger) available(ctx context.Context, tx *store.Tx, window string, scope Scope) (int64, error) {
+	limit, ok := l.cfg.Limits[scope]
+	if !ok {
+		return math.MaxInt64 / 4, nil
+	}
+	sc := string(scope)
+	if scope == ScopeTotal {
+		sc = ""
+	}
+	used, err := tx.WindowUsed(ctx, window, sc)
+	if err != nil {
+		return 0, err
+	}
+	rs, err := tx.OpenReservations(ctx, window, sc)
+	if err != nil {
+		return 0, err
+	}
+	var pending int64
+	for _, r := range rs {
+		u, err := tx.AttemptUsed(ctx, r.AttID)
+		if err != nil {
+			return 0, err
+		}
+		if d := r.Total - u; d > 0 {
+			pending += d
+		}
+	}
+	return limit - used - pending, nil
+}
+
+func (l *Ledger) ensure(ctx context.Context, tx *store.Tx, window string, scope Scope, need int64) error {
+	for _, s := range []Scope{scope, ScopeTotal} {
+		a, err := l.available(ctx, tx, window, s)
+		if err != nil {
+			return err
+		}
+		if a < need {
+			return &ErrInsufficient{Scope: s, Need: need, Avail: a}
+		}
+	}
+	return nil
+}
+
+// Available 返回一个范围当前的可用额度（状态显示用）。
+func (l *Ledger) Available(ctx context.Context, scope Scope) (int64, error) {
+	var a int64
+	err := l.db.Write(ctx, func(tx *store.Tx) error {
+		var err error
+		a, err = l.available(ctx, tx, l.windowKey(l.clock.Now()), scope)
+		return err
+	})
+	return a, err
+}
+
+// Begin 在主运行开始前预留：第一次请求的上界 + 收尾余量 + 超限余量（00 §6.4）。
+// firstInput 是 04 估算的完整提示词；恢复会话时由调用方加上上一次请求的输入侧和输出。余额不足返回 *ErrInsufficient。
+func (l *Ledger) Begin(ctx context.Context, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
+	now := l.clock.Now()
+	window := l.windowKey(now)
+	bound := l.RequestBound(firstInput)
+	total := bound + bound + l.overrun(bound, newSession)
+	err := l.db.Write(ctx, func(tx *store.Tx) error {
+		if err := l.ensure(ctx, tx, window, scope, total); err != nil {
+			return err
+		}
+		return tx.InsertReservation(ctx, &store.Reservation{ID: core.NewID("rsv"), AttID: att, Scope: string(scope), WindowKey: window,
+			Total: total, Closing: bound, LastInput: firstInput, State: "open", CreatedAt: now})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Tracker{l: l, att: att, scope: scope, window: window}, nil
+}
+
+// Tracker 是一次尝试的计账。实现 brain.UsageSink。
+type Tracker struct {
+	l      *Ledger
+	att    string
+	scope  Scope
+	window string
+	mu     sync.Mutex
+}
+
+var _ brain.UsageSink = (*Tracker)(nil)
+
+// Request 计入一次请求：输入侧三项直接计入，输出先按上限计入（00 §6.5）。已用量超过预留总额时返回 ErrOverBudgetSignal。
+func (t *Tracker) Request(ctx context.Context, run int, model, msgID string, u brain.Tokens) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	prov := u
+	prov.Output = t.l.cfg.OutCap
+	over := false
+	err := t.l.db.Write(ctx, func(tx *store.Tx) error {
+		ok, err := tx.InsertUsageRequest(ctx, &store.UsageRequest{AttID: t.att, RunNo: run, MsgID: msgID, Model: model, Scope: string(t.scope),
+			WindowKey: t.window, Input: u.Input, CacheWrite: u.CacheWrite, CacheRead: u.CacheRead, Output: prov.Output,
+			Weighted: t.l.Weighted(prov), Provisional: true, At: t.l.clock.Now()})
+		if err != nil || !ok {
+			return err
+		}
+		r, _, err := tx.GetReservation(ctx, t.att)
+		if err != nil {
+			return err
+		}
+		if err := tx.UpdateReservation(ctx, t.att, r.Total, r.Closing, u.InputSide()); err != nil {
+			return err
+		}
+		used, err := tx.AttemptUsed(ctx, t.att)
+		if err != nil {
+			return err
+		}
+		over = used > r.Total // 停止阈值和账本占用用同一个预留总额（00 §6.4）
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if over {
+		return brain.ErrOverBudgetSignal
+	}
+	return nil
+}
+
+// appendBound 追加一次请求的上界，并把收尾余量补足到按当前上下文计算的大小（00 §6.4）。
+func (t *Tracker) appendBound(ctx context.Context, extraInput int64) error {
+	return t.l.db.Write(ctx, func(tx *store.Tx) error {
+		r, ok, err := tx.GetReservation(ctx, t.att)
+		if err != nil || !ok {
+			return errors.New("没有预留")
+		}
+		next := r.LastInput + t.l.cfg.OutCap + extraInput + t.l.cfg.Protocol
+		bound := t.l.RequestBound(next)
+		add := bound
+		closing := r.Closing
+		if bound > closing {
+			add += bound - closing
+			closing = bound
+		}
+		if err := t.l.ensure(ctx, tx, t.window, t.scope, add); err != nil {
+			return err
+		}
+		return tx.UpdateReservation(ctx, t.att, r.Total+add, closing, next)
+	})
+}
+
+// Retry 为一次 api_retry 追加一次请求的上界（00 §6.4）。
+func (t *Tracker) Retry(ctx context.Context, run int) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.appendBound(ctx, 0)
+}
+
+// ToolResult 在网关返回任何工具结果之前调用：追加下一次请求的上界（00 §6.4）。toolTokens 是返回内容的估算。
+func (t *Tracker) ToolResult(ctx context.Context, toolTokens int64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.appendBound(ctx, toolTokens)
+}
+
+// Correction 在校正运行开始前追加：这一段第一次请求的上界 + 超限余量（00 §6.4）。
+func (t *Tracker) Correction(ctx context.Context, promptTokens int64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.l.db.Write(ctx, func(tx *store.Tx) error {
+		r, ok, err := tx.GetReservation(ctx, t.att)
+		if err != nil || !ok {
+			return errors.New("没有预留")
+		}
+		next := r.LastInput + t.l.cfg.OutCap + promptTokens
+		bound := t.l.RequestBound(next)
+		add := bound + t.l.overrun(bound, false)
+		if err := t.l.ensure(ctx, tx, t.window, t.scope, add); err != nil {
+			return err
+		}
+		return tx.UpdateReservation(ctx, t.att, r.Total+add, r.Closing, next)
+	})
+}
+
+// RunEnd 用这一段的 result.usage 校正输出数，并按 modelUsage 差值补记流中没有出现的请求（如后台 Haiku 请求，00 §6.5）。
+func (t *Tracker) RunEnd(ctx context.Context, run int, result brain.Tokens, modelDelta brain.ModelUsage) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	err := t.l.db.Write(ctx, func(tx *store.Tx) error {
+		reqs, err := tx.UsageRequests(ctx, t.att)
+		if err != nil {
+			return err
+		}
+		var mine []store.UsageRequest
+		counted := map[string]brain.Tokens{}
+		for _, q := range reqs {
+			if q.RunNo == run && q.Provisional {
+				mine = append(mine, q)
+			}
+		}
+		// 流中的输出数不是最终值：这一段的输出合计以 result.usage 为准，记在最后一次请求上
+		for i, q := range mine {
+			out := int64(0)
+			if i == len(mine)-1 {
+				out = result.Output
+			}
+			tk := brain.Tokens{Input: q.Input, CacheWrite: q.CacheWrite, CacheRead: q.CacheRead, Output: out}
+			if err := tx.SetUsageWeighted(ctx, q.ID, out, t.l.Weighted(tk)); err != nil {
+				return err
+			}
+			counted[q.Model] = counted[q.Model].Add(tk)
+		}
+		for model, d := range modelDelta {
+			extra := d.Sub(counted[model])
+			if extra.Input < 0 {
+				extra.Input = 0
+			}
+			if extra.CacheWrite < 0 {
+				extra.CacheWrite = 0
+			}
+			if extra.CacheRead < 0 {
+				extra.CacheRead = 0
+			}
+			if extra.Output < 0 {
+				extra.Output = 0
+			}
+			if extra == (brain.Tokens{}) {
+				continue
+			}
+			if _, err := tx.InsertUsageRequest(ctx, &store.UsageRequest{AttID: t.att, RunNo: run, MsgID: "modelusage:" + strconv.Itoa(run) + ":" + model,
+				Model: model, Scope: string(t.scope), WindowKey: t.window, Input: extra.Input, CacheWrite: extra.CacheWrite, CacheRead: extra.CacheRead,
+				Output: extra.Output, Weighted: t.l.Weighted(extra), At: t.l.clock.Now()}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.l.log.Error("校正用量失败", "att", t.att, "run", run, "err", err)
+	}
+}
+
+// Settle 结算一次尝试（00 §6.6）。unknown=true 表示有运行段用量缺失：按已知用量和预留中较大的一个计入。
+func (t *Tracker) Settle(ctx context.Context, unknown bool) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.l.SettleAttempt(ctx, t.att, unknown)
+}
+
+// SettleAttempt 结算一次尝试（重启恢复时也用它）。重复调用不会重复结算。
+func (l *Ledger) SettleAttempt(ctx context.Context, att string, unknown bool) error {
+	return l.db.Write(ctx, func(tx *store.Tx) error {
+		r, ok, err := tx.GetReservation(ctx, att)
+		if err != nil || !ok {
+			return err
+		}
+		used, err := tx.AttemptUsed(ctx, att)
+		if err != nil {
+			return err
+		}
+		amount := used
+		if unknown && r.Total > amount {
+			// 用量缺失：补记差额，使已用量等于预留（00 §6.6）
+			if _, err := tx.InsertUsageRequest(ctx, &store.UsageRequest{AttID: att, RunNo: -1, MsgID: "unknown", Model: "unknown", Scope: r.Scope,
+				WindowKey: r.WindowKey, Weighted: r.Total - amount, At: l.clock.Now()}); err != nil {
+				return err
+			}
+			amount = r.Total
+		}
+		_, err = tx.Settle(ctx, &store.Settlement{AttID: att, Scope: r.Scope, WindowKey: r.WindowKey, Weighted: amount, Unknown: unknown, At: l.clock.Now()})
+		return err
+	})
+}
+
+// RateLimit 保存 Pro 使用率事件（00 §6.2）：每个窗口一行；没有使用率就不更新使用率，不当作 0。
+func (t *Tracker) RateLimit(ctx context.Context, run int, raw json.RawMessage) {
+	t.l.SaveRateLimit(ctx, t.att, raw)
+}
+
+// SaveRateLimit 解析并保存一个 rate_limit_event。
+func (l *Ledger) SaveRateLimit(ctx context.Context, att string, raw json.RawMessage) {
+	var ev struct {
+		Info struct {
+			Status   string   `json:"status"`
+			ResetsAt int64    `json:"resetsAt"`
+			Type     string   `json:"rateLimitType"`
+			Util     *float64 `json:"utilization"`
+			Windows  map[string]struct {
+				Util     *float64 `json:"utilization"`
+				ResetsAt int64    `json:"resetsAt"`
+			} `json:"unifiedWindows"`
+		} `json:"rate_limit_info"`
+	}
+	if json.Unmarshal(raw, &ev) != nil {
+		return
+	}
+	now := l.clock.Now()
+	status := ev.Info.Status
+	switch status {
+	case "allowed", "allowed_warning", "rejected":
+	default:
+		l.log.Warn("未知的 Pro 状态，按 allowed_warning 处理", "status", status) // 00 §6.2
+		status = "allowed_warning"
+	}
+	sec := func(s int64) time.Time {
+		if s == 0 {
+			return time.Time{}
+		}
+		return time.Unix(s, 0)
+	}
+	_ = l.db.Write(ctx, func(tx *store.Tx) error {
+		if ev.Info.Type != "" {
+			w := store.ProWindow{Name: ev.Info.Type, Utilization: ev.Info.Util, Status: status, ObservedAt: now, ResetsAt: sec(ev.Info.ResetsAt), AttID: att}
+			if u, ok := ev.Info.Windows[ev.Info.Type]; ok && w.Utilization == nil {
+				w.Utilization = u.Util
+			}
+			if err := tx.UpsertProWindow(ctx, w); err != nil {
+				return err
+			}
+		}
+		for name, w := range ev.Info.Windows {
+			if name == ev.Info.Type {
+				continue
+			}
+			if err := tx.UpsertProWindow(ctx, store.ProWindow{Name: name, Utilization: w.Util, Status: "observed", ObservedAt: now,
+				ResetsAt: sec(w.ResetsAt), AttID: att}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ProState 是 Pro 刹车的输入（00 §6.2）。
+type ProState struct {
+	Utilization float64   // 所有有效窗口中最高的使用率
+	Rejected    bool      // 有效窗口中有被拒绝的
+	RetryAt     time.Time // 所有被拒绝的窗口都到达各自 resetsAt 的时间
+}
+
+// Pro 返回当前的 Pro 状态。每个窗口单独过期：到了自己的 resetsAt 就作废；没有 resetsAt 的，观测 6 小时后作废。
+func (l *Ledger) Pro(ctx context.Context) (ProState, error) {
+	ws, err := l.db.ProWindows(ctx)
+	if err != nil {
+		return ProState{}, err
+	}
+	now := l.clock.Now()
+	var s ProState
+	for _, w := range ws {
+		valid := (!w.ResetsAt.IsZero() && now.Before(w.ResetsAt)) || (w.ResetsAt.IsZero() && now.Sub(w.ObservedAt) < l.cfg.StaleAfter)
+		if !valid {
+			continue
+		}
+		if w.Utilization != nil && *w.Utilization > s.Utilization {
+			s.Utilization = *w.Utilization
+		}
+		if w.Status == "rejected" {
+			s.Rejected = true
+			at := w.ResetsAt
+			if at.IsZero() {
+				at = w.ObservedAt.Add(l.cfg.RejectedBackoff)
+			}
+			if at.After(s.RetryAt) {
+				s.RetryAt = at
+			}
+		}
+	}
+	return s, nil
+}
+
+// Tier 把使用率换成刹车档位（00 §6.2）：0、0.6、0.75、0.9。
+func Tier(util float64) float64 {
+	switch {
+	case util >= 0.9:
+		return 0.9
+	case util >= 0.75:
+		return 0.75
+	case util >= 0.6:
+		return 0.6
+	}
+	return 0
+}
