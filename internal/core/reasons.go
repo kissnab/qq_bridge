@@ -153,6 +153,8 @@ func init() {
 		"SESSION_CLOSED", "关闭会话",
 		"SESSION_LOST", "会话失效",
 		"BRAIN_STATE", "大脑状态变化",
+		"PROBE_ACQUIRED", "取得恢复探测的租约",
+		"PROBE_RELEASED", "释放恢复探测的租约",
 		"CTX_OVER_BUDGET", "组装后仍超过总上限",
 		"CTX_NO_IDENTITY", "基础身份文件不存在",
 	)
@@ -175,6 +177,16 @@ func init() {
 		"FOLLOWUP_CHAIN_LIMIT", "跟进链长用完",
 		"FOLLOWUP_DAILY_LIMIT", "跟进每日次数用完",
 		"ATTENTION_NOT_ALLOWED", "本类型不支持注意力设置",
+	)
+	// 09 §8
+	reg("09",
+		"JOB_DONE", "任务完成",
+		"JOB_FAILED", "任务失败",
+		"JOB_RETRY", "任务失败后重试",
+		"JOB_EXPIRED", "超过过期时间",
+		"JOB_CANCELLED", "任务被取消",
+		"JOB_NO_HANDLER", "没有注册的种类",
+		"JOB_COALESCED", "周期任务错过的执行合并为一次",
 	)
 	// 12 §12
 	reg("12",

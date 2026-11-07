@@ -117,6 +117,7 @@ type BrainState struct {
 	RetryAt  time.Time `gorm:"column:retry_at;serializer:millis"`
 	ProbeAtt string    `gorm:"column:probe_att"`
 	CheckAtt string    `gorm:"column:check_att"`
+	Backoff  int64     `gorm:"column:probe_backoff_ms"`
 }
 
 func (BrainState) TableName() string { return "brain_state" }
@@ -248,3 +249,25 @@ type FollowupState struct {
 }
 
 func (FollowupState) TableName() string { return "followup_state" }
+
+// Job 是一个定时任务（09 §7.1）。
+type Job struct {
+	ID           string          `gorm:"column:job_id;primaryKey"`
+	Kind         string          `gorm:"column:kind"`
+	DedupeKey    string          `gorm:"column:dedupe_key"`
+	Chat         core.ChatKey    `gorm:"column:chat"`
+	Payload      json.RawMessage `gorm:"column:payload_json;serializer:json"`
+	State        string          `gorm:"column:state"`
+	DueAt        time.Time       `gorm:"column:due_at;serializer:millis"`
+	ExpiresAt    time.Time       `gorm:"column:expires_at;serializer:millis"`
+	LeaseUntil   time.Time       `gorm:"column:lease_until;serializer:millis"`
+	Attempts     int             `gorm:"column:attempts"`
+	LastError    string          `gorm:"column:last_error"`
+	FollowupSpec string          `gorm:"column:followup_spec"`
+	CreatedBy    string          `gorm:"column:created_by"`
+	CreatedAt    time.Time       `gorm:"column:created_at;serializer:millis"`
+	StartedAt    time.Time       `gorm:"column:started_at;serializer:millis"`
+	EndedAt      time.Time       `gorm:"column:ended_at;serializer:millis"`
+}
+
+func (Job) TableName() string { return "jobs" }

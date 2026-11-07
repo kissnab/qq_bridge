@@ -13,7 +13,7 @@ var allModels = []any{
 	&Message{}, &ForwardNode{}, &PendingRecall{}, &Outbox{}, &Alert{},
 	&UsageRequest{}, &Reservation{}, &Settlement{}, &ProWindow{},
 	&Wake{}, &Attempt{}, &Session{}, &ChatState{}, &Pause{}, &BrainState{}, &AttemptRun{}, &Batch{}, &OutboxDep{},
-	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{},
+	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{},
 }
 
 func TestModelsMatchSchema(t *testing.T) {

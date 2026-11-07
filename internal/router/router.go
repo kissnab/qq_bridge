@@ -3,14 +3,25 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/scheduler"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/wake"
 )
+
+// Jobs 是 09 的任务接口：推迟的提交写成 route_delayed 任务，重启后不会丢（02 §5.2）。
+type Jobs interface {
+	Schedule(ctx context.Context, tx *store.Tx, spec scheduler.JobSpec) (string, error)
+	CancelByChat(ctx context.Context, tx *store.Tx, kind string, chat core.ChatKey) error
+}
+
+// JobDelayed 是推迟提交的任务种类（09 §4.1）。
+const JobDelayed = "route_delayed"
 
 // Enqueuer 是 03 的 Enqueue。
 type Enqueuer interface {
@@ -50,9 +61,12 @@ type Router struct {
 	mu       sync.Mutex
 	chatLock map[core.ChatKey]*sync.Mutex
 	follow   sync.Mutex // 全群共用的跟进合计（02 §3.5 第 4 步）
-	delayed  map[string]*time.Timer
 	ignored  map[core.PersonKey]bool
+	jobs     Jobs
 }
+
+// SetJobs 接上 09。必须在开始处理消息之前调用。
+func (r *Router) SetJobs(j Jobs) { r.jobs = j }
 
 // New 创建 Router。
 func New(db *store.DB, enq Enqueuer, id core.Identity, cfg Config, clock core.Clock, log *slog.Logger) *Router {
@@ -63,7 +77,7 @@ func New(db *store.DB, enq Enqueuer, id core.Identity, cfg Config, clock core.Cl
 		log = slog.Default()
 	}
 	r := &Router{db: db, enq: enq, id: id, cfg: cfg, clock: clock, log: log.With("module", "02"), chatLock: map[core.ChatKey]*sync.Mutex{},
-		delayed: map[string]*time.Timer{}, ignored: map[core.PersonKey]bool{}}
+		ignored: map[core.PersonKey]bool{}}
 	for _, q := range cfg.IgnoredSenders {
 		r.ignored[core.QQPerson(q)] = true
 	}
@@ -146,8 +160,7 @@ func (r *Router) submit(ctx context.Context, seq int64, via core.ReasonCode) {
 		}
 		if !r.id.IsMaintainerChat(m.Chat) && m.Sender != core.QQPerson(r.id.MaintainerQQ) {
 			if wait := r.personLimited(ctx, m, typ); wait > 0 {
-				r.delay(m, wait)
-				r.decide(ctx, seq, "delayed", "ROUTE_PERSON_LIMIT", map[string]any{"wait_s": int(wait.Seconds())})
+				r.delay(ctx, m, wait, scheduler.Replace, "ROUTE_PERSON_LIMIT")
 				return
 			}
 		}
@@ -223,22 +236,57 @@ func (r *Router) personLimited(ctx context.Context, m store.Message, typ core.Ch
 	return wait
 }
 
-// delay 推迟提交（02 §5.2）：同一个人、同一个会话最多一个推迟中的触发，新消息替换为最新的那条。
-// P1 用进程内的定时器；重启后由启动时的重新判断接上（02 §7）。
-func (r *Router) delay(m store.Message, wait time.Duration) {
-	key := string(m.Chat) + "|" + string(m.Sender)
-	seq := m.Seq
-	r.mu.Lock()
-	if t, ok := r.delayed[key]; ok {
-		t.Stop()
-	}
-	r.delayed[key] = time.AfterFunc(wait+time.Second, func() {
-		r.mu.Lock()
-		delete(r.delayed, key)
-		r.mu.Unlock()
-		r.Resubmit(context.Background(), seq)
+// delay 推迟提交（02 §5.2）：写一个 route_delayed 任务，和推迟的决定在同一个事务中。
+// 同一个人、同一个会话最多一个推迟中的触发（dedupe_key 为人员和会话，09 §4.1）：按人限制时替换为最新的那条；
+// 跟进的间隔取较早的到期时间、最新的那条。
+func (r *Router) delay(ctx context.Context, m store.Message, wait time.Duration, policy scheduler.ExistsPolicy, reason core.ReasonCode) {
+	due := r.clock.Now().Add(wait + time.Second)
+	err := r.db.Write(ctx, func(tx *store.Tx) error {
+		if r.jobs == nil {
+			return errNoJobs
+		}
+		job, err := r.jobs.Schedule(ctx, tx, scheduler.JobSpec{Kind: JobDelayed, DedupeKey: JobDelayed + ":" + string(m.Chat) + "|" + string(m.Sender), OnExists: policy,
+			Chat: m.Chat, Payload: delayedPayload{MsgSeq: m.Seq}, DueAt: due, CreatedBy: "02"})
+		if err != nil {
+			return err
+		}
+		return tx.InsertDecision(ctx, store.Decision{At: r.clock.Now(), Module: "02", SubjectType: "message", SubjectID: "m" + itoa(m.Seq), Outcome: "delayed",
+			Reason: reason, Detail: map[string]any{"wait_s": int(wait.Seconds()), "job": job}})
 	})
-	r.mu.Unlock()
+	if err != nil {
+		r.log.Error("推迟提交失败", "msg", m.Seq, "err", err)
+		r.decide(ctx, m.Seq, "failed", "ROUTE_ENQUEUE_FAILED", nil) // 启动时的重新判断会再处理它（02 §7）
+	}
+}
+
+type delayedPayload struct {
+	MsgSeq int64 `json:"msg_seq"`
+}
+
+type routerErr string
+
+func (e routerErr) Error() string { return string(e) }
+
+const errNoJobs = routerErr("没有接上 09")
+
+// DelayedHandler 是 route_delayed 的处理器（09 §4.1）：交给统一入口重新检查全部限制，不直接调用 03。
+func (r *Router) DelayedHandler() scheduler.Handler {
+	return scheduler.Handler{Kind: JobDelayed, Run: func(ctx context.Context, j store.Job) error {
+		var p delayedPayload
+		if err := json.Unmarshal(j.Payload, &p); err != nil || p.MsgSeq == 0 {
+			return scheduler.ErrSkip
+		}
+		r.Resubmit(ctx, p.MsgSeq)
+		return nil
+	}}
+}
+
+// OnDeactivated 实现 ingest.ChatHooks：会话停用时取消推迟中的触发（01 §5.2）。
+func (r *Router) OnDeactivated(ctx context.Context, tx *store.Tx, chat core.ChatKey) error {
+	if r.jobs == nil {
+		return nil
+	}
+	return r.jobs.CancelByChat(ctx, tx, JobDelayed, chat)
 }
 
 // followUp：窗口开着、间隔、链长和每日次数都允许时提交跟进触发（02 §4）。跟进类在全局锁内提交（02 §3.5 第 4 步）。
@@ -268,8 +316,7 @@ func (r *Router) followUp(ctx context.Context, m store.Message, now time.Time) b
 	}
 	if len(ws) > 0 {
 		if next := ws[len(ws)-1].CreatedAt.Add(r.cfg.FollowInterval); now.Before(next) {
-			r.delay(m, next.Sub(now))
-			r.decide(ctx, m.Seq, "delayed", "ROUTE_FOLLOW_UP", map[string]any{"wait_s": int(next.Sub(now).Seconds())})
+			r.delay(ctx, m, next.Sub(now), scheduler.Earlier, "ROUTE_FOLLOW_UP")
 			return true
 		}
 	}

@@ -49,6 +49,8 @@ var alertText = map[string]string{
 	"brain_limited":           "Pro 额度被服务端拒绝，到重置时间后会自动探测一次",
 	"brain_proxy_down":        "代理不可达，需要模型的唤醒已暂停；代理恢复后自动恢复",
 	"brain_gateway_down":      "工具网关不可用，需要模型的唤醒已暂停",
+	"token_expiring":          "订阅令牌快到期了（有效期一年，从填入日期算）。在 WSL 中运行 claude setup-token，再用 deploy/install.sh --update-token 更新",
+	"token_issued_unknown":    ".env 中没有 CLAUDE_TOKEN_ISSUED_AT，无法提醒续期。用 deploy/install.sh --update-token 更新令牌时会写入",
 }
 
 // Open 打开或累加一条告警。新打开时通知一次（12 §3.1）。

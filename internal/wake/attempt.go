@@ -25,7 +25,7 @@ const (
 )
 
 // execute 执行一次唤醒：同一个范围上的若干次尝试（03 §5）。
-func (o *Orchestrator) execute(ctx context.Context, w store.Wake) {
+func (o *Orchestrator) execute(ctx context.Context, w store.Wake, firstAtt string) {
 	k := Kinds[w.Kind]
 	max := k.MaxAttempts
 	if max == 0 {
@@ -33,18 +33,25 @@ func (o *Orchestrator) execute(ctx context.Context, w store.Wake) {
 	}
 	counted := w.AttemptsCounted
 	for seq := 1; ; seq++ {
+		attID := firstAtt
+		if seq > 1 {
+			attID = core.NewID("att") // 探测唤醒自己的重试也要重新取得租约（03 §4.3 第 6 步）
+		}
 		if ctx.Err() != nil {
+			o.brain.endProbe(ctx, attID, probeNone)
 			o.requeue(context.WithoutCancel(ctx), w, "WAKE_SHUTDOWN", counted)
 			return
 		}
 		// 每一次尝试开始之前都过闸门（03 §4.2）
 		var g string
-		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { g = o.gate(ctx, tx, w); return nil })
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { g = o.gate(ctx, tx, w, attID); return nil })
 		if g != "" {
+			o.brain.endProbe(ctx, attID, probeNone)
 			o.deferWake(ctx, w, g, counted, time.Time{})
 			return
 		}
-		out, class, delay := o.attempt(ctx, w, seq)
+		out, class, delay := o.attempt(ctx, w, seq, attID)
+		o.brain.endProbe(ctx, attID, probeResult(out, class))
 		switch out {
 		case outSucceeded:
 			return
@@ -164,7 +171,7 @@ func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat cor
 }
 
 // attempt 执行一次尝试（03 §5 第 2–10 步）。返回结果、错误类别和延期或退避的时长。
-func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int) (outcome, string, time.Duration) {
+func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID string) (outcome, string, time.Duration) {
 	now := o.d.Clock.Now()
 	k := Kinds[w.Kind]
 	sys, sysHash, parts, err := o.d.Builder.System()
@@ -176,7 +183,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int) (outc
 		_ = o.brain.ReportFault(ctx, BrainConfigError, reason)
 		return outDefer, string(brain.ErrConfig), 0
 	}
-	att := store.Attempt{ID: core.NewID("att"), WakID: w.ID, Seq: seq, RangeFromSeq: w.RangeFromSeq, RangeToSeq: w.RangeToSeq, State: "preparing", Delivery: "none", StartedAt: now}
+	att := store.Attempt{ID: attID, WakID: w.ID, Seq: seq, RangeFromSeq: w.RangeFromSeq, RangeToSeq: w.RangeToSeq, State: "preparing", Delivery: "none", StartedAt: now}
 	bat := store.Batch{ID: core.NewID("bat"), AttID: att.ID, State: "open", CreatedAt: now}
 	att.BatID = bat.ID
 	var ses store.Session
@@ -294,12 +301,14 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int) (outc
 		return outDefer, "shutdown", 0
 	}
 	out, bstate, delay, retryAt := o.classOutcome(class)
-	if bstate != "" {
-		if bstate == BrainLimited && o.d.Ledger != nil {
+	if bstate == BrainLimited {
+		if o.d.Ledger != nil {
 			if p, err := o.d.Ledger.Pro(ctx); err == nil {
 				retryAt = p.RetryAt
 			}
 		}
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportLimited(ctx, tx, string(class), retryAt) })
+	} else if bstate != "" {
 		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.Report(ctx, tx, bstate, string(class), retryAt) })
 	}
 	if class == brain.ErrSessionLost {

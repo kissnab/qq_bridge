@@ -291,6 +291,7 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 	now := o.d.Clock.Now()
 	started := false
 	var run store.Wake
+	firstAtt := core.NewID("att") // 第一次尝试的编号先定下来：探测租约在开始的事务中就记在它名下（03 §4.3 第 2 步）
 	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
 		cur, ok, err := store.Get[store.Wake](ctx, tx, "wak_id = ?", w.ID)
 		if err != nil || !ok || (cur.State != StateQueued && cur.State != StateDeferred) {
@@ -330,7 +331,7 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 			cur.Triggers = keep
 			recompute(&cur, time.Time{})
 		}
-		if g := o.gate(ctx, tx, cur); g != "" {
+		if g := o.gate(ctx, tx, cur, firstAtt); g != "" {
 			if g == "WAKE_CHAT_INACTIVE" {
 				_, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateCancelled, "end_reason": g, "ended_at": store.Ms(now)}, "wak_id = ?", cur.ID)
 				return err
@@ -382,13 +383,14 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 			o.mu.Unlock()
 			o.wakeUp()
 		}()
-		o.execute(ctx, run)
+		o.execute(ctx, run, firstAtt)
 	}()
 	return true
 }
 
 // gate 是每次尝试之前的闸门（03 §4.2）。返回不通过的原因码，通过时为空。
-func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake) string {
+// att 是将要开始的尝试：大脑是 limited 时，它可以在同一个事务中取得探测租约（03 §4.3）。
+func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att string) string {
 	now := o.d.Clock.Now()
 	if !o.d.Identity.IsMaintainerChat(w.Chat) {
 		if c, ok, _ := tx.GetChat(ctx, w.Chat); !ok || c.Status != store.ChatActive {
@@ -406,16 +408,35 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake) str
 		return "WAKE_PUBLISH_PENDING"
 	}
 	bs, _ := o.brain.get(ctx, tx)
-	if bs.State != BrainHealthy {
+	probe, acquire := false, false
+	switch {
+	case bs.State == BrainHealthy:
+	case bs.State == BrainLimited && att != "" && bs.ProbeAtt == att:
+		probe = true // 已经持有租约。租约只越过 limited，状态转为其他故障时不再有效（03 §4.3 第 4 步）
+	case bs.State == BrainLimited && att != "" && bs.ProbeAtt == "" && bs.CheckAtt == "" && (bs.RetryAt.IsZero() || !now.Before(bs.RetryAt)):
+		probe, acquire = true, true
+	default:
 		return "WAKE_BRAIN_DOWN"
 	}
-	if o.d.Ledger != nil {
+	// Pro 刹车：探测按 0.9 以下的档位判断（03 §4.3 第 2 步）。P1 的范围只在 0.9 起暂停，所以探测不受刹车影响
+	if !probe && o.d.Ledger != nil {
 		if pro, err := o.d.Ledger.Pro(ctx); err == nil {
 			tier := usage.Tier(pro.Utilization)
 			if pro.Rejected || tier >= 0.9 {
 				return "PRO_BRAKE" // P1 的范围都是“有人找她和正在聊的会话”，只在 0.9 起暂停（03 §4.2）
 			}
 		}
+	}
+	if acquire {
+		// 其余闸门都通过之后才取租约，所以不会“拿了租约却被后面的闸门挡住”（03 §4.3 第 2 步）
+		n, err := store.Update[store.BrainState](ctx, tx, map[string]any{"probe_att": att}, "id = 1 AND state = ? AND probe_att = ? AND check_att = ?", BrainLimited, "", "")
+		if err != nil || n == 0 {
+			return "WAKE_BRAIN_DOWN"
+		}
+		if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"probe": true}, "wak_id = ?", w.ID); err != nil {
+			return "WAKE_BRAIN_DOWN"
+		}
+		_ = o.decide(ctx, tx, "wake", w.ID, "probe", "PROBE_ACQUIRED", map[string]any{"att": att})
 	}
 	return ""
 }

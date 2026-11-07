@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/scheduler"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/wake"
 )
@@ -32,6 +33,7 @@ func (f *fakeEnq) Enqueue(ctx context.Context, req wake.Request) (wake.EnqueueRe
 func (f *fakeEnq) n() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.reqs) }
 
 type fx struct {
+	sch *scheduler.Scheduler
 	t   *testing.T
 	ctx context.Context
 	db  *store.DB
@@ -51,7 +53,8 @@ func setup(t *testing.T) *fx {
 	cfg := DefaultConfig()
 	cfg.IgnoredSenders = []int64{30009}
 	f := &fx{t: t, ctx: ctx, db: db, enq: enq, g: core.GroupChat(30001),
-		r: New(db, enq, core.Identity{SelfQQ: 10001, MaintainerQQ: 10002}, cfg, nil, nil)}
+		r: New(db, enq, core.Identity{SelfQQ: 10001, MaintainerQQ: 10002}, cfg, nil, nil), sch: scheduler.New(db, nil, nil)}
+	f.r.SetJobs(f.sch)
 	_ = db.Write(ctx, func(tx *store.Tx) error {
 		if _, err := tx.EnsureChat(ctx, f.g, core.ChatGroup, "", time.Now()); err != nil {
 			return err
@@ -122,6 +125,22 @@ func TestPersonLimit(t *testing.T) {
 	}
 	if f.enq.n() != 5 {
 		t.Fatalf("enqueued %d", f.enq.n())
+	}
+	// 推迟写成 route_delayed 任务；再来一条替换为最新的那条，仍然只有一个（02 §5.2）
+	last := f.msg(20001, func(m *store.Message) { m.AtMe = true })
+	f.r.OnMessage(f.ctx, last)
+	js, _ := store.List[store.Job](f.ctx, f.db, "", 0, "kind = ? AND state = ?", JobDelayed, "pending")
+	if len(js) != 1 || string(js[0].Payload) != `{"msg_seq":`+itoa(last)+`}` || js[0].DueAt.Before(time.Now().Add(9*time.Minute)) {
+		t.Fatalf("jobs %+v", js)
+	}
+	// 到期时限制仍满：由 02 再次推迟，不直接调用 03（AC-09-17）
+	if err := f.r.DelayedHandler().Run(f.ctx, js[0]); err != nil || f.enq.n() != 5 || f.lastReason(last) != "ROUTE_PERSON_LIMIT" {
+		t.Fatalf("resubmit: %v %d %s", err, f.enq.n(), f.lastReason(last))
+	}
+	// 会话停用时取消推迟中的触发
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error { return f.r.OnDeactivated(f.ctx, tx, f.g) })
+	if n, _ := store.Count[store.Job](f.ctx, f.db, "kind = ? AND state = ?", JobDelayed, "pending"); n != 0 {
+		t.Fatalf("pending after deactivate: %d", n)
 	}
 	for i := 0; i < 8; i++ {
 		f.r.OnMessage(f.ctx, f.msg(10002, func(m *store.Message) { m.AtMe = true }))

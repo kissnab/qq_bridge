@@ -20,6 +20,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/output"
 	"github.com/kissnab/claude_bridge/internal/router"
+	"github.com/kissnab/claude_bridge/internal/scheduler"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/usage"
 	"github.com/kissnab/claude_bridge/internal/wake"
@@ -53,6 +54,7 @@ type App struct {
 	Runner  *brain.Runner
 	Wake    *wake.Orchestrator
 	Router  *router.Router
+	Sched   *scheduler.Scheduler
 
 	Cfg     config.Config
 	Paths   Paths
@@ -148,6 +150,14 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	rtcfg := router.DefaultConfig()
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
 	a.Router = router.New(db, a.Wake, id, rtcfg, nil, log)
+	// 09：定时任务。处理器在 Run 之前注册（00 §12）
+	a.Sched = scheduler.New(db, nil, log)
+	a.Router.SetJobs(a.Sched)
+	a.Ingest.SetHooks(a.Sender, a.Router)
+	a.Sched.Register(a.Router.DelayedHandler())
+	a.Sched.Register(a.sessionSweep())
+	a.Sched.Register(a.retention())
+	a.Sched.Register(ops.TokenReminder(a.Alerter, sec.ClaudeIssuedAt, nil))
 	a.Wake.SetNotifier(a.Router)
 	a.Sender.SetNotifier(a.Router)
 	a.Ingest.SetRouter(a.Router)
@@ -169,6 +179,10 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		_ = a.Wake.BrainStates().ReportFault(ctx, wake.BrainConfigError, err.Error())
 	}
 	if err := a.Wake.Recover(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := a.Sched.Recover(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -246,6 +260,7 @@ func (a *App) Run(ctx context.Context) {
 	}()
 	go a.watchDown(ctx)
 	go a.Wake.Run(ctx)
+	go a.Sched.Run(ctx)
 	go a.Wake.BrainStates().RunRecovery(ctx, a.proxyCheck)
 	go a.Router.Rescan(ctx)
 	for {

@@ -48,7 +48,7 @@ func start(t *testing.T) *env {
 	cfg.OneBot.ReconnectMin.Duration = 20 * time.Millisecond
 	cfg.OneBot.ReconnectMax.Duration = 50 * time.Millisecond
 	cfg.Ops.StatusInterval.Duration = 100 * time.Millisecond
-	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("tok")}, nil)
+	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("tok"), ClaudeIssuedAt: time.Now().Format("2006-01-02")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestAuthFailedAlert(t *testing.T) {
 	cfg.Identity.SelfQQ, cfg.Identity.MaintainerQQ = selfQQ, maintQQ
 	cfg.Paths.Data = dir
 	cfg.OneBot.URL = f.URL()
-	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("wrong")}, nil)
+	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("wrong"), ClaudeIssuedAt: time.Now().Format("2006-01-02")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

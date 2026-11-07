@@ -55,7 +55,7 @@ func startP1(t *testing.T, runs ...map[string]any) *p1env {
 	cfg.Brain.ClaudeBin = fakeClaude
 	cfg.OneBot.URL = f.URL()
 	cfg.OneBot.ReconnectMin.Duration, cfg.OneBot.ReconnectMax.Duration = 20*time.Millisecond, 50*time.Millisecond
-	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("tok"), ClaudeToken: config.NewSecret("x")}, nil,
+	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("tok"), ClaudeToken: config.NewSecret("x"), ClaudeIssuedAt: time.Now().Format("2006-01-02")}, nil,
 		WithClaudeEnv("FAKE_CLAUDE_SCRIPT="+filepath.Join(dir, "script.json"), "FAKE_CLAUDE_STATE="+state))
 	if err != nil {
 		t.Fatal(err)

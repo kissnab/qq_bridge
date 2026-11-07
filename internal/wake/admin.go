@@ -73,3 +73,40 @@ func (o *Orchestrator) ResetSession(ctx context.Context, chat core.ChatKey, by s
 	})
 	return n, err
 }
+
+// SweepSessions 是 session_sweep 任务（03 §6.4）：带私聊信息的会话空闲超过 12 分钟，或距第一次注入超过 1 小时，提前关闭。
+// 只改仍然 active、并且没有运行中唤醒的会话；其他轮换条件只在下一次选择会话时检查。
+func (o *Orchestrator) SweepSessions(ctx context.Context) error {
+	now := o.d.Clock.Now()
+	return o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		ss, err := store.List[store.Session](ctx, tx, "", 0, "state = ? AND first_private_injection_at > 0", "active")
+		if err != nil {
+			return err
+		}
+		for _, s := range ss {
+			idle := now.Sub(s.LastUsedAt)
+			if s.LastUsedAt.IsZero() {
+				idle = now.Sub(s.OpenedAt)
+			}
+			if idle <= 12*time.Minute && now.Sub(s.FirstPrivateInjectionAt) <= time.Hour {
+				continue
+			}
+			if n, err := store.Count[store.Wake](ctx, tx, "chat = ? AND state IN ?", string(s.Chat), []string{StateRunning, StatePublishPending}); err != nil || n > 0 {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			n, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "closed", "closed_at": store.Ms(now), "close_reason": "privacy"}, "ses_id = ? AND state = ?", s.ID, "active")
+			if err != nil {
+				return err
+			}
+			if n == 1 {
+				if err := o.decide(ctx, tx, "session", s.ID, "closed", "SESSION_CLOSED", map[string]any{"reason": "privacy", "by": "session_sweep"}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
