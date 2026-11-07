@@ -1,0 +1,42 @@
+// Package wake 是唤醒编排（03）：排队、合并、防抖、优先级和并发槽，闸门，选择或重建 Claude 会话，驱动尝试，
+// 发布或按失败处理，维护处理位置，启动恢复。
+package wake
+
+import (
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/usage"
+)
+
+// Kind 是一种唤醒类型的注册项（03 §2、§12）。
+type Kind struct {
+	Name        string
+	Priority    int
+	Scope       usage.Scope
+	Quiet       time.Duration // 防抖：等待安静（03 §3.3）
+	MaxWait     time.Duration // 防抖：最长等待
+	MaxAttempts int           // 0 表示默认值（03 §8：2 次）
+	Tools       []string
+}
+
+// P1 的唤醒类型（03 §2）。
+var (
+	KindPrivate  = Kind{Name: "chat_private", Priority: 2, Scope: usage.ScopePrivate, Quiet: 3 * time.Second, MaxWait: 10 * time.Second}
+	KindMention  = Kind{Name: "chat_mention", Priority: 2, Scope: usage.ScopeMention, Quiet: 3 * time.Second, MaxWait: 8 * time.Second}
+	KindFollowUp = Kind{Name: "chat_follow_up", Priority: 3, Scope: usage.ScopeFollowUp, Quiet: 3 * time.Second, MaxWait: 8 * time.Second}
+)
+
+// Kinds 按名字查找唤醒类型。
+var Kinds = map[string]Kind{KindPrivate.Name: KindPrivate, KindMention.Name: KindMention, KindFollowUp.Name: KindFollowUp}
+
+// 唤醒的状态（03 §11）。
+const (
+	StateQueued         = "queued"
+	StateDeferred       = "deferred"
+	StateRunning        = "running"
+	StatePublishPending = "publish_pending"
+	StateSucceeded      = "succeeded"
+	StateCancelled      = "cancelled"
+	StateMerged         = "merged"
+	StateAbandoned      = "abandoned"
+)

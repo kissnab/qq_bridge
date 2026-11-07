@@ -587,3 +587,6 @@ func (p *Processor) SetCommands(c CommandSink) { p.d.Commands = c }
 
 // SetAlerts 接上告警（12）。必须在开始处理事件之前调用。
 func (p *Processor) SetAlerts(a AlertSink) { p.d.Alerts = a }
+
+// SetRouter 接上唤醒判断（02）。必须在开始处理事件之前调用。
+func (p *Processor) SetRouter(r Router) { p.d.Router = r }

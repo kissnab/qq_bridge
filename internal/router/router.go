@@ -1,0 +1,350 @@
+// Package router 是唤醒判断（02）。P1：明确信号、接话跟进、按人限制；注意力（P3）不在这里。
+package router
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/wake"
+)
+
+// Enqueuer 是 03 的 Enqueue。
+type Enqueuer interface {
+	Enqueue(ctx context.Context, req wake.Request) (wake.EnqueueResult, error)
+}
+
+// Config 是唤醒判断的参数 [初始值，02 §10]。
+type Config struct {
+	FollowWindow    time.Duration
+	FollowInterval  time.Duration
+	ChainMax        int
+	DailyPerGroup   int
+	DailyTotal      int
+	MentionDeadline time.Duration
+	StaleBackfill   time.Duration
+	IgnoredSenders  []int64
+	// 按人限制（02 §5.1）：10 分钟、1 小时内新建的唤醒
+	GroupLimit10m, GroupLimit1h     int
+	PrivateLimit10m, PrivateLimit1h int
+}
+
+// DefaultConfig 是初始值。
+func DefaultConfig() Config {
+	return Config{FollowWindow: 3 * time.Minute, FollowInterval: 30 * time.Second, ChainMax: 6, DailyPerGroup: 30, DailyTotal: 100,
+		MentionDeadline: 2 * time.Hour, StaleBackfill: 2 * time.Hour, GroupLimit10m: 5, GroupLimit1h: 15, PrivateLimit10m: 10, PrivateLimit1h: 30}
+}
+
+// Router 实现 ingest.Router、output.SentNotifier、wake.Notifier。
+type Router struct {
+	db    *store.DB
+	enq   Enqueuer
+	id    core.Identity
+	cfg   Config
+	clock core.Clock
+	log   *slog.Logger
+
+	mu       sync.Mutex
+	chatLock map[core.ChatKey]*sync.Mutex
+	follow   sync.Mutex // 全群共用的跟进合计（02 §3.5 第 4 步）
+	delayed  map[string]*time.Timer
+	ignored  map[core.PersonKey]bool
+}
+
+// New 创建 Router。
+func New(db *store.DB, enq Enqueuer, id core.Identity, cfg Config, clock core.Clock, log *slog.Logger) *Router {
+	if clock == nil {
+		clock = core.SystemClock{}
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	r := &Router{db: db, enq: enq, id: id, cfg: cfg, clock: clock, log: log.With("module", "02"), chatLock: map[core.ChatKey]*sync.Mutex{},
+		delayed: map[string]*time.Timer{}, ignored: map[core.PersonKey]bool{}}
+	for _, q := range cfg.IgnoredSenders {
+		r.ignored[core.QQPerson(q)] = true
+	}
+	return r
+}
+
+func (r *Router) lock(chat core.ChatKey) func() {
+	r.mu.Lock()
+	l, ok := r.chatLock[chat]
+	if !ok {
+		l = &sync.Mutex{}
+		r.chatLock[chat] = l
+	}
+	r.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+func (r *Router) decide(ctx context.Context, seq int64, outcome string, reason core.ReasonCode, detail map[string]any) {
+	_ = r.db.Write(ctx, func(tx *store.Tx) error {
+		return tx.InsertDecision(ctx, store.Decision{At: r.clock.Now(), Module: "02", SubjectType: "message", SubjectID: "m" + itoa(seq), Outcome: outcome, Reason: reason, Detail: detail})
+	})
+}
+
+// OnMessage 实现 ingest.Router（02 §2）。
+func (r *Router) OnMessage(ctx context.Context, seq int64) { r.submit(ctx, seq, "") }
+
+// OnEnriched：补全后变成明确信号时重新判断；明确信号只给一次（02 §3.5）。
+func (r *Router) OnEnriched(ctx context.Context, seq int64) { r.submit(ctx, seq, "ROUTE_ENRICHED") }
+
+// Resubmit：推迟到期时重新检查全部限制（02 §5.2）。
+func (r *Router) Resubmit(ctx context.Context, seq int64) { r.submit(ctx, seq, "ROUTE_RESUBMIT") }
+
+var explicit = map[core.ReasonCode]bool{"ROUTE_PRIVATE": true, "ROUTE_AT_ME": true, "ROUTE_REPLY_TO_ME": true, "ROUTE_NAME_MENTION": true}
+
+// submit 是统一的提交入口（02 §3.5）：同一会话串行，每次都重新读取当前的状态，按规则和全部限制判断。
+func (r *Router) submit(ctx context.Context, seq int64, via core.ReasonCode) {
+	m, err := r.db.GetMessage(ctx, seq)
+	if err != nil || m.Kind != core.KindChat || m.FromSelf {
+		return
+	}
+	defer r.lock(m.Chat)()
+	now := r.clock.Now()
+	if !r.id.IsMaintainerChat(m.Chat) {
+		if c, ok, _ := r.db.GetChat(ctx, m.Chat); !ok || c.Status != store.ChatActive {
+			r.decide(ctx, seq, "hold", "ROUTE_CHAT_INACTIVE", nil)
+			return
+		}
+	}
+	typ, _, _ := core.ParseChat(m.Chat)
+	if via == "ROUTE_ENRICHED" && r.hadExplicit(ctx, seq) {
+		return
+	}
+	// 第 1 条：不触发唤醒的发送者（02 §3.3）
+	if r.ignored[m.Sender] {
+		r.decide(ctx, seq, "hold", "ROUTE_IGNORED_SENDER", nil)
+		return
+	}
+	// 第 2 条：补齐到的旧消息（02 §3.4）
+	if m.Origin == "backfill" && typ == core.ChatGroup && now.Sub(m.PlatformTime) > r.cfg.StaleBackfill {
+		r.decide(ctx, seq, "hold", "ROUTE_STALE_BACKFILL", nil)
+		return
+	}
+	var reason core.ReasonCode
+	kind := ""
+	var deadline time.Time
+	switch {
+	case typ == core.ChatPrivate:
+		reason, kind = "ROUTE_PRIVATE", wake.KindPrivate.Name
+	case m.AtMe:
+		reason, kind, deadline = "ROUTE_AT_ME", wake.KindMention.Name, m.PlatformTime.Add(r.cfg.MentionDeadline)
+	case m.ReplyToMe:
+		reason, kind, deadline = "ROUTE_REPLY_TO_ME", wake.KindMention.Name, m.PlatformTime.Add(r.cfg.MentionDeadline)
+	case m.NameMention:
+		reason, kind, deadline = "ROUTE_NAME_MENTION", wake.KindMention.Name, m.PlatformTime.Add(r.cfg.MentionDeadline)
+	}
+	if kind != "" {
+		if via == "ROUTE_RESUBMIT" && r.hadExplicit(ctx, seq) {
+			return
+		}
+		if !r.id.IsMaintainerChat(m.Chat) && m.Sender != core.QQPerson(r.id.MaintainerQQ) {
+			if wait := r.personLimited(ctx, m, typ); wait > 0 {
+				r.delay(m, wait)
+				r.decide(ctx, seq, "delayed", "ROUTE_PERSON_LIMIT", map[string]any{"wait_s": int(wait.Seconds())})
+				return
+			}
+		}
+		r.enqueue(ctx, m, kind, reason, deadline)
+		return
+	}
+	// 第 7 条：接话跟进（02 §4）
+	if typ == core.ChatGroup {
+		if r.followUp(ctx, m, now) {
+			return
+		}
+	}
+	r.decide(ctx, seq, "hold", "ROUTE_HOLD", nil)
+}
+
+func (r *Router) hadExplicit(ctx context.Context, seq int64) bool {
+	ds, _ := r.db.Decisions(ctx, "message", "m"+itoa(seq))
+	for _, d := range ds {
+		if explicit[d.Reason] && d.Outcome == "wake" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Router) enqueue(ctx context.Context, m store.Message, kind string, reason core.ReasonCode, deadline time.Time) {
+	res, err := r.enq.Enqueue(ctx, wake.Request{Kind: kind, Chat: m.Chat, Trigger: store.Trigger{Reason: reason, MsgSeq: m.Seq, Sender: m.Sender, Deadline: core.Millis(deadline)}})
+	if err != nil {
+		r.log.Error("提交唤醒失败", "msg", m.Seq, "err", err)
+		r.decide(ctx, m.Seq, "failed", "ROUTE_ENQUEUE_FAILED", nil)
+		return
+	}
+	if res.Outcome == wake.Covered {
+		r.decide(ctx, m.Seq, "covered", "ROUTE_COVERED", nil)
+		return
+	}
+	r.decide(ctx, m.Seq, "wake", reason, map[string]any{"wake": res.Wake, "outcome": string(res.Outcome)})
+}
+
+// personLimited 按人计数新建的唤醒（02 §5.1，来源是 03 的 wakes）。超过时返回需要等待的时长。
+func (r *Router) personLimited(ctx context.Context, m store.Message, typ core.ChatType) time.Duration {
+	now := r.clock.Now()
+	l10, l1h := r.cfg.GroupLimit10m, r.cfg.GroupLimit1h
+	if typ == core.ChatPrivate {
+		l10, l1h = r.cfg.PrivateLimit10m, r.cfg.PrivateLimit1h
+	}
+	ws, err := store.List[store.Wake](ctx, r.db, "created_at", 0, "chat = ? AND origin_person = ? AND created_at >= ? AND origin_reason IN ?",
+		string(m.Chat), string(m.Sender), store.Ms(now.Add(-time.Hour)), []string{"ROUTE_PRIVATE", "ROUTE_AT_ME", "ROUTE_REPLY_TO_ME", "ROUTE_NAME_MENTION"})
+	if err != nil {
+		return 0
+	}
+	var wait time.Duration
+	if len(ws) >= l1h {
+		wait = ws[len(ws)-l1h].CreatedAt.Add(time.Hour).Sub(now)
+	}
+	n10 := 0
+	for _, w := range ws {
+		if now.Sub(w.CreatedAt) < 10*time.Minute {
+			n10++
+		}
+	}
+	if n10 >= l10 {
+		var in10 []store.Wake
+		for _, w := range ws {
+			if now.Sub(w.CreatedAt) < 10*time.Minute {
+				in10 = append(in10, w)
+			}
+		}
+		if d := in10[len(in10)-l10].CreatedAt.Add(10 * time.Minute).Sub(now); d > wait {
+			wait = d
+		}
+	}
+	return wait
+}
+
+// delay 推迟提交（02 §5.2）：同一个人、同一个会话最多一个推迟中的触发，新消息替换为最新的那条。
+// P1 用进程内的定时器；重启后由启动时的重新判断接上（02 §7）。
+func (r *Router) delay(m store.Message, wait time.Duration) {
+	key := string(m.Chat) + "|" + string(m.Sender)
+	seq := m.Seq
+	r.mu.Lock()
+	if t, ok := r.delayed[key]; ok {
+		t.Stop()
+	}
+	r.delayed[key] = time.AfterFunc(wait+time.Second, func() {
+		r.mu.Lock()
+		delete(r.delayed, key)
+		r.mu.Unlock()
+		r.Resubmit(context.Background(), seq)
+	})
+	r.mu.Unlock()
+}
+
+// followUp：窗口开着、间隔、链长和每日次数都允许时提交跟进触发（02 §4）。跟进类在全局锁内提交（02 §3.5 第 4 步）。
+func (r *Router) followUp(ctx context.Context, m store.Message, now time.Time) bool {
+	fs, ok, _ := store.Get[store.FollowupState](ctx, r.db, "chat = ?", string(m.Chat))
+	if !ok || !now.Before(fs.WindowUntil) {
+		return false
+	}
+	r.follow.Lock()
+	defer r.follow.Unlock()
+	ws, _ := store.List[store.Wake](ctx, r.db, "created_at", 0, "chat = ? AND origin_reason = ? AND created_at >= ?", string(m.Chat), "ROUTE_FOLLOW_UP", store.Ms(fs.ChainStartedAt))
+	if len(ws) >= r.cfg.ChainMax {
+		_ = r.db.Write(ctx, func(tx *store.Tx) error {
+			_, err := store.Update[store.FollowupState](ctx, tx, map[string]any{"window_until": int64(0), "closed_reason": "FOLLOWUP_CHAIN_LIMIT"}, "chat = ?", string(m.Chat))
+			return err
+		})
+		r.decide(ctx, m.Seq, "hold", "FOLLOWUP_CHAIN_LIMIT", nil)
+		return true
+	}
+	y, mo, d := now.In(time.Local).Date()
+	midnight := time.Date(y, mo, d, 0, 0, 0, 0, time.Local)
+	perGroup, _ := store.Count[store.Wake](ctx, r.db, "chat = ? AND origin_reason = ? AND created_at >= ?", string(m.Chat), "ROUTE_FOLLOW_UP", store.Ms(midnight))
+	total, _ := store.Count[store.Wake](ctx, r.db, "origin_reason = ? AND created_at >= ?", "ROUTE_FOLLOW_UP", store.Ms(midnight))
+	if int(perGroup) >= r.cfg.DailyPerGroup || int(total) >= r.cfg.DailyTotal {
+		r.decide(ctx, m.Seq, "hold", "FOLLOWUP_DAILY_LIMIT", nil)
+		return true
+	}
+	if len(ws) > 0 {
+		if next := ws[len(ws)-1].CreatedAt.Add(r.cfg.FollowInterval); now.Before(next) {
+			r.delay(m, next.Sub(now))
+			r.decide(ctx, m.Seq, "delayed", "ROUTE_FOLLOW_UP", map[string]any{"wait_s": int(next.Sub(now).Seconds())})
+			return true
+		}
+	}
+	r.enqueue(ctx, m, wake.KindFollowUp.Name, "ROUTE_FOLLOW_UP", fs.WindowUntil)
+	return true
+}
+
+// OnSent 实现 output.SentNotifier：她的群消息发出时打开或延长窗口；非跟进唤醒的回复发出后链重新开始（02 §4）。
+func (r *Router) OnSent(ctx context.Context, chat core.ChatKey, outID, wakeKind string, at time.Time) {
+	typ, _, _ := core.ParseChat(chat)
+	if typ != core.ChatGroup {
+		return
+	}
+	_ = r.db.Write(ctx, func(tx *store.Tx) error {
+		fs, ok, err := store.Get[store.FollowupState](ctx, tx, "chat = ?", string(chat))
+		if err != nil {
+			return err
+		}
+		until := at.Add(r.cfg.FollowWindow)
+		restart := wakeKind != wake.KindFollowUp.Name || !ok || !at.Before(fs.WindowUntil)
+		if !ok {
+			return store.Insert(ctx, tx, &store.FollowupState{Chat: chat, WindowUntil: until, ChainStartedAt: at})
+		}
+		set := map[string]any{"window_until": store.Ms(until), "closed_reason": ""}
+		if restart {
+			set["chain_started_at"] = store.Ms(at)
+		}
+		_, err = store.Update[store.FollowupState](ctx, tx, set, "chat = ?", string(chat))
+		return err
+	})
+}
+
+// OnPublished 实现 wake.Notifier：只记录，不改变跟进的状态（02 §2）。
+func (r *Router) OnPublished(ctx context.Context, chat core.ChatKey, wak, kind string) {}
+
+// Rescan 是启动时的重新判断（02 §7）：处理位置之后、没有成功提交记录的消息，经统一入口重新判断。
+func (r *Router) Rescan(ctx context.Context) {
+	chats, _ := r.db.ListChats(ctx, store.ChatActive)
+	for _, c := range chats {
+		cs, _, _ := store.Get[store.ChatState](ctx, r.db, "chat = ?", string(c.Key))
+		ms, _ := store.List[store.Message](ctx, r.db, "msg_seq", 200, "chat = ? AND msg_seq > ? AND kind = ? AND from_self = ?", string(c.Key), cs.ProcessedSeq, string(core.KindChat), false)
+		for _, m := range ms {
+			ds, _ := r.db.Decisions(ctx, "message", "m"+itoa(m.Seq))
+			done := false
+			for _, d := range ds {
+				if d.Module == "02" && d.Reason != "ROUTE_ENQUEUE_FAILED" {
+					done = true
+				}
+			}
+			if !done {
+				r.submit(ctx, m.Seq, "")
+			}
+		}
+	}
+}
+
+func itoa(n int64) string {
+	const digits = "0123456789"
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	for n > 0 {
+		i--
+		b[i] = digits[n%10]
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}

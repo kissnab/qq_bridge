@@ -238,3 +238,13 @@ type AttemptRef struct {
 }
 
 func (AttemptRef) TableName() string { return "attempt_refs" }
+
+// FollowupState 是接话跟进的窗口（02 §8.1）。
+type FollowupState struct {
+	Chat           core.ChatKey `gorm:"column:chat;primaryKey"`
+	WindowUntil    time.Time    `gorm:"column:window_until;serializer:millis"`
+	ChainStartedAt time.Time    `gorm:"column:chain_started_at;serializer:millis"`
+	ClosedReason   string       `gorm:"column:closed_reason"`
+}
+
+func (FollowupState) TableName() string { return "followup_state" }

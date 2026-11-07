@@ -41,8 +41,20 @@ type Config struct {
 	} `toml:"identity"`
 
 	Paths struct {
-		Data string `toml:"data"`
+		Data     string `toml:"data"`
+		Identity string `toml:"identity"` // 基础身份正文（04 §3）；文件不存在时不运行需要模型的唤醒
 	} `toml:"paths"`
+
+	Brain struct {
+		ClaudeBin    string `toml:"claude_bin"`
+		ModelChat    string `toml:"model_chat"`     // P-25
+		ModelChatLow string `toml:"model_chat_low"` // Pro 使用率 0.6 起
+		Slots        int    `toml:"slots"`
+	} `toml:"brain"`
+
+	Router struct {
+		IgnoredSenders []int64 `toml:"ignored_senders"` // 不触发唤醒的发送者，例如其他机器人（02 §3.3）
+	} `toml:"router"`
 
 	OneBot struct {
 		URL                 string   `toml:"url"`
@@ -95,6 +107,11 @@ func Defaults() Config {
 	c.Identity.Names = []string{"c小姐", "c 小姐", "C小姐", "C 小姐"}
 	c.Identity.Timezone = "Asia/Shanghai"
 	c.Paths.Data = "data"
+	c.Paths.Identity = "identity/base.md"
+	c.Brain.ClaudeBin = "claude"
+	c.Brain.ModelChat = "claude-opus-5-5"
+	c.Brain.ModelChatLow = "claude-sonnet-5-5"
+	c.Brain.Slots = 2
 	c.OneBot.URL = "ws://napcat:3001"
 	c.OneBot.ActionTimeout = dur(10 * time.Second)
 	c.OneBot.HeartbeatMisses = 3

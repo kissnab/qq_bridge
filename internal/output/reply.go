@@ -1,0 +1,205 @@
+package output
+
+import (
+	"context"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/wake"
+)
+
+// SentNotifier 是 02 的回调：她的一条回复发出时调用一次（06 §5.4、02 §2）。
+type SentNotifier interface {
+	OnSent(ctx context.Context, chat core.ChatKey, outID, wakeKind string, sentAt time.Time)
+}
+
+// SetNotifier 接上 02。
+func (s *Sender) SetNotifier(n SentNotifier) { s.notifier = n }
+
+// Kick 实现 wake.Stager：发布之后立即检查一次发送队列。
+func (s *Sender) Kick() { s.kick() }
+
+// typing 是打字延迟：每字 0.15 秒，最多 3 秒（06 §5.2）。
+func typing(text string) time.Duration {
+	d := time.Duration(utf8.RuneCountInString(text)) * 150 * time.Millisecond
+	if d > 3*time.Second {
+		d = 3 * time.Second
+	}
+	return d
+}
+
+// Stage 实现 wake.Stager：在发布事务中把回复写成待发消息（06 §2）。只能发往这次唤醒所属的会话。
+func (s *Sender) Stage(ctx context.Context, tx *store.Tx, in wake.StageInput) (int, error) {
+	now := s.clock.Now()
+	typ, _, _ := core.ParseChat(in.Chat)
+	expire := 2 * time.Minute // 06 §5.5
+	if typ == core.ChatPrivate {
+		expire = 5 * time.Minute
+	}
+	n := 0
+	add := func(kind, text string, quote int64) error {
+		o := store.Outbox{ID: core.NewID("out"), Source: "reply", WakID: in.Wak, AttID: in.Att, BatID: in.Bat, SesID: in.Ses, Chat: in.Chat, Ordinal: n,
+			Kind: kind, Text: text, QuoteSeq: quote, State: store.OutPending, PublishedAt: now, ExpiresAt: now.Add(expire)}
+		if n == 0 {
+			// 第一条：打字延迟再扣除从触发消息到发布已经过去的时间（06 §5.2）
+			d := typing(text)
+			if kind == "long" {
+				d = 2 * time.Second
+			}
+			if !in.TriggerAt.IsZero() {
+				d -= now.Sub(in.TriggerAt)
+			}
+			if d > 0 {
+				o.NextAttemptAt = now.Add(d)
+			}
+		}
+		n++
+		return store.Insert(ctx, tx, &o)
+	}
+	if in.Reply.Silent {
+		return 0, nil
+	}
+	for _, m := range in.Reply.Messages {
+		if err := add("text", m.Text, m.QuoteOf); err != nil {
+			return 0, err
+		}
+	}
+	if lf := in.Reply.LongForm; lf != nil {
+		text := lf.Body
+		if lf.Title != "" {
+			text = lf.Title + "\n\n" + lf.Body
+		}
+		if err := add("long", text, 0); err != nil {
+			return 0, err
+		}
+	}
+	if n > 0 {
+		for _, d := range in.Deps {
+			if _, err := store.InsertIgnore(ctx, tx, &store.OutboxDep{AttID: in.Att, DepOutID: d}); err != nil {
+				return 0, err
+			}
+		}
+		if err := tx.InsertDecision(ctx, store.Decision{At: now, Module: "06", SubjectType: "attempt", SubjectID: in.Att, Outcome: "staged", Reason: "SEND_STAGED",
+			Detail: map[string]any{"messages": n, "deps": len(in.Deps)}}); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
+}
+
+var (
+	mdBold  = regexp.MustCompile(`\*\*(.+?)\*\*|__(.+?)__`)
+	mdItal  = regexp.MustCompile(`(^|[^*])\*([^*\n]+)\*`)
+	mdCode  = regexp.MustCompile("`([^`\n]+)`")
+	mdHead  = regexp.MustCompile(`(?m)^#{1,6}\s+`)
+	mdList  = regexp.MustCompile(`(?m)^\s*[-*]\s+`)
+	mdFence = regexp.MustCompile("(?m)^```.*$")
+)
+
+// tidy 去掉 Markdown 格式（06 §3）：加粗、斜体、行内代码的标记，标题的 #，列表符号，代码块的围栏。
+func tidy(s string) string {
+	s = mdFence.ReplaceAllString(s, "")
+	s = mdBold.ReplaceAllString(s, "$1$2")
+	s = mdItal.ReplaceAllString(s, "$1$2")
+	s = mdCode.ReplaceAllString(s, "$1")
+	s = mdHead.ReplaceAllString(s, "")
+	s = mdList.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
+// depState 检查一条回复的依赖（06 §6）：同一次回复中前面的消息，以及 outbox_deps 中的消息。
+// 返回 "send"、"wait" 或 "cancel"。
+func (s *Sender) depState(ctx context.Context, o store.Outbox) string {
+	if o.Source != "reply" {
+		return "send"
+	}
+	var ids []string
+	prev, _ := store.List[store.Outbox](ctx, s.db, "ordinal", 0, "att_id = ? AND ordinal < ?", o.AttID, o.Ordinal)
+	deps, _ := store.List[store.OutboxDep](ctx, s.db, "", 0, "att_id = ?", o.AttID)
+	for _, d := range deps {
+		ids = append(ids, d.DepOutID)
+	}
+	others, _ := store.List[store.Outbox](ctx, s.db, "", 0, "out_id IN ?", ids)
+	wait := false
+	for _, d := range append(prev, others...) {
+		switch d.State {
+		case store.OutSent:
+		case store.OutPending, store.OutSending:
+			wait = true
+		case store.OutUnknown:
+			if d.ConfirmClosedAt.IsZero() {
+				wait = true
+			} else {
+				return "cancel"
+			}
+		default: // failed、blocked、expired、cancelled
+			return "cancel"
+		}
+	}
+	if wait {
+		return "wait"
+	}
+	return "send"
+}
+
+// cancelRest 取消这条以及同一回复中还没发出的消息（06 §6：可传递，依赖它们的回复在各自发送前也会被取消）。
+func (s *Sender) cancelRest(ctx context.Context, o store.Outbox) {
+	rest, _ := store.List[store.Outbox](ctx, s.db, "ordinal", 0, "att_id = ? AND ordinal >= ? AND state = ?", o.AttID, o.Ordinal, string(store.OutPending))
+	for _, r := range rest {
+		s.finish(ctx, r, store.OutPending, store.OutCancelled, "SEND_DEP_CANCELLED")
+	}
+}
+
+// replyPayload 组装她的回复的消息段（06 §5.4 第 2 步）。长内容用合并转发（06 §4.3；文转图在镜像带上字体后加入）。
+func (s *Sender) replyPayload(ctx context.Context, o store.Outbox, text string, typ core.ChatType, target int64) (string, map[string]any, []core.Segment) {
+	if o.Kind == "long" {
+		paras := strings.Split(text, "\n\n")
+		for len(paras) > 100 { // 段落多于 100 个时，相邻的段落合并到同一个节点中
+			var merged []string
+			for i := 0; i < len(paras); i += 2 {
+				if i+1 < len(paras) {
+					merged = append(merged, paras[i]+"\n\n"+paras[i+1])
+				} else {
+					merged = append(merged, paras[i])
+				}
+			}
+			paras = merged
+		}
+		var nodes []map[string]any
+		for _, p := range paras {
+			if strings.TrimSpace(p) == "" {
+				continue
+			}
+			nodes = append(nodes, map[string]any{"type": "node", "data": map[string]any{"user_id": s.id.SelfQQ, "nickname": "c小姐",
+				"content": []map[string]any{{"type": "text", "data": map[string]any{"text": p}}}}})
+		}
+		action, params := "send_private_forward_msg", map[string]any{"user_id": target, "messages": nodes}
+		if typ == core.ChatGroup {
+			action, params = "send_group_forward_msg", map[string]any{"group_id": target, "messages": nodes}
+		}
+		return action, params, []core.Segment{{Type: "forward", Data: map[string]any{"text": text}}}
+	}
+	var msg []map[string]any
+	var segs []core.Segment
+	if o.QuoteSeq != 0 {
+		if q, ok, _ := store.Get[store.Message](ctx, s.db, "msg_seq = ?", o.QuoteSeq); ok && q.Chat == o.Chat && q.PlatformID != "" {
+			msg = append(msg, map[string]any{"type": "reply", "data": map[string]any{"id": q.PlatformID}})
+			segs = append(segs, core.Segment{Type: "reply", Data: map[string]any{"platform_id": q.PlatformID}})
+		}
+	}
+	msg = append(msg, map[string]any{"type": "text", "data": map[string]any{"text": text}})
+	segs = append(segs, core.Segment{Type: "text", Data: map[string]any{"text": text}})
+	action, params := "send_private_msg", map[string]any{"user_id": target, "message": msg}
+	if typ == core.ChatGroup {
+		action, params = "send_group_msg", map[string]any{"group_id": target, "message": msg}
+	}
+	return action, params, segs
+}
+
+// leakRules 是发送前最后一道检查用的标记列表，和 05 §5.3 同一份。
+var leakRules = brain.DefaultRules()

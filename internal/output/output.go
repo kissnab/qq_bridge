@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/channel/onebot"
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
@@ -33,6 +34,8 @@ type Sender struct {
 	clock core.Clock
 	log   *slog.Logger
 	wake  chan struct{}
+
+	notifier SentNotifier
 
 	rateMu   sync.Mutex
 	sentLog  []sentAt // 最近一分钟的发送，频率限制用（06 §9.3）
@@ -232,7 +235,35 @@ func (s *Sender) sendOne(ctx context.Context, o store.Outbox) {
 		s.finish(ctx, o, store.OutPending, store.OutCancelled, "SEND_CHAT_INACTIVE")
 		return
 	}
+	// 发送依赖（06 §6）
+	switch s.depState(ctx, o) {
+	case "wait":
+		return
+	case "cancel":
+		s.cancelRest(ctx, o)
+		return
+	}
 	text := strings.TrimSpace(o.Text)
+	if o.Source == "reply" {
+		if brain.Leaked(text, leakRules) { // 最后的泄漏检查：命中就不发，告警（06 §3）
+			s.finish(ctx, o, store.OutPending, store.OutBlocked, "SEND_BLOCKED_LEAK")
+			s.cancelRest(ctx, o)
+			return
+		}
+		text = tidy(text)
+		if o.Kind != "long" {
+			if r := []rune(text); len(r) > 500 {
+				text = string(r[:500])
+			}
+			if o.Ordinal > 0 { // 后面每条：打字延迟（06 §5.2）
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(typing(text)):
+				}
+			}
+		}
+	}
 	if text == "" {
 		s.finish(ctx, o, store.OutPending, store.OutBlocked, "SEND_EMPTY")
 		return
@@ -253,12 +284,19 @@ func (s *Sender) sendOne(ctx context.Context, o store.Outbox) {
 		return
 	}
 	o.SendStartedAt = started
-	action, params := "send_private_msg", map[string]any{"user_id": target}
-	if typ == core.ChatGroup {
-		action, params = "send_group_msg", map[string]any{"group_id": target}
+	var action string
+	var params map[string]any
+	var segs []core.Segment
+	if o.Source == "reply" {
+		action, params, segs = s.replyPayload(ctx, o, text, typ, target)
+	} else {
+		action, params = "send_private_msg", map[string]any{"user_id": target}
+		if typ == core.ChatGroup {
+			action, params = "send_group_msg", map[string]any{"group_id": target}
+		}
+		segs = []core.Segment{{Type: "text", Data: map[string]any{"text": text}}}
+		params["message"] = []map[string]any{{"type": "text", "data": map[string]any{"text": text}}}
 	}
-	segs := []core.Segment{{Type: "text", Data: map[string]any{"text": text}}}
-	params["message"] = []map[string]any{{"type": "text", "data": map[string]any{"text": text}}}
 	resp, err := s.ch.DoLate(ctx, action, params, func(r onebot.Response) { s.late(context.WithoutCancel(ctx), o, segs, r) })
 	switch {
 	case errors.Is(err, onebot.ErrChannelDown):
@@ -337,6 +375,13 @@ func (s *Sender) succeeded(ctx context.Context, o store.Outbox, segs []core.Segm
 		return
 	}
 	s.noteSent(o.Chat, now)
+	if o.Source == "reply" && s.notifier != nil {
+		kind := ""
+		if w, ok, _ := store.Get[store.Wake](ctx, s.db, "wak_id = ?", o.WakID); ok {
+			kind = w.Kind
+		}
+		s.notifier.OnSent(ctx, o.Chat, o.ID, kind, now)
+	}
 }
 
 func (s *Sender) link(ctx context.Context, tx *store.Tx, seq int64, outID, source string) error {

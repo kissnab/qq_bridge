@@ -1,0 +1,429 @@
+package wake
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/ctxbuild"
+	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/usage"
+)
+
+// Brain 是 05 的运行接口。
+type Brain interface {
+	Run(ctx context.Context, spec brain.RunSpec) brain.Result
+}
+
+// StageInput 是交给 06 结果处理器的内容（06 §2）。
+type StageInput struct {
+	Wak, Att, Bat, Ses string
+	Chat               core.ChatKey
+	Reply              brain.ChatReply
+	Deps               []string
+	TriggerAt          time.Time // 触发消息的时间，打字延迟扣除思考时间用（06 §5.2）
+}
+
+// Stager 是 06 的结果处理器：在发布事务中把回复写成待发消息（06 §2）。
+type Stager interface {
+	Stage(ctx context.Context, tx *store.Tx, in StageInput) (int, error)
+	Kick()
+}
+
+// Notifier 是 02 的回调：发布成功并且有待发消息时调用（03 §5.2）。
+type Notifier interface {
+	OnPublished(ctx context.Context, chat core.ChatKey, wak, kind string)
+}
+
+// Config 是编排的参数 [初始值]。
+type Config struct {
+	Slots          int
+	MaxAttempts    int
+	MaxTurns       int
+	AttemptTimeout time.Duration
+	ModelChat      string // 聊天默认（P-25）
+	ModelChatLow   string // Pro 使用率 0.6 起新会话使用
+	BackoffDefault time.Duration
+	BackoffServer  time.Duration
+	DeliveryRetry  time.Duration
+	StopWait       time.Duration
+	// 会话轮换（03 §6.2）
+	IdleCache, IdleLong           time.Duration
+	IdleCacheTokens, TooLongToken int64
+}
+
+// DefaultConfig 是初始值。
+func DefaultConfig() Config {
+	return Config{Slots: 2, MaxAttempts: 2, MaxTurns: 8, AttemptTimeout: 120 * time.Second, ModelChat: "claude-opus-5-5", ModelChatLow: "claude-sonnet-5-5",
+		BackoffDefault: 5 * time.Second, BackoffServer: 30 * time.Second, DeliveryRetry: 30 * time.Second, StopWait: 30 * time.Second,
+		IdleCache: 55 * time.Minute, IdleLong: 6 * time.Hour, IdleCacheTokens: 20000, TooLongToken: 40000}
+}
+
+// Deps 是编排器的依赖。
+type Deps struct {
+	DB       *store.DB
+	Brain    Brain
+	Builder  *ctxbuild.Builder
+	Ledger   *usage.Ledger
+	Stager   Stager
+	Notifier Notifier
+	Identity core.Identity
+	Config   Config
+	Clock    core.Clock
+	Log      *slog.Logger
+}
+
+// Orchestrator 是唤醒编排器。
+type Orchestrator struct {
+	d      Deps
+	brain  *BrainStates
+	kick   chan struct{}
+	mu     sync.Mutex
+	active map[core.ChatKey]bool // 正在运行的会话（槽位）
+	wg     sync.WaitGroup
+}
+
+// New 创建编排器。
+func New(d Deps) *Orchestrator {
+	if d.Clock == nil {
+		d.Clock = core.SystemClock{}
+	}
+	if d.Log == nil {
+		d.Log = slog.Default()
+	}
+	d.Log = d.Log.With("module", "03")
+	if d.Config.Slots == 0 {
+		d.Config = DefaultConfig()
+	}
+	return &Orchestrator{d: d, brain: &BrainStates{db: d.DB, clock: d.Clock}, kick: make(chan struct{}, 1), active: map[core.ChatKey]bool{}}
+}
+
+// BrainStates 返回大脑状态的读写入口。
+func (o *Orchestrator) BrainStates() *BrainStates { return o.brain }
+
+func (o *Orchestrator) wakeUp() {
+	select {
+	case o.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (o *Orchestrator) decide(ctx context.Context, tx *store.Tx, subj, id, outcome string, reason core.ReasonCode, detail map[string]any) error {
+	return tx.InsertDecision(ctx, store.Decision{At: o.d.Clock.Now(), Module: "03", SubjectType: subj, SubjectID: id, Outcome: outcome, Reason: reason, Detail: detail})
+}
+
+// ---- 入队（03 §3） ----
+
+// Request 是一个唤醒请求（03 §3.1）。
+type Request struct {
+	Kind      string
+	Chat      core.ChatKey
+	Trigger   store.Trigger
+	NotBefore time.Time
+}
+
+// Outcome 是入队的结果（02 §5.1 按它计数）。
+type Outcome string
+
+const (
+	Created Outcome = "created"
+	Merged  Outcome = "merged"
+	Covered Outcome = "covered"
+)
+
+// EnqueueResult 是 Enqueue 的返回（03 §12）。
+type EnqueueResult struct {
+	Wake    string
+	Outcome Outcome
+}
+
+// processed 返回会话的处理位置。
+func processed(ctx context.Context, q store.Querier, chat core.ChatKey) (int64, error) {
+	cs, _, err := store.Get[store.ChatState](ctx, q, "chat = ?", string(chat))
+	return cs.ProcessedSeq, err
+}
+
+// recompute 按剩余触发中优先级最高的一个重新计算类型和优先级，并按防抖计算 not_before（03 §3.2、§3.3）。
+func recompute(w *store.Wake, floor time.Time) {
+	best := -1
+	for i, t := range w.Triggers {
+		k := Kinds[t.Kind]
+		if best < 0 || k.Priority < Kinds[w.Triggers[best].Kind].Priority {
+			best = i
+		}
+	}
+	if best < 0 {
+		return
+	}
+	k := Kinds[w.Triggers[best].Kind]
+	w.Kind, w.Priority = k.Name, k.Priority
+	var last time.Time
+	for _, t := range w.Triggers {
+		if ta := core.FromMillis(t.RequestedAt); ta.After(last) {
+			last = ta
+		}
+	}
+	nb := last.Add(k.Quiet)
+	if max := w.FirstTriggerAt.Add(k.MaxWait); max.Before(nb) {
+		nb = max
+	}
+	if floor.After(nb) {
+		nb = floor
+	}
+	w.NotBefore = nb
+}
+
+// Enqueue 提交一个唤醒请求（03 §3.1–§3.4）。在一个写事务中：覆盖检查、并入待执行的唤醒或新建。
+func (o *Orchestrator) Enqueue(ctx context.Context, req Request) (EnqueueResult, error) {
+	k, ok := Kinds[req.Kind]
+	if !ok {
+		return EnqueueResult{}, errors.New("未注册的唤醒类型：" + req.Kind)
+	}
+	now := o.d.Clock.Now()
+	req.Trigger.Kind = k.Name
+	if req.Trigger.RequestedAt == 0 {
+		req.Trigger.RequestedAt = core.Millis(now)
+	}
+	var res EnqueueResult
+	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		ps, err := processed(ctx, tx, req.Chat)
+		if err != nil {
+			return err
+		}
+		if req.Trigger.MsgSeq != 0 && req.Trigger.MsgSeq <= ps { // 时点 2：已被覆盖（03 §3.4）
+			res.Outcome = Covered
+			return nil
+		}
+		pend, found, err := store.Get[store.Wake](ctx, tx, "chat = ? AND state IN ?", string(req.Chat), []string{StateQueued, StateDeferred})
+		if err != nil {
+			return err
+		}
+		if found {
+			pend.Triggers = append(pend.Triggers, req.Trigger)
+			recompute(&pend, req.NotBefore)
+			if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"triggers_json": jsonOf(pend.Triggers), "kind": pend.Kind, "priority": pend.Priority,
+				"not_before": store.Ms(pend.NotBefore)}, "wak_id = ?", pend.ID); err != nil {
+				return err
+			}
+			res = EnqueueResult{Wake: pend.ID, Outcome: Merged}
+			return nil
+		}
+		w := store.Wake{ID: core.NewID("wak"), Chat: req.Chat, State: StateQueued, Triggers: []store.Trigger{req.Trigger}, CreatedAt: now, FirstTriggerAt: now,
+			OriginPerson: string(req.Trigger.Sender), OriginReason: string(req.Trigger.Reason)}
+		recompute(&w, req.NotBefore)
+		if err := store.Insert(ctx, tx, &w); err != nil {
+			return err
+		}
+		res = EnqueueResult{Wake: w.ID, Outcome: Created}
+		return o.decide(ctx, tx, "wake", w.ID, "created", "WAKE_CREATED", map[string]any{"kind": w.Kind, "chat": string(w.Chat)})
+	})
+	if err == nil && res.Outcome != Covered {
+		o.wakeUp()
+	}
+	return res, err
+}
+
+// ---- 调度（03 §4） ----
+
+// Run 是调度循环，直到 ctx 取消；取消后等待运行中的唤醒结束（03 §9.1）。
+func (o *Orchestrator) Run(ctx context.Context) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			done := make(chan struct{})
+			go func() { o.wg.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(o.d.Config.StopWait):
+			}
+			return
+		case <-t.C:
+		case <-o.kick:
+		}
+		o.schedule(ctx)
+	}
+}
+
+func (o *Orchestrator) schedule(ctx context.Context) {
+	now := o.d.Clock.Now()
+	cands, err := store.List[store.Wake](ctx, o.d.DB, "", 0, "state IN ? AND not_before <= ?", []string{StateQueued, StateDeferred}, store.Ms(now))
+	if err != nil {
+		o.d.Log.Error("读取待执行的唤醒失败", "err", err)
+		return
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		a, b := cands[i], cands[j]
+		if a.Priority != b.Priority {
+			return a.Priority < b.Priority
+		}
+		am, bm := o.d.Identity.IsMaintainerChat(a.Chat), o.d.Identity.IsMaintainerChat(b.Chat)
+		if am != bm {
+			return am
+		}
+		return a.NotBefore.Before(b.NotBefore)
+	})
+	for _, w := range cands {
+		o.mu.Lock()
+		full := len(o.active) >= o.d.Config.Slots
+		busy := o.active[w.Chat]
+		o.mu.Unlock()
+		if full {
+			return
+		}
+		if busy {
+			continue
+		}
+		if !o.start(ctx, w) {
+			continue
+		}
+	}
+}
+
+// start 过闸门，通过就把唤醒改为 running 并在一个 goroutine 中执行。
+func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
+	now := o.d.Clock.Now()
+	started := false
+	var run store.Wake
+	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		cur, ok, err := store.Get[store.Wake](ctx, tx, "wak_id = ?", w.ID)
+		if err != nil || !ok || (cur.State != StateQueued && cur.State != StateDeferred) {
+			return err
+		}
+		if n, _ := store.Count[store.Wake](ctx, tx, "chat = ? AND state IN ?", string(cur.Chat), []string{StateRunning, StatePublishPending}); n > 0 {
+			return nil
+		}
+		// 过期和覆盖（03 §3.4 时点 3）
+		ps, err := processed(ctx, tx, cur.Chat)
+		if err != nil {
+			return err
+		}
+		var keep []store.Trigger
+		expired := false
+		for _, t := range cur.Triggers {
+			switch {
+			case t.MsgSeq != 0 && t.MsgSeq <= ps:
+			case t.Deadline != 0 && t.Deadline < core.Millis(now):
+				expired = true
+			default:
+				keep = append(keep, t)
+			}
+		}
+		if len(keep) == 0 {
+			reason := core.ReasonCode("WAKE_COVERED")
+			if expired {
+				reason = "WAKE_EXPIRED"
+			}
+			if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateCancelled, "end_reason": string(reason), "ended_at": store.Ms(now)},
+				"wak_id = ?", cur.ID); err != nil {
+				return err
+			}
+			return o.decide(ctx, tx, "wake", cur.ID, "cancelled", reason, nil)
+		}
+		if len(keep) != len(cur.Triggers) {
+			cur.Triggers = keep
+			recompute(&cur, time.Time{})
+		}
+		if g := o.gate(ctx, tx, cur); g != "" {
+			if g == "WAKE_CHAT_INACTIVE" {
+				_, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateCancelled, "end_reason": g, "ended_at": store.Ms(now)}, "wak_id = ?", cur.ID)
+				return err
+			}
+			if cur.State == StateDeferred && cur.DeferReason == g {
+				return nil // 闸门照旧不通过：状态和原因不变，不重复写记录（03 §4.1）
+			}
+			if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateDeferred, "defer_reason": g, "triggers_json": jsonOf(cur.Triggers)},
+				"wak_id = ?", cur.ID); err != nil {
+				return err
+			}
+			return o.decide(ctx, tx, "wake", cur.ID, "deferred", core.ReasonCode(g), nil)
+		}
+		// 确定范围：(processed_seq, 最新]，整次运行不变（03 §5）
+		var top store.Message
+		if ms, err := store.List[store.Message](ctx, tx, "msg_seq DESC", 1, "chat = ?", string(cur.Chat)); err != nil {
+			return err
+		} else if len(ms) > 0 {
+			top = ms[0]
+		}
+		to := top.Seq
+		if to < ps {
+			to = ps
+		}
+		if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateRunning, "started_at": store.Ms(now), "range_from_seq": ps, "range_to_seq": to,
+			"triggers_json": jsonOf(cur.Triggers), "kind": cur.Kind, "priority": cur.Priority, "defer_reason": ""}, "wak_id = ? AND state = ?", cur.ID, cur.State); err != nil {
+			return err
+		}
+		cur.State, cur.RangeFromSeq, cur.RangeToSeq, cur.StartedAt = StateRunning, ps, to, now
+		run, started = cur, true
+		return o.decide(ctx, tx, "wake", cur.ID, "running", "WAKE_STARTED", map[string]any{"from": ps, "to": to})
+	})
+	if err != nil {
+		o.d.Log.Error("开始唤醒失败", "wake", w.ID, "err", err)
+		return false
+	}
+	if !started {
+		return false
+	}
+	o.mu.Lock()
+	o.active[run.Chat] = true
+	o.mu.Unlock()
+	o.wg.Add(1)
+	go func() {
+		defer o.wg.Done()
+		defer func() {
+			o.mu.Lock()
+			delete(o.active, run.Chat)
+			o.mu.Unlock()
+			o.wakeUp()
+		}()
+		o.execute(ctx, run)
+	}()
+	return true
+}
+
+// gate 是每次尝试之前的闸门（03 §4.2）。返回不通过的原因码，通过时为空。
+func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake) string {
+	now := o.d.Clock.Now()
+	if !o.d.Identity.IsMaintainerChat(w.Chat) {
+		if c, ok, _ := tx.GetChat(ctx, w.Chat); !ok || c.Status != store.ChatActive {
+			return "WAKE_CHAT_INACTIVE"
+		}
+	}
+	if p, ok, _ := store.Get[store.Pause](ctx, tx, "id = 1"); ok && now.Before(p.Until) {
+		return "WAKE_PAUSED"
+	}
+	if cs, ok, _ := store.Get[store.ChatState](ctx, tx, "chat = ?", string(w.Chat)); ok && now.Before(cs.MutedUntil) {
+		return "WAKE_MUTED"
+	}
+	if n, _ := store.Count[store.Batch](ctx, tx, "state IN ? AND att_id IN (SELECT att_id FROM attempts WHERE wak_id IN (SELECT wak_id FROM wakes WHERE chat = ?))",
+		[]string{"committed", "publish_failed"}, string(w.Chat)); n > 0 {
+		return "WAKE_PUBLISH_PENDING"
+	}
+	bs, _ := o.brain.get(ctx, tx)
+	if bs.State != BrainHealthy {
+		return "WAKE_BRAIN_DOWN"
+	}
+	if o.d.Ledger != nil {
+		if pro, err := o.d.Ledger.Pro(ctx); err == nil {
+			tier := usage.Tier(pro.Utilization)
+			if pro.Rejected || tier >= 0.9 {
+				return "PRO_BRAKE" // P1 的范围都是“有人找她和正在聊的会话”，只在 0.9 起暂停（03 §4.2）
+			}
+		}
+	}
+	return ""
+}
+
+func jsonOf(v any) any {
+	b, _ := jsonMarshal(v)
+	return string(b)
+}
+
+// SetNotifier 接上 02（两者互相引用）。
+func (o *Orchestrator) SetNotifier(n Notifier) { o.d.Notifier = n }

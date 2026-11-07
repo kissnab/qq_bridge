@@ -4,18 +4,25 @@ package app
 import (
 	"context"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
 
+	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/channel/onebot"
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/ctxbuild"
 	"github.com/kissnab/claude_bridge/internal/ingest"
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/output"
+	"github.com/kissnab/claude_bridge/internal/router"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/usage"
+	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
 // Paths 是数据目录下的固定路径（00 §4.1）。
@@ -41,6 +48,12 @@ func ClientOptions(cfg config.Config, sec config.Secrets) onebot.Options {
 
 // App 是组装好的 bridge。
 type App struct {
+	Ledger  *usage.Ledger
+	Builder *ctxbuild.Builder
+	Runner  *brain.Runner
+	Wake    *wake.Orchestrator
+	Router  *router.Router
+
 	Cfg     config.Config
 	Paths   Paths
 	DB      *store.DB
@@ -55,8 +68,23 @@ type App struct {
 	downSince atomic.Int64
 }
 
+// Option 调整组装（测试用）。
+type Option func(*options)
+
+type options struct {
+	claudeEnv []string
+	clock     core.Clock
+}
+
+// WithClaudeEnv 给 claude 子进程加上额外的环境变量（测试中给假 claude 传脚本路径）。
+func WithClaudeEnv(env ...string) Option { return func(o *options) { o.claudeEnv = env } }
+
 // Build 打开数据库并组装各模块。调用方负责单实例锁。
-func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog.Logger) (*App, error) {
+func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog.Logger, opts ...Option) (*App, error) {
+	var op options
+	for _, f := range opts {
+		f(&op)
+	}
 	if log == nil {
 		log = slog.Default()
 	}
@@ -92,7 +120,61 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		db.Close()
 		return nil, err
 	}
+
+	// P1：用量、上下文组装、大脑、唤醒编排、唤醒判断
+	a.Ledger = usage.New(db, usage.DefaultConfig(), nil, log)
+	ccfg := ctxbuild.DefaultConfig()
+	ccfg.IdentityPath = cfg.Paths.Identity
+	a.Builder = ctxbuild.New(db, ccfg, id, nil)
+	httpsProxy, noProxy := os.Getenv("HTTPS_PROXY"), os.Getenv("NO_PROXY")
+	rcfg := brain.Config{ClaudeBin: cfg.Brain.ClaudeBin, WorkDir: filepath.Join(cfg.Paths.Data, "ws"), AttemptRoot: filepath.Join(cfg.Paths.Data, "wakes"),
+		ConfigDir: filepath.Join(cfg.Paths.Data, "claude"), OAuthToken: sec.ClaudeToken.Value(), HTTPSProxy: httpsProxy, NoProxy: noProxy,
+		ExtraEnv: op.claudeEnv, Log: log}
+	if httpsProxy != "" {
+		rcfg.ProxyCheck = proxyCheck(httpsProxy)
+	}
+	for _, d := range []string{rcfg.WorkDir, rcfg.AttemptRoot, rcfg.ConfigDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	a.Runner = brain.NewRunner(rcfg)
+	wcfg := wake.DefaultConfig()
+	wcfg.ModelChat, wcfg.ModelChatLow, wcfg.Slots = cfg.Brain.ModelChat, cfg.Brain.ModelChatLow, cfg.Brain.Slots
+	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Runner, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Identity: id, Config: wcfg, Log: log})
+	rtcfg := router.DefaultConfig()
+	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
+	a.Router = router.New(db, a.Wake, id, rtcfg, nil, log)
+	a.Wake.SetNotifier(a.Router)
+	a.Sender.SetNotifier(a.Router)
+	a.Ingest.SetRouter(a.Router)
+	if err := ccfg.Validate(); err != nil { // 04 §5.4：预算配置矛盾时进入 config_error
+		_ = a.Wake.BrainStates().ReportFault(ctx, wake.BrainConfigError, err.Error())
+	}
+	if err := a.Wake.Recover(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return a, nil
+}
+
+// proxyCheck 经代理请求 api.anthropic.com，5 秒内收到任何 HTTP 响应就算可达（05 §4.4）。不发送令牌。
+func proxyCheck(proxy string) func(context.Context) error {
+	u, err := url.Parse(proxy)
+	return func(ctx context.Context) error {
+		if err != nil {
+			return err
+		}
+		c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(u)}}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.anthropic.com/", nil)
+		resp, err := c.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		return nil
+	}
 }
 
 func (a *App) onState(s onebot.State, reason string) {
@@ -147,6 +229,8 @@ func (a *App) Run(ctx context.Context) {
 		}
 	}()
 	go a.watchDown(ctx)
+	go a.Wake.Run(ctx)
+	go a.Router.Rescan(ctx)
 	for {
 		select {
 		case <-ctx.Done():

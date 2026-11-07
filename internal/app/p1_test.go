@@ -1,0 +1,171 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/config"
+	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/store"
+	fk "github.com/kissnab/claude_bridge/internal/testing/fakenapcat"
+)
+
+var fakeClaude string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "fakeclaude")
+	if err != nil {
+		panic(err)
+	}
+	fakeClaude = filepath.Join(dir, "claude")
+	if out, err := exec.Command("go", "build", "-o", fakeClaude, "github.com/kissnab/claude_bridge/internal/testing/fakeclaude").CombinedOutput(); err != nil {
+		panic(string(out))
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+type p1env struct {
+	*env
+	state string
+}
+
+// startP1 启动一个带身份文件和假 claude 的 bridge。runs 是假 claude 依次的输出。
+func startP1(t *testing.T, runs ...map[string]any) *p1env {
+	ctx, cancel := context.WithCancel(context.Background())
+	f := fk.New("tok", selfQQ)
+	t.Cleanup(f.Close)
+	dir, _ := os.MkdirTemp("", "cb")
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	os.WriteFile(filepath.Join(dir, "base.md"), []byte("你是 c小姐。"), 0o600)
+	state := filepath.Join(dir, "fc")
+	os.MkdirAll(state, 0o700)
+	b, _ := json.Marshal(map[string]any{"runs": runs})
+	os.WriteFile(filepath.Join(dir, "script.json"), b, 0o600)
+	cfg := config.Defaults()
+	cfg.Identity.SelfQQ, cfg.Identity.MaintainerQQ = selfQQ, maintQQ
+	cfg.Paths.Data, cfg.Paths.Identity = dir, filepath.Join(dir, "base.md")
+	cfg.Brain.ClaudeBin = fakeClaude
+	cfg.OneBot.URL = f.URL()
+	cfg.OneBot.ReconnectMin.Duration, cfg.OneBot.ReconnectMax.Duration = 20*time.Millisecond, 50*time.Millisecond
+	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("tok"), ClaudeToken: config.NewSecret("x")}, nil,
+		WithClaudeEnv("FAKE_CLAUDE_SCRIPT="+filepath.Join(dir, "script.json"), "FAKE_CLAUDE_STATE="+state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); time.Sleep(200 * time.Millisecond); a.Close() })
+	go a.Run(ctx)
+	e := &env{t: t, ctx: ctx, fake: f, a: a}
+	e.wait(func() bool { st, _, _, _ := a.DB.ChannelState(ctx); return st == "online" })
+	return &p1env{env: e, state: state}
+}
+
+func (e *p1env) waitLong(cond func() bool) {
+	e.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			e.t.Fatal("condition not met")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func reply(text string) map[string]any {
+	return map[string]any{"assistant": []map[string]any{{"id": "m1", "input": 3000, "output": 20}},
+		"result": map[string]any{"subtype": "success", "terminal_reason": "completed", "text": text, "num_turns": 1}}
+}
+
+func TestP1PrivateReply(t *testing.T) {
+	e := startP1(t, reply("在的\n怎么啦"), reply("好"))
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("在吗")))
+	// 两条回复按顺序发出（06 §5.1）
+	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 2 })
+	calls := e.fake.Calls("send_private_msg")
+	b0, _ := json.Marshal(calls[0].Params["message"])
+	b1, _ := json.Marshal(calls[1].Params["message"])
+	if !strings.Contains(string(b0), "在的") || !strings.Contains(string(b1), "怎么啦") {
+		t.Fatalf("%s %s", b0, b1)
+	}
+	// 提示词经 stdin 交给 claude，包含这条消息；系统提示词含身份和输出格式
+	stdin, _ := os.ReadFile(filepath.Join(e.state, "0.stdin"))
+	if !strings.Contains(string(stdin), "在吗") || !strings.Contains(string(stdin), `role="maintainer"`) {
+		t.Fatalf("prompt:\n%s", stdin)
+	}
+	// 回声关联为她说的话；处理位置前移
+	e.waitLong(func() bool {
+		ms, _ := e.a.DB.Messages(e.ctx, core.PrivateChat(maintQQ))
+		n := 0
+		for _, m := range ms {
+			if m.FromSelf && m.OutID != "" && m.Kind == core.KindChat {
+				n++
+			}
+		}
+		return n == 2
+	})
+	cs, _, _ := store.Get[store.ChatState](e.ctx, e.a.DB, "chat = ?", string(core.PrivateChat(maintQQ)))
+	if cs.ProcessedSeq == 0 {
+		t.Fatal("processed_seq not advanced")
+	}
+	// 用量已结算
+	atts, _ := store.List[store.Attempt](e.ctx, e.a.DB, "", 0, "state = ?", "succeeded")
+	if len(atts) != 1 {
+		t.Fatalf("attempts %+v", atts)
+	}
+	if _, ok, _ := e.a.DB.GetSettlement(e.ctx, atts[0].ID); !ok {
+		t.Fatal("not settled")
+	}
+	// 第二条消息：恢复同一个会话，不重复带入看过的消息
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("第二句")))
+	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 3 })
+	args1, _ := os.ReadFile(filepath.Join(e.state, "1.args"))
+	stdin1, _ := os.ReadFile(filepath.Join(e.state, "1.stdin"))
+	if !strings.Contains(string(args1), "--resume") || strings.Contains(string(stdin1), "在吗") || !strings.Contains(string(stdin1), "第二句") {
+		t.Fatalf("resume args/prompt wrong:\n%s\n%s", args1, stdin1)
+	}
+}
+
+// 群里不叫她：不唤醒；@ 她：唤醒并回复（02 §3.1）
+func TestP1GroupMention(t *testing.T) {
+	e := startP1(t, reply("[引用 m2] 我在"))
+	g := core.GroupChat(groupA)
+	if err := e.a.Ingest.SetStatus(e.ctx, g, store.ChatActive, "test"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	e.fake.Push(e.fake.GroupMessage(groupA, friend, "小林", fk.Text("今天好热")))
+	e.fake.Push(e.fake.GroupMessage(groupA, friend, "小林", fk.At("10001"), fk.Text(" 你在吗")))
+	e.waitLong(func() bool { return len(e.fake.Calls("send_group_msg")) >= 1 })
+	b, _ := json.Marshal(e.fake.Calls("send_group_msg")[0].Params["message"])
+	if !strings.Contains(string(b), `"reply"`) || !strings.Contains(string(b), "我在") {
+		t.Fatalf("%s", b)
+	}
+	stdin, _ := os.ReadFile(filepath.Join(e.state, "0.stdin"))
+	if !strings.Contains(string(stdin), "今天好热") || !strings.Contains(string(stdin), "@你") {
+		t.Fatalf("prompt:\n%s", stdin)
+	}
+	// 发出后打开接话跟进的窗口（02 §4.1）
+	e.waitLong(func() bool {
+		fs, ok, _ := store.Get[store.FollowupState](e.ctx, e.a.DB, "chat = ?", string(g))
+		return ok && fs.WindowUntil.After(time.Now())
+	})
+}
+
+// 没有基础身份文件：不运行模型，大脑进入 config_error
+func TestP1NoIdentity(t *testing.T) {
+	e := startP1(t, reply("不该出现"))
+	os.Remove(e.a.Cfg.Paths.Identity)
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("在吗")))
+	e.waitLong(func() bool { bs, _ := e.a.Wake.BrainStates().Get(e.ctx); return bs.State == "config_error" })
+	time.Sleep(500 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(e.state, "count")); err == nil {
+		t.Fatal("claude ran without identity")
+	}
+}

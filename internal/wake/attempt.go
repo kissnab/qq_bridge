@@ -1,0 +1,555 @@
+package wake
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/ctxbuild"
+	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/usage"
+)
+
+// outcome 是一次尝试的结果，决定唤醒接下来怎么走（03 §8）。
+type outcome int
+
+const (
+	outSucceeded outcome = iota
+	outRetry             // 计入次数，退避后再试
+	outRetryNow          // 计入次数，立即再试（session_lost）
+	outDefer             // 不计次数，延期
+	outAbandon           // 计入次数，不再试
+)
+
+// execute 执行一次唤醒：同一个范围上的若干次尝试（03 §5）。
+func (o *Orchestrator) execute(ctx context.Context, w store.Wake) {
+	k := Kinds[w.Kind]
+	max := k.MaxAttempts
+	if max == 0 {
+		max = o.d.Config.MaxAttempts
+	}
+	counted := w.AttemptsCounted
+	for seq := 1; ; seq++ {
+		if ctx.Err() != nil {
+			o.requeue(context.WithoutCancel(ctx), w, "WAKE_SHUTDOWN", counted)
+			return
+		}
+		// 每一次尝试开始之前都过闸门（03 §4.2）
+		var g string
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { g = o.gate(ctx, tx, w); return nil })
+		if g != "" {
+			o.deferWake(ctx, w, g, counted, time.Time{})
+			return
+		}
+		out, class, delay := o.attempt(ctx, w, seq)
+		switch out {
+		case outSucceeded:
+			return
+		case outDefer:
+			if errors.Is(ctx.Err(), context.Canceled) {
+				o.requeue(context.WithoutCancel(ctx), w, "WAKE_SHUTDOWN", counted)
+				return
+			}
+			o.deferWake(ctx, w, "WAKE_DEFERRED:"+class, counted, o.d.Clock.Now().Add(delay))
+			return
+		}
+		counted++
+		if out == outAbandon || counted >= max {
+			o.abandon(ctx, w, class, counted)
+			return
+		}
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+			_, err := store.Update[store.Wake](ctx, tx, map[string]any{"attempts_counted": counted}, "wak_id = ?", w.ID)
+			if err != nil {
+				return err
+			}
+			return o.decide(ctx, tx, "wake", w.ID, "retry", "WAKE_RETRY", map[string]any{"class": class})
+		})
+		if out == outRetry && delay > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(delay): // 退避期间唤醒仍是 running，占着槽位（03 §8）
+			}
+		}
+	}
+}
+
+// classOutcome 是 03 §8 的表。
+func (o *Orchestrator) classOutcome(c brain.ErrorClass) (outcome, string, time.Duration, time.Time) {
+	switch c {
+	case brain.ErrConfig, brain.ErrSpawnFailed:
+		return outDefer, BrainConfigError, 0, time.Time{}
+	case brain.ErrDeliveryRecordFailed:
+		return outDefer, "", o.d.Config.DeliveryRetry, time.Time{}
+	case brain.ErrMCPUnavailable:
+		return outDefer, BrainGatewayDown, 0, time.Time{}
+	case brain.ErrProxyUnavailable:
+		return outDefer, BrainProxyDown, 0, time.Time{}
+	case brain.ErrAuth:
+		return outDefer, BrainAuthFailed, 0, time.Time{}
+	case brain.ErrRateLimited:
+		return outDefer, BrainLimited, 0, time.Time{}
+	case brain.ErrSessionLost:
+		return outRetryNow, "", 0, time.Time{}
+	case brain.ErrServer:
+		return outRetry, "", o.d.Config.BackoffServer, time.Time{}
+	case brain.ErrOutputCap, brain.ErrTimeout, brain.ErrCrash:
+		return outRetry, "", o.d.Config.BackoffDefault, time.Time{}
+	}
+	return outAbandon, "", 0, time.Time{} // invalid_output、max_turns、over_budget
+}
+
+func (o *Orchestrator) model() string {
+	if o.d.Ledger != nil {
+		if p, err := o.d.Ledger.Pro(context.Background()); err == nil && usage.Tier(p.Utilization) >= 0.6 {
+			return o.d.Config.ModelChatLow // P-25
+		}
+	}
+	return o.d.Config.ModelChat
+}
+
+// chooseSession 选择恢复还是新建（03 §6.2）。返回会话和关闭原因（新建时）。
+func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat core.ChatKey, sysHash string, parts map[string]string) (store.Session, bool, string, error) {
+	now := o.d.Clock.Now()
+	cur, ok, err := store.Get[store.Session](ctx, tx, "chat = ? AND state = ?", string(chat), "active")
+	if err != nil {
+		return store.Session{}, false, "", err
+	}
+	reason := ""
+	model := o.model()
+	if ok {
+		idle := now.Sub(cur.LastUsedAt)
+		if cur.LastUsedAt.IsZero() {
+			idle = now.Sub(cur.OpenedAt)
+		}
+		switch {
+		case cur.Model != model:
+			reason = "model_change"
+		case cur.SystemHash != sysHash:
+			reason = "system_changed"
+		case !cur.FirstPrivateInjectionAt.IsZero() && (idle > 12*time.Minute || now.Sub(cur.FirstPrivateInjectionAt) > time.Hour):
+			reason = "privacy"
+		case idle > o.d.Config.IdleCache && cur.ContextTokens > o.d.Config.IdleCacheTokens:
+			reason = "idle_cache"
+		case idle > o.d.Config.IdleLong:
+			reason = "idle_long"
+		case cur.ContextTokens > o.d.Config.TooLongToken:
+			reason = "too_long"
+		case cur.ClaudeSessionID == "":
+			reason = "no_claude_session"
+		}
+		if reason == "" {
+			return cur, false, "", nil
+		}
+		if _, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "closed", "closed_at": store.Ms(now), "close_reason": reason},
+			"ses_id = ?", cur.ID); err != nil {
+			return store.Session{}, false, "", err
+		}
+		if err := o.decide(ctx, tx, "session", cur.ID, "closed", "SESSION_CLOSED", map[string]any{"reason": reason}); err != nil {
+			return store.Session{}, false, "", err
+		}
+	}
+	pj, _ := json.Marshal(parts)
+	s := store.Session{ID: core.NewID("ses"), Chat: chat, Model: model, SystemHash: sysHash, SystemParts: pj, State: "active", OpenedAt: now, ModelUsage: json.RawMessage(`{}`)}
+	if err := store.Insert(ctx, tx, &s); err != nil {
+		return store.Session{}, false, "", err
+	}
+	if reason == "" {
+		reason = "none"
+	}
+	return s, true, reason, o.decide(ctx, tx, "session", s.ID, "new", "SESSION_NEW", map[string]any{"reason": reason})
+}
+
+// attempt 执行一次尝试（03 §5 第 2–10 步）。返回结果、错误类别和延期或退避的时长。
+func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int) (outcome, string, time.Duration) {
+	now := o.d.Clock.Now()
+	k := Kinds[w.Kind]
+	sys, sysHash, parts, err := o.d.Builder.System()
+	if err != nil {
+		reason := "CTX_NO_IDENTITY"
+		if !errors.Is(err, ctxbuild.ErrNoIdentity) {
+			reason = err.Error()
+		}
+		_ = o.brain.ReportFault(ctx, BrainConfigError, reason)
+		return outDefer, string(brain.ErrConfig), 0
+	}
+	att := store.Attempt{ID: core.NewID("att"), WakID: w.ID, Seq: seq, RangeFromSeq: w.RangeFromSeq, RangeToSeq: w.RangeToSeq, State: "preparing", Delivery: "none", StartedAt: now}
+	bat := store.Batch{ID: core.NewID("bat"), AttID: att.ID, State: "open", CreatedAt: now}
+	att.BatID = bat.ID
+	var ses store.Session
+	var newSes bool
+	err = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		var reason string
+		var err error
+		ses, newSes, reason, err = o.chooseSession(ctx, tx, w.Chat, sysHash, parts)
+		if err != nil {
+			return err
+		}
+		att.SesID, att.SessionDecision, att.Model = ses.ID, map[bool]string{true: "new:" + reason, false: "resume"}[newSes], ses.Model
+		if err := store.Insert(ctx, tx, &bat); err != nil {
+			return err
+		}
+		return store.Insert(ctx, tx, &att)
+	})
+	if err != nil {
+		o.d.Log.Error("创建尝试失败", "wake", w.ID, "err", err)
+		return outDefer, string(brain.ErrDeliveryRecordFailed), o.d.Config.DeliveryRetry
+	}
+	triggers := make([]int64, 0, len(w.Triggers))
+	var triggerAt time.Time
+	for _, t := range w.Triggers {
+		if t.MsgSeq != 0 {
+			triggers = append(triggers, t.MsgSeq)
+			if ta := core.FromMillis(t.RequestedAt); triggerAt.IsZero() || ta.Before(triggerAt) {
+				triggerAt = ta
+			}
+		}
+	}
+	// 第 4 步：组装上下文
+	built, err := o.d.Builder.Build(ctx, ctxbuild.BuildSpec{Att: att.ID, Ses: ses.ID, NewSession: newSes, Chat: w.Chat, Kind: w.Kind,
+		FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers})
+	if err != nil {
+		if errors.Is(err, ctxbuild.ErrOverBudget) {
+			_ = o.brain.ReportFault(ctx, BrainConfigError, "CTX_OVER_BUDGET") // 03 §8：延期，不前移处理位置
+		}
+		o.endAttempt(ctx, att, bat, "", "ctx_error", false, false)
+		return outDefer, string(brain.ErrConfig), 0
+	}
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		_, err := store.Update[store.Attempt](ctx, tx, map[string]any{"ctx_manifest_id": built.ManifestID}, "att_id = ?", att.ID)
+		return err
+	})
+	att.ManifestID = built.ManifestID
+	// 第 5 步：预留
+	est := built.EstTokens + int64(len(sys)/2) + 500
+	if !newSes {
+		est = ses.ContextTokens + o.d.Ledger.OutCap() + built.EstTokens
+	}
+	tracker, err := o.d.Ledger.Begin(ctx, att.ID, k.Scope, est, newSes)
+	if err != nil {
+		o.endAttempt(ctx, att, bat, "", "BUDGET_DEFERRED", false, false)
+		var ins *usage.ErrInsufficient
+		if errors.As(err, &ins) {
+			return outDefer, "budget", 10 * time.Minute
+		}
+		return outDefer, "budget", time.Minute
+	}
+	// 第 6 步：运行。交付登记在启动子进程之前（03 §5 第 6 步）
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		_, err := store.Update[store.Attempt](ctx, tx, map[string]any{"state": "running"}, "att_id = ?", att.ID)
+		return err
+	})
+	var baseline brain.ModelUsage
+	_ = json.Unmarshal(ses.ModelUsage, &baseline)
+	resume := ""
+	if !newSes {
+		resume = ses.ClaudeSessionID
+	}
+	res := o.d.Brain.Run(ctx, brain.RunSpec{Wak: w.ID, Att: att.ID, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
+		Prompt: built.Prompt, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: k.Tools,
+		Refs: o.d.Builder.NewResolver(ctx, att.ID, ses.ID, w.Chat, built.ManifestID), ChineseContext: built.Chinese, Usage: tracker,
+		BeforeDeliver: func(ctx context.Context, run int) error {
+			return o.d.DB.Write(ctx, func(tx *store.Tx) error {
+				if run == 0 {
+					if _, err := store.Update[store.Attempt](ctx, tx, map[string]any{"delivery": "intended"}, "att_id = ? AND delivery = ?", att.ID, "none"); err != nil {
+						return err
+					}
+					return o.d.Builder.MarkSubmitted(ctx, tx, built.ManifestID, o.d.Clock.Now())
+				}
+				_, ok, err := store.Get[store.Attempt](ctx, tx, "att_id = ? AND delivery <> ?", att.ID, "none") // 校正运行之前只确认登记仍在
+				if err == nil && !ok {
+					return errors.New("交付登记不存在")
+				}
+				return err
+			})
+		}})
+	o.recordRuns(ctx, att.ID, res)
+	if res.OK {
+		if err := o.publish(ctx, w, att, bat, ses, res, built, triggerAt); err != nil {
+			o.d.Log.Error("发布失败", "wake", w.ID, "err", err)
+			// P1：发布只做本地操作，失败多半是数据库问题；按 publish_failed 挡住这个会话，等维护者处理（03 §9.2）
+			o.publishFailed(ctx, w, att, bat)
+		}
+		_ = tracker.Settle(context.WithoutCancel(ctx), false)
+		return outSucceeded, "", 0
+	}
+	// 失败（03 §8）
+	class := res.ErrorClass
+	if errors.Is(ctx.Err(), context.Canceled) {
+		class = "shutdown"
+	}
+	delivered := false
+	for _, r := range res.Runs {
+		if r.Delivered {
+			delivered = true
+		}
+	}
+	keepSession := !delivered || (res.FailedRun == 0 && class == brain.ErrSpawnFailed)
+	o.endAttempt(ctx, att, bat, string(class), "ATTEMPT_FAILED", !keepSession, delivered)
+	_ = tracker.Settle(context.WithoutCancel(ctx), res.Runs[len(res.Runs)-1].ResultJSON == nil && delivered)
+	if class == "shutdown" {
+		return outDefer, "shutdown", 0
+	}
+	out, bstate, delay, retryAt := o.classOutcome(class)
+	if bstate != "" {
+		if bstate == BrainLimited && o.d.Ledger != nil {
+			if p, err := o.d.Ledger.Pro(ctx); err == nil {
+				retryAt = p.RetryAt
+			}
+		}
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.Report(ctx, tx, bstate, string(class), retryAt) })
+	}
+	if class == brain.ErrSessionLost {
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+			_, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "lost"}, "ses_id = ?", ses.ID)
+			return err
+		})
+	}
+	return out, string(class), delay
+}
+
+// endAttempt 结束一次失败或没有开始的尝试：批次丢弃，必要时会话 lost，清单结算（00 §6.1、03 §6.3）。
+func (o *Orchestrator) endAttempt(ctx context.Context, att store.Attempt, bat store.Batch, class, reason string, loseSession, delivered bool) {
+	ctx = context.WithoutCancel(ctx)
+	now := o.d.Clock.Now()
+	state := "failed"
+	if !delivered && class == "" {
+		state = "cancelled"
+	}
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		if _, err := store.Update[store.Attempt](ctx, tx, map[string]any{"state": state, "error_class": class, "ended_at": store.Ms(now)}, "att_id = ?", att.ID); err != nil {
+			return err
+		}
+		if _, err := store.Update[store.Batch](ctx, tx, map[string]any{"state": "discarded"}, "bat_id = ? AND state = ?", bat.ID, "open"); err != nil {
+			return err
+		}
+		if att.ManifestID != "" {
+			if err := o.d.Builder.Settle(ctx, tx, att.ManifestID, false); err != nil {
+				return err
+			}
+		}
+		if loseSession {
+			if _, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "lost"}, "ses_id = ? AND state = ?", att.SesID, "active"); err != nil {
+				return err
+			}
+			if err := o.decide(ctx, tx, "session", att.SesID, "lost", "SESSION_LOST", map[string]any{"att": att.ID}); err != nil {
+				return err
+			}
+		}
+		return o.decide(ctx, tx, "attempt", att.ID, state, core.ReasonCode(map[bool]string{true: "ATTEMPT_FAILED", false: "WAKE_DEFERRED"}[class != ""]),
+			map[string]any{"class": class, "reason": reason})
+	})
+}
+
+// publish 是发布事务（00 §5.3、03 §5 第 7 步）。P1 的批次只有待发消息，标记提交和发布在一个事务中完成。
+func (o *Orchestrator) publish(ctx context.Context, w store.Wake, att store.Attempt, bat store.Batch, ses store.Session, res brain.Result, built ctxbuild.BuildResult, triggerAt time.Time) error {
+	ctx = context.WithoutCancel(ctx)
+	now := o.d.Clock.Now()
+	hasMessages := false
+	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		deps, err := o.d.Builder.Deps(ctx, tx, built.ManifestID)
+		if err != nil {
+			return err
+		}
+		n, err := o.d.Stager.Stage(ctx, tx, StageInput{Wak: w.ID, Att: att.ID, Bat: bat.ID, Ses: ses.ID, Chat: w.Chat, Reply: res.Reply, Deps: deps, TriggerAt: triggerAt})
+		if err != nil {
+			return err
+		}
+		hasMessages = n > 0
+		if _, err := store.Update[store.Batch](ctx, tx, map[string]any{"state": "published", "committed_at": store.Ms(now), "published_at": store.Ms(now)},
+			"bat_id = ? AND state = ?", bat.ID, "open"); err != nil {
+			return err
+		}
+		// 处理位置只在发布事务中前移，只前移到这次的范围末尾（03 §7）
+		if err := o.advance(ctx, tx, w.Chat, w.RangeToSeq, now, hasMessages); err != nil {
+			return err
+		}
+		if _, err := store.Update[store.Attempt](ctx, tx, map[string]any{"state": "succeeded", "ended_at": store.Ms(now), "delivery": "spawned"}, "att_id = ?", att.ID); err != nil {
+			return err
+		}
+		if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateSucceeded, "ended_at": store.Ms(now), "end_reason": "WAKE_SUCCEEDED"},
+			"wak_id = ?", w.ID); err != nil {
+			return err
+		}
+		mu, _ := json.Marshal(res.ModelUsageEnd)
+		var ctxTokens int64
+		for _, r := range res.Runs {
+			if t := r.Usage.InputSide(); t > 0 {
+				ctxTokens = t
+			}
+		}
+		if _, err := store.Update[store.Session](ctx, tx, map[string]any{"claude_session_id": res.ClaudeSessionID, "last_used_at": store.Ms(now),
+			"context_tokens": ctxTokens, "model_usage_json": string(mu), "last_wake": w.ID}, "ses_id = ?", ses.ID); err != nil {
+			return err
+		}
+		if err := o.d.Builder.Settle(ctx, tx, built.ManifestID, true); err != nil {
+			return err
+		}
+		if err := o.cover(ctx, tx, w.Chat, w.RangeToSeq); err != nil {
+			return err
+		}
+		return o.decide(ctx, tx, "wake", w.ID, "succeeded", "WAKE_SUCCEEDED", map[string]any{"messages": n, "silent": res.Reply.Silent})
+	})
+	if err != nil {
+		return err
+	}
+	o.d.Stager.Kick()
+	if hasMessages && o.d.Notifier != nil {
+		o.d.Notifier.OnPublished(ctx, w.Chat, w.ID, w.Kind)
+	}
+	return nil
+}
+
+func (o *Orchestrator) advance(ctx context.Context, tx *store.Tx, chat core.ChatKey, to int64, now time.Time, replied bool) error {
+	cs, ok, err := store.Get[store.ChatState](ctx, tx, "chat = ?", string(chat))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		cs = store.ChatState{Chat: chat}
+		if err := store.Insert(ctx, tx, &cs); err != nil {
+			return err
+		}
+	}
+	set := map[string]any{"last_wake_at": store.Ms(now)}
+	if to > cs.ProcessedSeq {
+		set["processed_seq"] = to
+	}
+	if replied {
+		set["last_reply_at"] = store.Ms(now)
+	}
+	_, err = store.Update[store.ChatState](ctx, tx, set, "chat = ?", string(chat))
+	return err
+}
+
+// cover 去掉待执行唤醒中已被覆盖的触发（03 §3.4 时点 1）。剩下的为空就取消。
+func (o *Orchestrator) cover(ctx context.Context, tx *store.Tx, chat core.ChatKey, upTo int64) error {
+	pend, ok, err := store.Get[store.Wake](ctx, tx, "chat = ? AND state IN ?", string(chat), []string{StateQueued, StateDeferred})
+	if err != nil || !ok {
+		return err
+	}
+	var keep []store.Trigger
+	for _, t := range pend.Triggers {
+		if t.MsgSeq == 0 || t.MsgSeq > upTo {
+			keep = append(keep, t)
+		}
+	}
+	if len(keep) == len(pend.Triggers) {
+		return nil
+	}
+	if len(keep) == 0 {
+		_, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateCancelled, "end_reason": "WAKE_COVERED", "ended_at": store.Ms(o.d.Clock.Now())}, "wak_id = ?", pend.ID)
+		if err != nil {
+			return err
+		}
+		return o.decide(ctx, tx, "wake", pend.ID, "cancelled", "WAKE_COVERED", nil)
+	}
+	pend.Triggers = keep
+	recompute(&pend, time.Time{})
+	_, err = store.Update[store.Wake](ctx, tx, map[string]any{"triggers_json": jsonOf(keep), "kind": pend.Kind, "priority": pend.Priority}, "wak_id = ?", pend.ID)
+	return err
+}
+
+func (o *Orchestrator) publishFailed(ctx context.Context, w store.Wake, att store.Attempt, bat store.Batch) {
+	ctx = context.WithoutCancel(ctx)
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		if _, err := store.Update[store.Batch](ctx, tx, map[string]any{"state": "publish_failed"}, "bat_id = ?", bat.ID); err != nil {
+			return err
+		}
+		_, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StatePublishPending}, "wak_id = ?", w.ID)
+		return err
+	})
+}
+
+// deferWake：唤醒回到 deferred；会话已有待执行的唤醒时并入它（03 §3.2），范围清空。
+func (o *Orchestrator) deferWake(ctx context.Context, w store.Wake, reason string, counted int, notBefore time.Time) {
+	ctx = context.WithoutCancel(ctx)
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		return o.backToPending(ctx, tx, w, StateDeferred, reason, counted, notBefore)
+	})
+}
+
+// requeue：正常停止中断的唤醒改回 queued，不计次数（03 §9.1）。
+func (o *Orchestrator) requeue(ctx context.Context, w store.Wake, reason string, counted int) {
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		return o.backToPending(ctx, tx, w, StateQueued, reason, counted, time.Time{})
+	})
+}
+
+func (o *Orchestrator) backToPending(ctx context.Context, tx *store.Tx, w store.Wake, state, reason string, counted int, notBefore time.Time) error {
+	pend, ok, err := store.Get[store.Wake](ctx, tx, "chat = ? AND state IN ? AND wak_id <> ?", string(w.Chat), []string{StateQueued, StateDeferred}, w.ID)
+	if err != nil {
+		return err
+	}
+	now := o.d.Clock.Now()
+	if ok {
+		pend.Triggers = append(pend.Triggers, w.Triggers...)
+		recompute(&pend, notBefore)
+		c := pend.AttemptsCounted
+		if counted > c {
+			c = counted // 计入次数取较大（03 §3.2）
+		}
+		if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"triggers_json": jsonOf(pend.Triggers), "kind": pend.Kind, "priority": pend.Priority,
+			"not_before": store.Ms(pend.NotBefore), "attempts_counted": c}, "wak_id = ?", pend.ID); err != nil {
+			return err
+		}
+		if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateMerged, "merged_into": pend.ID, "ended_at": store.Ms(now), "end_reason": reason},
+			"wak_id = ?", w.ID); err != nil {
+			return err
+		}
+		return o.decide(ctx, tx, "wake", w.ID, "merged", "WAKE_MERGED", map[string]any{"into": pend.ID, "reason": reason})
+	}
+	nb := notBefore
+	if nb.IsZero() {
+		nb = now
+	}
+	if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": state, "defer_reason": reason, "attempts_counted": counted, "not_before": store.Ms(nb),
+		"range_from_seq": nil, "range_to_seq": nil}, "wak_id = ?", w.ID); err != nil {
+		return err
+	}
+	return o.decide(ctx, tx, "wake", w.ID, state, map[bool]core.ReasonCode{true: "WAKE_SHUTDOWN", false: "WAKE_DEFERRED"}[reason == "WAKE_SHUTDOWN"], map[string]any{"reason": reason})
+}
+
+// abandon：在一个事务中前移处理位置、去掉被覆盖的触发、写入原因（03 §8）。
+func (o *Orchestrator) abandon(ctx context.Context, w store.Wake, class string, counted int) {
+	ctx = context.WithoutCancel(ctx)
+	now := o.d.Clock.Now()
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		if err := o.advance(ctx, tx, w.Chat, w.RangeToSeq, now, false); err != nil {
+			return err
+		}
+		if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateAbandoned, "attempts_counted": counted, "ended_at": store.Ms(now), "end_reason": "WAKE_ABANDONED"},
+			"wak_id = ?", w.ID); err != nil {
+			return err
+		}
+		if err := o.cover(ctx, tx, w.Chat, w.RangeToSeq); err != nil {
+			return err
+		}
+		return o.decide(ctx, tx, "wake", w.ID, "abandoned", "WAKE_ABANDONED", map[string]any{"class": class})
+	})
+}
+
+// recordRuns 写入每段运行的记录（05 §8.2）。
+func (o *Orchestrator) recordRuns(ctx context.Context, att string, res brain.Result) {
+	ctx = context.WithoutCancel(ctx)
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		for _, r := range res.Runs {
+			u, _ := json.Marshal(r.Usage)
+			mb, _ := json.Marshal(r.ModelBase)
+			me, _ := json.Marshal(r.ModelEnd)
+			rj := r.ResultJSON
+			if rj == nil {
+				rj = json.RawMessage(`{}`)
+			}
+			if _, err := store.InsertIgnore(ctx, tx, &store.AttemptRun{AttID: att, RunNo: r.RunNo, Kind: r.Kind, ClaudeSessionID: r.SessionID, Resumed: r.Resumed,
+				StartedAt: r.StartedAt, EndedAt: r.EndedAt, ExitStatus: r.Exit, LocalStop: r.LocalStop, InitOK: r.InitOK, Result: rj, Usage: u,
+				ModelUsageBase: mb, ModelUsageEnd: me, ErrorClass: string(r.ErrorClass), InvalidRule: r.InvalidRule, LogPath: r.LogPath}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

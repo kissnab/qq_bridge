@@ -10,6 +10,14 @@ timezone = "Asia/Shanghai"
 
 [paths]
 data = "/srv/data"
+identity = "/srv/identity/base.md"   # 基础身份正文：维护者逐字确认后放入（Q-01）；不存在时她不会开口
+
+# [brain]
+# model_chat = "claude-opus-5-5"
+# model_chat_low = "claude-sonnet-5-5"
+
+# [router]
+# ignored_senders = []   # 不触发唤醒的 QQ 号，例如其他机器人
 
 [onebot]
 url = "ws://napcat:3001"   # 只在 Compose 内部网络中

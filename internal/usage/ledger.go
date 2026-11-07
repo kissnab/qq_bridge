@@ -476,3 +476,6 @@ func Tier(util float64) float64 {
 	}
 	return 0
 }
+
+// OutCap 是单次请求的输出上限（恢复会话时第一次请求的估算要加上上一次的输出，00 §6.4）。
+func (l *Ledger) OutCap() int64 { return l.cfg.OutCap }
