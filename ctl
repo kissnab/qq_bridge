@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 dc() { docker compose --env-file deploy/versions.env --env-file deploy/local.env "$@"; }
 if [ "${1:-}" = "doctor" ]; then
-  exec dc exec -T bridge bridge doctor -config /srv/config.toml -env /srv/.env
+  dc exec -T bridge bridge doctor -config /srv/config.toml -env /srv/.env
+  exit $?
 fi
-exec dc exec -T bridge bridge ctl -config /srv/config.toml "$@"
+dc exec -T bridge bridge ctl -config /srv/config.toml "$@"
