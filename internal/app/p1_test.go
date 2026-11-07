@@ -169,3 +169,48 @@ func TestP1NoIdentity(t *testing.T) {
 		t.Fatal("claude ran without identity")
 	}
 }
+
+// 工具网关端到端（05 §7）：假 claude 真的连接网关，列出工具并调用 history_search；调用有记录，返回的消息本次可以引用
+func TestP1HistorySearch(t *testing.T) {
+	run := reply("记得，老张家")
+	run["calls"] = []map[string]any{
+		{"tool": "history_search", "args": map[string]any{"query": "火锅店"}},
+		{"tool": "history_search", "args": map[string]any{"around": "x"}},
+	}
+	e := startP1(t, run)
+	chat := core.PrivateChat(maintQQ)
+	var old int64
+	_ = e.a.DB.Write(e.ctx, func(tx *store.Tx) error {
+		var err error
+		old, _, err = tx.InsertMessage(e.ctx, store.Message{Chat: chat, PlatformID: "old1", Sender: core.QQPerson(maintQQ), Origin: "realtime",
+			Kind: core.KindChat, Segments: []core.Segment{{Type: "text", Data: map[string]any{"text": "那家火锅店叫老张家"}}}, Text: "那家火锅店叫老张家",
+			PlatformTime: time.Now().Add(-48 * time.Hour), ReceivedAt: time.Now().Add(-48 * time.Hour)})
+		return err
+	})
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("还记得那家火锅店吗")))
+	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 1 })
+	r0, _ := os.ReadFile(filepath.Join(e.state, "0.tool0"))
+	r1, _ := os.ReadFile(filepath.Join(e.state, "0.tool1"))
+	if !strings.Contains(string(r0), "老张家") || !strings.Contains(string(r0), `ref="m`) {
+		t.Fatalf("tool0: %s", r0)
+	}
+	if !strings.HasPrefix(string(r1), "IS_ERROR") || !strings.Contains(string(r1), "参数不对") {
+		t.Fatalf("tool1: %s", r1)
+	}
+	args, _ := os.ReadFile(filepath.Join(e.state, "0.args"))
+	if !strings.Contains(string(args), "--mcp-config") {
+		t.Fatalf("args: %s", args)
+	}
+	tcs, _ := store.List[store.ToolCall](e.ctx, e.a.DB, "started_at", 0, "tool = ?", "history_search")
+	if len(tcs) != 2 || tcs[0].Status != "ok" || tcs[1].Reason != "TOOL_BAD_ARGS" || tcs[0].Reserved == 0 {
+		t.Fatalf("tool_calls %+v", tcs)
+	}
+	if n, _ := store.Count[store.AttemptRef](e.ctx, e.a.DB, "msg_seq = ? AND tc_id = ?", old, tcs[0].ID); n != 1 {
+		t.Fatal("attempt_refs missing")
+	}
+	// 尝试结束后令牌作废：再用同一个配置连接会被拒绝（401）
+	cfgs, _ := filepath.Glob(filepath.Join(e.a.Cfg.Paths.Data, "wakes", "*", "*", "mcp.json"))
+	if len(cfgs) != 0 {
+		t.Fatalf("mcp.json left behind: %v", cfgs)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
+	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/usage"
 )
@@ -255,8 +256,16 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if !newSes {
 		resume = ses.ClaudeSessionID
 	}
+	// 工具：唤醒类型允许、并且网关已登记的（05 §7.3）。令牌在尝试结束时作废
+	var token string
+	var tools []string
+	if o.d.Gateway != nil && len(k.Tools) > 0 {
+		token, tools = o.d.Gateway.Open(gateway.OpenSpec{Att: att.ID, Wak: w.ID, Ses: ses.ID, Manifest: built.ManifestID, Chat: w.Chat, Kind: w.Kind,
+			Allowed: k.Tools, MaxCalls: o.d.Config.MaxToolCalls, Usage: tracker})
+		defer o.d.Gateway.Close(att.ID)
+	}
 	res := o.d.Brain.Run(ctx, brain.RunSpec{Wak: w.ID, Att: att.ID, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
-		Prompt: built.Prompt, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: k.Tools,
+		Prompt: built.Prompt, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: tools, Token: token,
 		Refs: o.d.Builder.NewResolver(ctx, att.ID, ses.ID, w.Chat, built.ManifestID), ChineseContext: built.Chinese, Usage: tracker,
 		BeforeDeliver: func(ctx context.Context, run int) error {
 			return o.d.DB.Write(ctx, func(tx *store.Tx) error {

@@ -1,0 +1,21 @@
+// Package tools 汇集她能用的工具。每个子包是一类能力，只做参数和结果的翻译；
+// 真正的逻辑在所属模块中（05 §7.3）。依赖方向：tools/* → gateway 和业务模块的接口；gateway 不依赖 tools。
+package tools
+
+import (
+	"github.com/kissnab/claude_bridge/internal/gateway"
+	"github.com/kissnab/claude_bridge/internal/tools/history"
+)
+
+// Deps 是各工具需要的业务接口。
+type Deps struct {
+	History   history.Searcher
+	ChatKinds []string // 聊天唤醒的类型
+}
+
+// All 返回所有工具的提供者，交给 gateway.Register。
+func All(d Deps) []gateway.Provider {
+	return []gateway.Provider{
+		history.Provider{S: d.History, Kinds: d.ChatKinds},
+	}
+}

@@ -236,6 +236,7 @@ func (HeldMessage) TableName() string { return "held_messages" }
 type AttemptRef struct {
 	AttID  string `gorm:"column:att_id;primaryKey"`
 	MsgSeq int64  `gorm:"column:msg_seq;primaryKey"`
+	TcID   string `gorm:"column:tc_id"`
 }
 
 func (AttemptRef) TableName() string { return "attempt_refs" }
@@ -271,3 +272,24 @@ type Job struct {
 }
 
 func (Job) TableName() string { return "jobs" }
+
+// ToolCall 是一次工具调用的记录（05 §8.1）。
+type ToolCall struct {
+	ID         string          `gorm:"column:tc_id;primaryKey"`
+	AttID      string          `gorm:"column:att_id"`
+	RunNo      int             `gorm:"column:run_no"`
+	WakID      string          `gorm:"column:wak_id"`
+	Chat       core.ChatKey    `gorm:"column:chat_key"`
+	Tool       string          `gorm:"column:tool"`
+	Args       string          `gorm:"column:args_json"`
+	Status     string          `gorm:"column:status"`
+	Reason     string          `gorm:"column:reason_code"`
+	Meta       map[string]any  `gorm:"column:result_meta_json;serializer:json"`
+	VersionIDs json.RawMessage `gorm:"column:version_ids"`
+	Writer     string          `gorm:"column:writer_state"`
+	Reserved   int64           `gorm:"column:reserved_bound"`
+	StartedAt  time.Time       `gorm:"column:started_at;serializer:millis"`
+	EndedAt    time.Time       `gorm:"column:ended_at;serializer:millis"`
+}
+
+func (ToolCall) TableName() string { return "tool_calls" }

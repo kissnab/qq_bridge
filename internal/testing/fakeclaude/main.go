@@ -5,17 +5,24 @@
 //
 //	FAKE_CLAUDE_SCRIPT  脚本文件（JSON），runs 按调用顺序依次使用
 //	FAKE_CLAUDE_STATE   状态目录：调用计数，以及每次调用的参数（N.args）和 stdin（N.stdin）
+//
+// 带 --mcp-config 并且脚本没有指定 tools 时，真的连接网关：工具列表来自网关，calls 中的工具调用真的发出，
+// 结果写到 N.toolK。
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Run 是一次调用的脚本。
@@ -25,6 +32,7 @@ type Run struct {
 	APIKeySource      string            `json:"api_key_source"`
 	MCPStatus         string            `json:"mcp_status"`
 	Tools             []string          `json:"tools"`
+	Calls             []ToolCall        `json:"calls"` // 连接网关时依次调用
 	MemoryPaths       json.RawMessage   `json:"memory_paths"`
 	AnalyticsDisabled *bool             `json:"analytics_disabled"`
 	Assistant         []Assistant       `json:"assistant"`
@@ -33,6 +41,81 @@ type Run struct {
 	NoResult          bool              `json:"no_result"`
 	ExitCode          int               `json:"exit_code"`
 	Result            *Result           `json:"result"`
+}
+
+// ToolCall 是一次工具调用。
+type ToolCall struct {
+	Tool string          `json:"tool"`
+	Args json.RawMessage `json:"args"`
+}
+
+type headerRT struct {
+	auth string
+	next http.RoundTripper
+}
+
+func (h headerRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", h.auth)
+	return h.next.RoundTrip(r)
+}
+
+// live 连接 mcp.json 中的 bridge 服务：返回状态、工具列表，并依次执行调用。
+func live(cfgPath string, calls []ToolCall, state string, n int) (string, []string) {
+	var cfg struct {
+		MCPServers map[string]struct {
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	b, err := os.ReadFile(cfgPath)
+	if err != nil || json.Unmarshal(b, &cfg) != nil {
+		return "failed", []string{}
+	}
+	srv, ok := cfg.MCPServers["bridge"]
+	if !ok {
+		return "failed", []string{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c := mcp.NewClient(&mcp.Implementation{Name: "fakeclaude", Version: "1"}, nil)
+	t := &mcp.StreamableClientTransport{Endpoint: srv.URL, MaxRetries: -1, DisableStandaloneSSE: true,
+		HTTPClient: &http.Client{Transport: headerRT{auth: srv.Headers["Authorization"], next: http.DefaultTransport}}}
+	cs, err := c.Connect(ctx, t, nil)
+	if err != nil {
+		return "failed", []string{}
+	}
+	defer cs.Close()
+	lt, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		return "failed", []string{}
+	}
+	tools := []string{}
+	for _, x := range lt.Tools {
+		tools = append(tools, "mcp__bridge__"+x.Name)
+	}
+	for k, call := range calls {
+		var args any = map[string]any{}
+		if len(call.Args) > 0 {
+			args = call.Args
+		}
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: call.Tool, Arguments: args})
+		out := ""
+		if err != nil {
+			out = "ERROR " + err.Error()
+		} else {
+			if res.IsError {
+				out = "IS_ERROR\n"
+			}
+			for _, ct := range res.Content {
+				if tc, ok := ct.(*mcp.TextContent); ok {
+					out += tc.Text
+				}
+			}
+		}
+		_ = os.WriteFile(filepath.Join(state, fmt.Sprintf("%d.tool%d", n, k)), []byte(out), 0o600)
+	}
+	return "connected", tools
 }
 
 // Assistant 是一次模型请求。
@@ -105,6 +188,15 @@ func main() {
 	}
 	if sid == "" {
 		sid = fmt.Sprintf("00000000-0000-4000-8000-%012d", n+1)
+	}
+	mcpCfg := ""
+	for i, a := range os.Args {
+		if a == "--mcp-config" && i+1 < len(os.Args) {
+			mcpCfg = os.Args[i+1]
+		}
+	}
+	if mcpCfg != "" && r.Tools == nil && r.MCPStatus == "" {
+		r.MCPStatus, r.Tools = live(mcpCfg, r.Calls, state, n)
 	}
 	if !r.NoInit {
 		if r.APIKeySource == "" {

@@ -109,7 +109,13 @@ func TestSystemEchoFirst(t *testing.T) {
 	o := e.waitOut(id, store.OutSent)
 	time.Sleep(100 * time.Millisecond)
 	ms := e.maintMsgs()
-	if len(ms) != 1 || ms[0].Kind != core.KindSystem || ms[0].OutID != id || ms[0].SelfSource != core.SelfEcho || ms[0].PlatformID != o.PlatformMessageID {
+	// 假 NapCat 先推回声再写响应，但响应直接交给等待的发送方，回声要排在事件队列中：负载高时可能响应先入库。
+	// 两条路径都只产生一条记录、标为系统消息，这是这个用例要验证的
+	if len(ms) != 1 {
+		t.Fatalf("%+v", ms)
+	}
+	src := ms[0].SelfSource
+	if ms[0].Kind != core.KindSystem || ms[0].OutID != id || (src != core.SelfEcho && src != core.SelfSendResponse) || ms[0].PlatformID != o.PlatformMessageID {
 		t.Fatalf("%+v", ms)
 	}
 	if got, _ := e.db.SearchText(e.ctx, core.PrivateChat(maintQQ), "状态", 5); len(got) != 0 {

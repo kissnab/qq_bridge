@@ -11,6 +11,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
+	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/usage"
 )
@@ -35,6 +36,12 @@ type Stager interface {
 	Kick()
 }
 
+// ToolGateway 是 05 的工具网关：尝试开始时签发令牌，结束时作废（05 §3.2、§7）。
+type ToolGateway interface {
+	Open(spec gateway.OpenSpec) (string, []string)
+	Close(att string)
+}
+
 // Notifier 是 02 的回调：发布成功并且有待发消息时调用（03 §5.2）。
 type Notifier interface {
 	OnPublished(ctx context.Context, chat core.ChatKey, wak, kind string)
@@ -45,6 +52,7 @@ type Config struct {
 	Slots          int
 	MaxAttempts    int
 	MaxTurns       int
+	MaxToolCalls   int // 整次尝试的工具调用上限（05 §10）
 	AttemptTimeout time.Duration
 	ModelChat      string // 聊天默认（P-25）
 	ModelChatLow   string // Pro 使用率 0.6 起新会话使用
@@ -61,7 +69,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{Slots: 2, MaxAttempts: 2, MaxTurns: 8, AttemptTimeout: 120 * time.Second, ModelChat: "claude-opus-5-5", ModelChatLow: "claude-sonnet-5-5",
 		BackoffDefault: 5 * time.Second, BackoffServer: 30 * time.Second, DeliveryRetry: 30 * time.Second, StopWait: 30 * time.Second,
-		IdleCache: 55 * time.Minute, IdleLong: 6 * time.Hour, IdleCacheTokens: 20000, TooLongToken: 40000}
+		IdleCache: 55 * time.Minute, IdleLong: 6 * time.Hour, IdleCacheTokens: 20000, TooLongToken: 40000, MaxToolCalls: 4}
 }
 
 // Deps 是编排器的依赖。
@@ -71,6 +79,7 @@ type Deps struct {
 	Builder  *ctxbuild.Builder
 	Ledger   *usage.Ledger
 	Stager   Stager
+	Gateway  ToolGateway // 为空时不开放工具
 	Notifier Notifier
 	Identity core.Identity
 	Config   Config

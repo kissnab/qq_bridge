@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,12 +17,14 @@ import (
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
+	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/ingest"
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/output"
 	"github.com/kissnab/claude_bridge/internal/router"
 	"github.com/kissnab/claude_bridge/internal/scheduler"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/tools"
 	"github.com/kissnab/claude_bridge/internal/usage"
 	"github.com/kissnab/claude_bridge/internal/wake"
 )
@@ -55,6 +58,8 @@ type App struct {
 	Wake    *wake.Orchestrator
 	Router  *router.Router
 	Sched   *scheduler.Scheduler
+	Gateway *gateway.Gateway
+	gwLn    net.Listener
 
 	Cfg     config.Config
 	Paths   Paths
@@ -143,10 +148,18 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 			return nil, err
 		}
 	}
+	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
+	a.Gateway = gateway.New(db, nil, log)
+	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: wake.ChatKinds()})...)
+	if a.gwLn, rcfg.GatewayURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	rcfg.ToolTimeout = a.Gateway.MaxTimeout()
 	a.Runner = brain.NewRunner(rcfg)
 	wcfg := wake.DefaultConfig()
 	wcfg.ModelChat, wcfg.ModelChatLow, wcfg.Slots = cfg.Brain.ModelChat, cfg.Brain.ModelChatLow, cfg.Brain.Slots
-	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Runner, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Identity: id, Config: wcfg, Log: log})
+	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Runner, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Identity: id, Config: wcfg, Log: log})
 	rtcfg := router.DefaultConfig()
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
 	a.Router = router.New(db, a.Wake, id, rtcfg, nil, log)
@@ -261,6 +274,11 @@ func (a *App) Run(ctx context.Context) {
 	go a.watchDown(ctx)
 	go a.Wake.Run(ctx)
 	go a.Sched.Run(ctx)
+	go func() {
+		if err := a.Gateway.Serve(ctx, a.gwLn); err != nil {
+			a.log.Error("工具网关停止", "err", err)
+		}
+	}()
 	go a.Wake.BrainStates().RunRecovery(ctx, a.proxyCheck)
 	go a.Router.Rescan(ctx)
 	for {

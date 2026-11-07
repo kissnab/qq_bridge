@@ -1,0 +1,177 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/kissnab/claude_bridge/internal/store"
+)
+
+type rt struct{ tok string }
+
+func (r rt) RoundTrip(q *http.Request) (*http.Response, error) {
+	q = q.Clone(q.Context())
+	q.Header.Set("Authorization", "Bearer "+r.tok)
+	return http.DefaultTransport.RoundTrip(q)
+}
+
+type fakeUsage struct{ fail bool }
+
+func (f *fakeUsage) ToolResult(context.Context, int64) error {
+	if f.fail {
+		return errors.New("insufficient")
+	}
+	return nil
+}
+
+type prov []ToolDef
+
+func (p prov) Tools() []ToolDef { return p }
+
+func setup(t *testing.T, defs ...ToolDef) (*Gateway, *store.DB, string) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "a.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	g := New(db, nil, nil)
+	g.Register(prov(defs))
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
+	return g, db, srv.URL
+}
+
+func connect(t *testing.T, url, tok string) (*mcp.ClientSession, error) {
+	c := mcp.NewClient(&mcp.Implementation{Name: "t", Version: "1"}, nil)
+	return c.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: url, MaxRetries: -1, DisableStandaloneSSE: true,
+		HTTPClient: &http.Client{Transport: rt{tok}}}, nil)
+}
+
+func call(t *testing.T, cs *mcp.ClientSession, name string) (string, bool) {
+	t.Helper()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Content[0].(*mcp.TextContent).Text, res.IsError
+}
+
+var obj = json.RawMessage(`{"type":"object"}`)
+
+func def(name string, h func(context.Context, Call) (Result, error)) ToolDef {
+	return ToolDef{Name: name, Description: "d", InputSchema: obj, Kinds: []string{"chat"}, Handler: h, MaxResultTokens: 50}
+}
+
+func TestTokenAndScope(t *testing.T) {
+	ok := func(context.Context, Call) (Result, error) {
+		return Result{Items: []Item{{Text: "x", Sources: []string{"s"}}}}, nil
+	}
+	g, _, url := setup(t, def("a", ok), ToolDef{Name: "b", InputSchema: obj, Kinds: []string{"reflect"}, Handler: ok})
+	if _, err := connect(t, url, "wrong"); err == nil {
+		t.Fatal("wrong token accepted")
+	}
+	tok, names := g.Open(OpenSpec{Att: "att_1", Kind: "chat", Allowed: []string{"a", "b", "c"}})
+	if len(names) != 1 || names[0] != "a" {
+		t.Fatalf("scope %v", names)
+	}
+	cs, err := connect(t, url, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lt, _ := cs.ListTools(context.Background(), nil)
+	if len(lt.Tools) != 1 || lt.Tools[0].Name != "a" {
+		t.Fatalf("list %+v", lt.Tools)
+	}
+	cs.Close()
+	g.Close("att_1")
+	if _, err := connect(t, url, tok); err == nil {
+		t.Fatal("closed token accepted")
+	}
+	if tok, _ := g.Open(OpenSpec{Att: "att_2", Kind: "chat", Allowed: []string{"b"}}); tok != "" {
+		t.Fatal("token issued with no tools")
+	}
+}
+
+func TestCallPaths(t *testing.T) {
+	g, db, url := setup(t,
+		def("ok", func(context.Context, Call) (Result, error) {
+			return Result{Items: []Item{{Text: "有来源", Sources: []string{"m1"}}, {Text: "没有来源"}}}, nil
+		}),
+		def("long", func(context.Context, Call) (Result, error) {
+			return Result{Items: []Item{{Text: strings.Repeat("长", 30), Sources: []string{"m1"}}, {Text: strings.Repeat("长", 30), Sources: []string{"m2"}}}}, nil
+		}),
+		ToolDef{Name: "slow", InputSchema: obj, Kinds: []string{"chat"}, Timeout: 50 * time.Millisecond, Handler: func(ctx context.Context, _ Call) (Result, error) {
+			<-ctx.Done()
+			return Result{}, ctx.Err()
+		}},
+		def("boom", func(context.Context, Call) (Result, error) { return Result{}, errors.New("内部错误 /secret/path") }),
+	)
+	u := &fakeUsage{}
+	tok, _ := g.Open(OpenSpec{Att: "att_1", Wak: "wak_1", Kind: "chat", Allowed: []string{"ok", "long", "slow", "boom"}, MaxCalls: 4, Usage: u})
+	cs, err := connect(t, url, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	if s, e := call(t, cs, "ok"); s != "有来源" || e {
+		t.Fatalf("ok: %q", s)
+	}
+	if s, _ := call(t, cs, "long"); strings.Count(strings.Split(s, "\n")[0], "长") != 30 || strings.Count(s, "\n") != 1 || !strings.Contains(s, "省略") {
+		t.Fatalf("long: %q", s)
+	}
+	if s, e := call(t, cs, "slow"); !e || !strings.Contains(s, "超时") {
+		t.Fatalf("slow: %q", s)
+	}
+	if s, e := call(t, cs, "boom"); !e || strings.Contains(s, "secret") {
+		t.Fatalf("boom: %q", s)
+	}
+	// 第 5 次：超过整次上限，收尾；之后再调用被拒绝
+	if s, e := call(t, cs, "ok"); !e || !strings.Contains(s, "用完") {
+		t.Fatalf("limit: %q", s)
+	}
+	if s, _ := call(t, cs, "ok"); !strings.Contains(s, "不能再用") {
+		t.Fatalf("after closing: %q", s)
+	}
+	tcs, _ := store.List[store.ToolCall](context.Background(), db, "started_at, tc_id", 0, "att_id = ?", "att_1")
+	got := []string{}
+	for _, c := range tcs {
+		got = append(got, c.Status+"/"+c.Reason)
+	}
+	want := "ok/,truncated/TOOL_RESULT_TRUNCATED,timeout/TOOL_TIMEOUT,error/TOOL_FAILED,denied/TOOL_LIMIT,denied/TOOL_AFTER_CLOSING"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("records %v", got)
+	}
+	if tcs[0].Meta["withheld_no_source"] != float64(1) {
+		t.Fatalf("meta %+v", tcs[0].Meta)
+	}
+}
+
+// 预留失败：第一次改为收尾文字（05 §7.2 第 5 步）
+func TestBudgetClosing(t *testing.T) {
+	g, db, url := setup(t, def("ok", func(context.Context, Call) (Result, error) {
+		return Result{Items: []Item{{Text: "x", Sources: []string{"m1"}}}}, nil
+	}))
+	tok, _ := g.Open(OpenSpec{Att: "att_1", Kind: "chat", Allowed: []string{"ok"}, Usage: &fakeUsage{fail: true}})
+	cs, err := connect(t, url, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	if s, e := call(t, cs, "ok"); !e || !strings.Contains(s, "额度") {
+		t.Fatalf("%q", s)
+	}
+	tc, _, _ := store.Get[store.ToolCall](context.Background(), db, "att_id = ?", "att_1")
+	if tc.Status != "budget_closing" {
+		t.Fatal(tc.Status)
+	}
+}
