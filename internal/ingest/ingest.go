@@ -273,7 +273,7 @@ func (p *Processor) handleMessage(ctx context.Context, e onebot.Event, origin st
 		}
 		rawID := core.NewID("raw")
 		inserted, err := tx.InsertRaw(ctx, store.RawEvent{ID: rawID, PostType: e.PostType, DetailType: e.MessageType, Chat: k,
-			DedupeKey: dedupe, Payload: e.Raw, ReceivedAt: now})
+			DedupeKey: dedupe, Payload: string(e.Raw), ReceivedAt: now})
 		if err != nil {
 			return err
 		}

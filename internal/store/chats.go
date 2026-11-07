@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
 
@@ -19,62 +18,138 @@ const (
 	ChatLeft     ChatStatus = "left"
 )
 
-// Chat 是 chats 表的一行。
+// Chat 是 chats 表的一行（01 §9.3）。
 type Chat struct {
-	Key         core.ChatKey
-	Type        core.ChatType
-	DisplayName string
-	Status      ChatStatus
-	StatusBy    string
-	StatusAt    time.Time
-	Epoch       int64
-	FirstSeenAt time.Time
+	Key         core.ChatKey  `gorm:"column:chat;primaryKey"`
+	Type        core.ChatType `gorm:"column:type"`
+	DisplayName string        `gorm:"column:display_name"`
+	Status      ChatStatus    `gorm:"column:status"`
+	StatusBy    string        `gorm:"column:status_by"`
+	StatusAt    time.Time     `gorm:"column:status_at;serializer:millis"`
+	Epoch       int64         `gorm:"column:status_epoch"`
+	FirstSeenAt time.Time     `gorm:"column:first_seen_at;serializer:millis"`
 }
 
-const chatCols = `chat,type,display_name,status,status_by,status_at,status_epoch,first_seen_at`
+func (Chat) TableName() string { return "chats" }
 
-func scanChat(sc interface{ Scan(...any) error }) (Chat, error) {
-	var c Chat
-	var key, typ, st string
-	var sa, fs int64
-	err := sc.Scan(&key, &typ, &c.DisplayName, &st, &c.StatusBy, &sa, &c.Epoch, &fs)
-	c.Key, c.Type, c.Status = core.ChatKey(key), core.ChatType(typ), ChatStatus(st)
-	c.StatusAt, c.FirstSeenAt = core.FromMillis(sa), core.FromMillis(fs)
-	return c, err
+// ChatAdmission 是一个准入区间（01 §5.2、§9.7）。To 为零值表示仍在准入。
+type ChatAdmission struct {
+	ID    int64        `gorm:"column:id;primaryKey;autoIncrement"`
+	Chat  core.ChatKey `gorm:"column:chat"`
+	From  time.Time    `gorm:"column:from_time;serializer:millis"`
+	To    int64        `gorm:"column:to_time;serializer:nullint"` // 毫秒；0 存 NULL
+	Epoch int64        `gorm:"column:epoch"`
 }
+
+func (ChatAdmission) TableName() string { return "chat_admissions" }
+
+// SyncState 是补齐进度（01 §9.7）。
+type SyncState struct {
+	Chat               core.ChatKey `gorm:"column:chat;primaryKey"`
+	VerifiedTime       time.Time    `gorm:"column:verified_time;serializer:millis"`
+	VerifiedPlatformID string       `gorm:"column:verified_platform_id"`
+	LastBackfillAt     time.Time    `gorm:"column:last_backfill_at;serializer:millis"`
+	LastResult         string       `gorm:"column:last_result"`
+	ResyncDueAt        time.Time    `gorm:"column:resync_due_at;serializer:millis"`
+}
+
+func (SyncState) TableName() string { return "chat_sync" }
+
+// Gap 是一条缺口（01 §6.2 第 5 步）。
+type Gap struct {
+	ID         int64           `gorm:"column:id;primaryKey;autoIncrement"`
+	Chat       core.ChatKey    `gorm:"column:chat"`
+	From       time.Time       `gorm:"column:from_time;serializer:millis"`
+	To         time.Time       `gorm:"column:to_time;serializer:millis"`
+	Reason     core.ReasonCode `gorm:"column:reason_code"`
+	DetectedAt time.Time       `gorm:"column:detected_at;serializer:millis"`
+}
+
+func (Gap) TableName() string { return "chat_gaps" }
+
+// ChannelStateRow 是通道状态（01 §9.8），只有一行。
+type ChannelStateRow struct {
+	ID           int       `gorm:"column:id;primaryKey"`
+	State        string    `gorm:"column:state"`
+	Since        time.Time `gorm:"column:since;serializer:millis"`
+	LastFrameAt  time.Time `gorm:"column:last_frame_at;serializer:millis"`
+	LastOnlineAt time.Time `gorm:"column:last_online_at;serializer:millis"`
+	Reason       string    `gorm:"column:reason"`
+}
+
+func (ChannelStateRow) TableName() string { return "channel_state" }
+
+// Person 是 people 表的一行（01 §9.4）。没有“是否维护者”的字段。
+type Person struct {
+	Key            core.PersonKey `gorm:"column:person;primaryKey"`
+	LatestNickname string         `gorm:"column:latest_nickname"`
+	IsFriend       bool           `gorm:"column:is_friend"`
+	FirstSeenAt    time.Time      `gorm:"column:first_seen_at;serializer:millis"`
+	LastSeenAt     time.Time      `gorm:"column:last_seen_at;serializer:millis"`
+}
+
+func (Person) TableName() string { return "people" }
+
+// RawEvent 是一条原始事件（01 §9.1）。
+type RawEvent struct {
+	ID         string       `gorm:"column:raw_id;primaryKey"`
+	PostType   string       `gorm:"column:post_type"`
+	DetailType string       `gorm:"column:detail_type"`
+	Chat       core.ChatKey `gorm:"column:chat"`
+	DedupeKey  string       `gorm:"column:dedupe_key"`
+	Payload    string       `gorm:"column:payload_json"`
+	ReceivedAt time.Time    `gorm:"column:received_at;serializer:millis"`
+}
+
+func (RawEvent) TableName() string { return "raw_events" }
+
+// RejectedRow 是 rejected_events 的一行：没有正文、名字和媒体字段（01 §9.2）。
+type RejectedRow struct {
+	ID         int64           `gorm:"column:id;primaryKey;autoIncrement"`
+	Chat       core.ChatKey    `gorm:"column:chat"`
+	PostType   string          `gorm:"column:post_type"`
+	DetailType string          `gorm:"column:detail_type"`
+	Reason     core.ReasonCode `gorm:"column:reason_code"`
+	Minute     int64           `gorm:"column:minute"`
+	Count      int             `gorm:"column:count"`
+	FirstAt    time.Time       `gorm:"column:first_at;serializer:millis"`
+	LastAt     time.Time       `gorm:"column:last_at;serializer:millis"`
+	Size       int             `gorm:"column:size"`
+}
+
+func (RejectedRow) TableName() string { return "rejected_events" }
 
 // GetChat 读取会话；不存在时 ok=false。
 func (t *Tx) GetChat(ctx context.Context, k core.ChatKey) (Chat, bool, error) {
-	c, err := scanChat(t.queryRow(ctx, `SELECT `+chatCols+` FROM chats WHERE chat=?`, string(k)))
-	if errors.Is(err, sql.ErrNoRows) {
-		return Chat{}, false, nil
-	}
-	return c, err == nil, err
+	return get[Chat](t.q(ctx), "chat = ?", string(k))
 }
 
 // GetChat 在读连接上读取会话。
 func (db *DB) GetChat(ctx context.Context, k core.ChatKey) (Chat, bool, error) {
-	c, err := scanChat(db.r.QueryRowContext(ctx, `SELECT `+chatCols+` FROM chats WHERE chat=?`, string(k)))
-	if errors.Is(err, sql.ErrNoRows) {
-		return Chat{}, false, nil
-	}
-	return c, err == nil, err
+	return get[Chat](db.read(ctx), "chat = ?", string(k))
 }
 
-// EnsureChat 第一次见到的会话建为 pending（01 §5.2）；已存在时只更新显示名。
+// EnsureChat 第一次见到的会话建为 pending（01 §5.2）；已存在时只在有新名字时更新显示名。
 func (t *Tx) EnsureChat(ctx context.Context, k core.ChatKey, typ core.ChatType, name string, now time.Time) (Chat, error) {
-	_, err := t.exec(ctx, `INSERT INTO chats(chat,type,display_name,status,status_at,first_seen_at) VALUES(?,?,?,?,?,?)
-		ON CONFLICT(chat) DO UPDATE SET display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE chats.display_name END`,
-		string(k), string(typ), name, string(ChatPending), core.Millis(now), core.Millis(now))
+	c, ok, err := t.GetChat(ctx, k)
 	if err != nil {
-		return Chat{}, err
+		return c, err
 	}
-	c, _, err := t.GetChat(ctx, k)
-	return c, err
+	if !ok {
+		c = Chat{Key: k, Type: typ, DisplayName: name, Status: ChatPending, StatusAt: now, FirstSeenAt: now}
+		return c, insert(t.q(ctx), &c)
+	}
+	if name != "" && name != c.DisplayName {
+		if _, err := updateWhere[Chat](t.q(ctx), map[string]any{"display_name": name}, "chat = ?", string(k)); err != nil {
+			return c, err
+		}
+		c.DisplayName = name
+	}
+	return c, nil
 }
 
 // SetChatStatus 改变会话状态：代次加一；变为 active 时开始一个准入区间，离开 active 时结束当前区间（01 §5.2）。
-// 返回改变前的状态。
+// 返回改变前的状态和改变后的会话。
 func (t *Tx) SetChatStatus(ctx context.Context, k core.ChatKey, st ChatStatus, by string, now time.Time) (ChatStatus, Chat, error) {
 	c, ok, err := t.GetChat(ctx, k)
 	if err != nil {
@@ -87,226 +162,181 @@ func (t *Tx) SetChatStatus(ctx context.Context, k core.ChatKey, st ChatStatus, b
 	if prev == st {
 		return prev, c, nil
 	}
-	ms := core.Millis(now)
-	if _, err := t.exec(ctx, `UPDATE chats SET status=?, status_by=?, status_at=?, status_epoch=status_epoch+1 WHERE chat=?`,
-		string(st), by, ms, string(k)); err != nil {
+	g := t.q(ctx)
+	if _, err := updateWhere[Chat](g, map[string]any{"status": string(st), "status_by": by, "status_at": ms(now), "status_epoch": c.Epoch + 1},
+		"chat = ?", string(k)); err != nil {
 		return "", Chat{}, err
 	}
 	if prev == ChatActive {
-		if _, err := t.exec(ctx, `UPDATE chat_admissions SET to_time=? WHERE chat=? AND to_time IS NULL`, ms, string(k)); err != nil {
+		if _, err := updateWhere[ChatAdmission](g, map[string]any{"to_time": ms(now)}, "chat = ? AND to_time IS NULL", string(k)); err != nil {
 			return "", Chat{}, err
 		}
 	}
 	if st == ChatActive {
-		if _, err := t.exec(ctx, `INSERT INTO chat_admissions(chat,from_time,epoch) VALUES(?,?,?)`, string(k), ms, c.Epoch+1); err != nil {
+		if err := insert(g, &ChatAdmission{Chat: k, From: now, Epoch: c.Epoch + 1}); err != nil {
 			return "", Chat{}, err
 		}
 		// 已核对位置设为准入时间（01 §6.1）：准入之前和停用期间都不补齐
-		if _, err := t.exec(ctx, `INSERT INTO chat_sync(chat,verified_time) VALUES(?,?)
-			ON CONFLICT(chat) DO UPDATE SET verified_time=excluded.verified_time, verified_platform_id=''`, string(k), ms); err != nil {
+		s, ok, err := get[SyncState](g, "chat = ?", string(k))
+		if err != nil {
+			return "", Chat{}, err
+		}
+		if ok {
+			_, err = updateWhere[SyncState](g, map[string]any{"verified_time": ms(now), "verified_platform_id": ""}, "chat = ?", string(k))
+		} else {
+			s = SyncState{Chat: k, VerifiedTime: now}
+			err = insert(g, &s)
+		}
+		if err != nil {
 			return "", Chat{}, err
 		}
 	}
-	c2, _, err := t.GetChat(ctx, k)
-	return prev, c2, err
+	c.Status, c.StatusBy, c.StatusAt, c.Epoch = st, by, now, c.Epoch+1
+	return prev, c, nil
 }
 
 // InAdmission 判断某个平台时间是否落在会话的某个准入区间内（01 §5.2）。
 func (t *Tx) InAdmission(ctx context.Context, k core.ChatKey, platformTime time.Time) (bool, error) {
-	var n int
-	ms := core.Millis(platformTime)
-	err := t.queryRow(ctx, `SELECT COUNT(*) FROM chat_admissions WHERE chat=? AND from_time<=? AND (to_time IS NULL OR to_time>?)`,
-		string(k), ms, ms).Scan(&n)
+	m := ms(platformTime)
+	n, err := count[ChatAdmission](t.q(ctx), "chat = ? AND from_time <= ? AND (to_time IS NULL OR to_time > ?)", string(k), m, m)
 	return n > 0, err
 }
 
 // ListChats 列出会话，status 为空时列出全部。
 func (db *DB) ListChats(ctx context.Context, status ChatStatus) ([]Chat, error) {
-	q := `SELECT ` + chatCols + ` FROM chats`
-	var args []any
-	if status != "" {
-		q += ` WHERE status=?`
-		args = append(args, string(status))
+	if status == "" {
+		return list[Chat](db.read(ctx), "first_seen_at, chat", 0, "")
 	}
-	q += ` ORDER BY first_seen_at, chat`
-	rows, err := db.r.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Chat
-	for rows.Next() {
-		c, err := scanChat(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
-// SyncState 是 chat_sync 的一行。
-type SyncState struct {
-	Chat               core.ChatKey
-	VerifiedTime       time.Time
-	VerifiedPlatformID string
-	LastBackfillAt     time.Time
-	LastResult         string
-	ResyncDueAt        time.Time
+	return list[Chat](db.read(ctx), "first_seen_at, chat", 0, "status = ?", string(status))
 }
 
 // GetSync 读取补齐进度。
 func (t *Tx) GetSync(ctx context.Context, k core.ChatKey) (SyncState, bool, error) {
-	var s SyncState
-	var vt, lb, rd int64
-	err := t.queryRow(ctx, `SELECT verified_time,verified_platform_id,last_backfill_at,last_result,resync_due_at FROM chat_sync WHERE chat=?`,
-		string(k)).Scan(&vt, &s.VerifiedPlatformID, &lb, &s.LastResult, &rd)
-	if errors.Is(err, sql.ErrNoRows) {
-		return s, false, nil
-	}
-	s.Chat, s.VerifiedTime, s.LastBackfillAt, s.ResyncDueAt = k, core.FromMillis(vt), core.FromMillis(lb), core.FromMillis(rd)
-	return s, err == nil, err
+	return get[SyncState](t.q(ctx), "chat = ?", string(k))
 }
 
-// AdvanceSync 把已核对位置前移（只在补齐完成时调用，01 §6.2）。
+// AdvanceSync 把已核对位置前移（只在补齐完成时调用，01 §6.2）。只会前移，不会后退。
 func (t *Tx) AdvanceSync(ctx context.Context, k core.ChatKey, to time.Time, platformID, result string, now time.Time) error {
-	_, err := t.exec(ctx, `UPDATE chat_sync SET verified_time=MAX(verified_time,?), verified_platform_id=?, last_backfill_at=?, last_result=?,
-		resync_due_at=CASE WHEN resync_due_at<=? THEN 0 ELSE resync_due_at END WHERE chat=?`,
-		core.Millis(to), platformID, core.Millis(now), result, core.Millis(now), string(k))
+	s, ok, err := t.GetSync(ctx, k)
+	if err != nil || !ok {
+		return err
+	}
+	set := map[string]any{"last_backfill_at": ms(now), "last_result": result}
+	if to.After(s.VerifiedTime) {
+		set["verified_time"], set["verified_platform_id"] = ms(to), platformID
+	}
+	if !s.ResyncDueAt.IsZero() && !s.ResyncDueAt.After(now) {
+		set["resync_due_at"] = int64(0)
+	}
+	_, err = updateWhere[SyncState](t.q(ctx), set, "chat = ?", string(k))
 	return err
 }
 
 // MarkSyncResult 只记下补齐结果，不前移位置（中途失败，01 §6.2 第 6 步）。
 func (t *Tx) MarkSyncResult(ctx context.Context, k core.ChatKey, result string, now time.Time) error {
-	_, err := t.exec(ctx, `UPDATE chat_sync SET last_backfill_at=?, last_result=? WHERE chat=?`, core.Millis(now), result, string(k))
+	_, err := updateWhere[SyncState](t.q(ctx), map[string]any{"last_backfill_at": ms(now), "last_result": result}, "chat = ?", string(k))
 	return err
 }
 
 // RewindSync 把已核对位置退回到某个平台时间之前，并安排单独补齐（写库失败，01 §6.1）。
 func (t *Tx) RewindSync(ctx context.Context, k core.ChatKey, before time.Time, due time.Time) error {
-	_, err := t.exec(ctx, `UPDATE chat_sync SET verified_time=MIN(verified_time,?), verified_platform_id='', resync_due_at=? WHERE chat=?`,
-		core.Millis(before)-1, core.Millis(due), string(k))
+	s, ok, err := t.GetSync(ctx, k)
+	if err != nil || !ok {
+		return err
+	}
+	set := map[string]any{"resync_due_at": ms(due)}
+	if b := before.Add(-time.Millisecond); b.Before(s.VerifiedTime) {
+		set["verified_time"], set["verified_platform_id"] = ms(b), ""
+	}
+	_, err = updateWhere[SyncState](t.q(ctx), set, "chat = ?", string(k))
 	return err
 }
 
 // DueResyncs 返回到期需要单独补齐的会话。
 func (db *DB) DueResyncs(ctx context.Context, now time.Time) ([]core.ChatKey, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT chat FROM chat_sync WHERE resync_due_at>0 AND resync_due_at<=?`, core.Millis(now))
-	if err != nil {
-		return nil, err
+	ss, err := list[SyncState](db.read(ctx), "", 0, "resync_due_at > 0 AND resync_due_at <= ?", ms(now))
+	out := make([]core.ChatKey, 0, len(ss))
+	for _, s := range ss {
+		out = append(out, s.Chat)
 	}
-	defer rows.Close()
-	var out []core.ChatKey
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			return nil, err
-		}
-		out = append(out, core.ChatKey(s))
-	}
-	return out, rows.Err()
+	return out, err
 }
 
-// InsertGap 记一条缺口（01 §6.2 第 5 步）。
+// InsertGap 记一条缺口。
 func (t *Tx) InsertGap(ctx context.Context, k core.ChatKey, from, to time.Time, reason core.ReasonCode, now time.Time) error {
-	_, err := t.exec(ctx, `INSERT INTO chat_gaps(chat,from_time,to_time,reason_code,detected_at) VALUES(?,?,?,?,?)`,
-		string(k), core.Millis(from), core.Millis(to), string(reason), core.Millis(now))
-	return err
-}
-
-// Gap 是一条缺口。
-type Gap struct {
-	Chat     core.ChatKey
-	From, To time.Time
-	Reason   core.ReasonCode
+	return insert(t.q(ctx), &Gap{Chat: k, From: from, To: to, Reason: reason, DetectedAt: now})
 }
 
 // Gaps 返回会话的缺口。
 func (db *DB) Gaps(ctx context.Context, k core.ChatKey) ([]Gap, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT from_time,to_time,reason_code FROM chat_gaps WHERE chat=? ORDER BY id`, string(k))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Gap
-	for rows.Next() {
-		var f, to int64
-		var r string
-		if err := rows.Scan(&f, &to, &r); err != nil {
-			return nil, err
-		}
-		out = append(out, Gap{k, core.FromMillis(f), core.FromMillis(to), core.ReasonCode(r)})
-	}
-	return out, rows.Err()
+	return list[Gap](db.read(ctx), "id", 0, "chat = ?", string(k))
 }
 
 // SetChannelState 写入通道状态（01 §9.8）。
 func (t *Tx) SetChannelState(ctx context.Context, state string, since time.Time, reason string, online bool) error {
-	if _, err := t.exec(ctx, `INSERT INTO channel_state(id,state,since,reason) VALUES(1,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET state=excluded.state, since=excluded.since, reason=excluded.reason`,
-		state, core.Millis(since), reason); err != nil {
+	g := t.q(ctx)
+	_, ok, err := get[ChannelStateRow](g, "id = 1")
+	if err != nil {
 		return err
 	}
+	if !ok {
+		r := ChannelStateRow{ID: 1, State: state, Since: since, Reason: reason}
+		if online {
+			r.LastOnlineAt = since
+		}
+		return insert(g, &r)
+	}
+	set := map[string]any{"state": state, "since": ms(since), "reason": reason}
 	if online {
-		_, err := t.exec(ctx, `UPDATE channel_state SET last_online_at=? WHERE id=1`, core.Millis(since))
-		return err
+		set["last_online_at"] = ms(since)
 	}
-	return nil
+	_, err = updateWhere[ChannelStateRow](g, set, "id = 1")
+	return err
 }
 
 // ChannelState 读取通道状态。
 func (db *DB) ChannelState(ctx context.Context) (state string, since time.Time, reason string, err error) {
-	var s int64
-	err = db.r.QueryRowContext(ctx, `SELECT state,since,reason FROM channel_state WHERE id=1`).Scan(&state, &s, &reason)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "connecting", time.Time{}, "", nil
+	r, ok, err := get[ChannelStateRow](db.read(ctx), "id = 1")
+	if err != nil || !ok {
+		return "connecting", time.Time{}, "", err
 	}
-	return state, core.FromMillis(s), reason, err
+	return r.State, r.Since, r.Reason, nil
 }
 
-// TouchPerson 更新人员的昵称和最近一次看到的时间（01 §9.4）。
-func (t *Tx) TouchPerson(ctx context.Context, p core.PersonKey, nickname string, friend *bool, now time.Time) error {
-	f := 0
-	if friend != nil && *friend {
-		f = 1
+// TouchPerson 更新人员的昵称和最近一次看到的时间。friend 为 nil 时不改好友关系。
+func (t *Tx) TouchPerson(ctx context.Context, k core.PersonKey, nickname string, friend *bool, now time.Time) error {
+	g := t.q(ctx)
+	p, ok, err := get[Person](g, "person = ?", string(k))
+	if err != nil {
+		return err
 	}
-	_, err := t.exec(ctx, `INSERT INTO people(person,latest_nickname,is_friend,first_seen_at,last_seen_at) VALUES(?,?,?,?,?)
-		ON CONFLICT(person) DO UPDATE SET latest_nickname=CASE WHEN excluded.latest_nickname<>'' THEN excluded.latest_nickname ELSE people.latest_nickname END,
-		last_seen_at=excluded.last_seen_at`+map[bool]string{true: `, is_friend=excluded.is_friend`, false: ``}[friend != nil],
-		string(p), nickname, f, core.Millis(now), core.Millis(now))
+	if !ok {
+		p = Person{Key: k, LatestNickname: nickname, FirstSeenAt: now, LastSeenAt: now}
+		if friend != nil {
+			p.IsFriend = *friend
+		}
+		return insert(g, &p)
+	}
+	set := map[string]any{"last_seen_at": ms(now)}
+	if nickname != "" {
+		set["latest_nickname"] = nickname
+	}
+	if friend != nil {
+		set["is_friend"] = *friend
+	}
+	_, err = updateWhere[Person](g, set, "person = ?", string(k))
 	return err
-}
-
-// RawEvent 是一条原始事件（01 §9.1）。
-type RawEvent struct {
-	ID         string
-	PostType   string
-	DetailType string
-	Chat       core.ChatKey
-	DedupeKey  string
-	Payload    []byte
-	ReceivedAt time.Time
 }
 
 // InsertRaw 写入原始事件。去重键重复时返回 inserted=false，不报错。
 func (t *Tx) InsertRaw(ctx context.Context, e RawEvent) (inserted bool, err error) {
-	res, err := t.exec(ctx, `INSERT INTO raw_events(raw_id,post_type,detail_type,chat,dedupe_key,payload_json,received_at) VALUES(?,?,?,?,?,?,?)
-		ON CONFLICT(dedupe_key) DO NOTHING`, e.ID, e.PostType, e.DetailType, string(e.Chat), e.DedupeKey, string(e.Payload), core.Millis(e.ReceivedAt))
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	return insertIgnore(t.q(ctx), &e)
 }
 
 // RawIDByDedupe 返回去重键对应的原始事件 ID。
 func (t *Tx) RawIDByDedupe(ctx context.Context, key string) (string, error) {
-	var id string
-	err := t.queryRow(ctx, `SELECT raw_id FROM raw_events WHERE dedupe_key=?`, key).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return id, err
+	r, _, err := get[RawEvent](t.q(ctx), "dedupe_key = ?", key)
+	return r.ID, err
 }
 
 // Rejected 是一条没准入的事件：只有编号和原因，没有正文（01 §9.2）。
@@ -325,23 +355,34 @@ func (db *DB) InsertRejected(ctx context.Context, r Rejected) error {
 }
 
 func (t *Tx) InsertRejected(ctx context.Context, r Rejected) error {
-	ms := core.Millis(r.At)
-	_, err := t.exec(ctx, `INSERT INTO rejected_events(chat,post_type,detail_type,reason_code,minute,count,first_at,last_at,size) VALUES(?,?,?,?,?,1,?,?,?)
-		ON CONFLICT(chat,post_type,detail_type,reason_code,minute) DO UPDATE SET count=count+1, last_at=excluded.last_at`,
-		string(r.Chat), r.PostType, r.DetailType, string(r.Reason), ms/60000, ms, ms, r.Size)
-	return err
+	g := t.q(ctx)
+	minute := ms(r.At) / 60000
+	cond := "chat = ? AND post_type = ? AND detail_type = ? AND reason_code = ? AND minute = ?"
+	args := []any{string(r.Chat), r.PostType, r.DetailType, string(r.Reason), minute}
+	row, ok, err := get[RejectedRow](g, cond, args...)
+	if err != nil {
+		return err
+	}
+	if ok {
+		_, err = updateWhere[RejectedRow](g, map[string]any{"count": row.Count + 1, "last_at": ms(r.At)}, "id = ?", row.ID)
+		return err
+	}
+	return insert(g, &RejectedRow{Chat: r.Chat, PostType: r.PostType, DetailType: r.DetailType, Reason: r.Reason, Minute: minute,
+		Count: 1, FirstAt: r.At, LastAt: r.At, Size: r.Size})
 }
 
 // RejectedCount 返回某个会话、某个原因的计数，供测试和状态使用。
 func (db *DB) RejectedCount(ctx context.Context, k core.ChatKey, reason core.ReasonCode) (int, error) {
-	var n sql.NullInt64
-	err := db.r.QueryRowContext(ctx, `SELECT SUM(count) FROM rejected_events WHERE chat=? AND reason_code=?`, string(k), string(reason)).Scan(&n)
-	return int(n.Int64), err
+	rows, err := list[RejectedRow](db.read(ctx), "", 0, "chat = ? AND reason_code = ?", string(k), string(reason))
+	n := 0
+	for _, r := range rows {
+		n += r.Count
+	}
+	return n, err
 }
 
 // CountRaw 返回某个会话的原始事件数（测试用）。
 func (db *DB) CountRaw(ctx context.Context, k core.ChatKey) (int, error) {
-	var n int
-	err := db.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_events WHERE chat=?`, string(k)).Scan(&n)
-	return n, err
+	n, err := count[RawEvent](db.read(ctx), "chat = ?", string(k))
+	return int(n), err
 }

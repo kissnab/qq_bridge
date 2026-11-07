@@ -1,5 +1,11 @@
-// Package store 是唯一接触 SQL 的包（00 §2、T-20）。它只负责“怎么写”；“谁有权改”由 00 §4.3 的归属表决定，
+// Package store 是唯一接触数据库的包（00 §2、T-20）。它只负责“怎么写”；“谁有权改”由 00 §4.3 的归属表决定，
 // 各模块通过这里的函数读写自己的表。
+//
+// 约定：
+//   - 每张表一个模型（带 gorm 标签），读写通过 crud.go 中的通用方法；新增一张表只需要写模型。
+//   - 更新只用“条件 + 字段表”（updateWhere），不用 Save 和 Updates(结构体)：后者会跳过零值字段。
+//   - SQL 尽量用标准写法，保留将来换 PostgreSQL 的退路；只适用于 SQLite 的部分集中在 Open、迁移和 search.go。
+//   - 迁移是带版本号的 SQL 文件，不用 AutoMigrate；schema_test 检查模型与表结构一致。
 package store
 
 import (
@@ -14,7 +20,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,17 +33,20 @@ var migrationFS embed.FS
 
 // DB 持有一个写连接和一个读连接池（00 §4.2）。写入集中在一个连接上。
 type DB struct {
-	w  *sql.DB
-	r  *sql.DB
-	mu sync.Mutex // 进程内的写事务串行
+	wsql *sql.DB
+	rsql *sql.DB
+	w    *gorm.DB
+	r    *gorm.DB
+	mu   sync.Mutex // 进程内的写事务串行
 }
 
 // Tx 是一个写事务。只能在 DB.Write 的回调中使用。
-type Tx struct{ tx *sql.Tx }
+type Tx struct{ g *gorm.DB }
 
 // ErrSchemaNewer 表示数据库版本高于程序版本，拒绝启动（00 §4.2）。
 var ErrSchemaNewer = errors.New("数据库版本高于程序版本")
 
+// SQLite 专有的连接设置：WAL、忙等待、写事务立即加锁。
 func dsn(path string, write bool) string {
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(5000)")
@@ -48,47 +61,72 @@ func dsn(path string, write bool) string {
 	return "file:" + path + "?" + q.Encode()
 }
 
+func wrap(conn *sql.DB) (*gorm.DB, error) {
+	// 日志一律关闭：SQL 参数中可能有聊天正文，不能进入普通日志（00 §7.4）。错误照常返回。
+	return gorm.Open(sqlite.Dialector{Conn: conn}, &gorm.Config{
+		SkipDefaultTransaction: true,
+		Logger:                 logger.Default.LogMode(logger.Silent),
+		NowFunc:                func() time.Time { return time.Now() },
+	})
+}
+
 // Open 打开数据库并执行迁移。
 func Open(ctx context.Context, path string) (*DB, error) {
-	w, err := sql.Open("sqlite", dsn(path, true))
+	wsql, err := sql.Open("sqlite", dsn(path, true))
 	if err != nil {
 		return nil, err
 	}
-	w.SetMaxOpenConns(1)
-	db := &DB{w: w}
+	wsql.SetMaxOpenConns(1)
+	db := &DB{wsql: wsql}
 	if err := db.migrate(ctx); err != nil {
-		w.Close()
+		wsql.Close()
 		return nil, err
 	}
-	r, err := sql.Open("sqlite", dsn(path, false))
+	rsql, err := sql.Open("sqlite", dsn(path, false))
 	if err != nil {
-		w.Close()
+		wsql.Close()
 		return nil, err
 	}
-	r.SetMaxOpenConns(4)
-	db.r = r
+	rsql.SetMaxOpenConns(4)
+	db.rsql = rsql
+	if db.w, err = wrap(wsql); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if db.r, err = wrap(rsql); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 
 // OpenReadOnly 只读打开（离线自检用，12 §5）。不执行迁移。
 func OpenReadOnly(ctx context.Context, path string) (*DB, error) {
-	r, err := sql.Open("sqlite", dsn(path, false))
+	rsql, err := sql.Open("sqlite", dsn(path, false))
 	if err != nil {
 		return nil, err
 	}
-	return &DB{r: r}, r.PingContext(ctx)
+	db := &DB{rsql: rsql}
+	if db.r, err = wrap(rsql); err != nil {
+		rsql.Close()
+		return nil, err
+	}
+	return db, rsql.PingContext(ctx)
 }
 
 func (db *DB) Close() error {
 	var errs []error
-	if db.r != nil {
-		errs = append(errs, db.r.Close())
+	if db.rsql != nil {
+		errs = append(errs, db.rsql.Close())
 	}
-	if db.w != nil {
-		errs = append(errs, db.w.Close())
+	if db.wsql != nil {
+		errs = append(errs, db.wsql.Close())
 	}
 	return errors.Join(errs...)
 }
+
+// read 返回读连接上的查询。
+func (db *DB) read(ctx context.Context) *gorm.DB { return db.r.WithContext(ctx) }
 
 // Write 在一个写事务中执行 fn。fn 返回错误时回滚。
 func (db *DB) Write(ctx context.Context, fn func(*Tx) error) error {
@@ -97,34 +135,17 @@ func (db *DB) Write(ctx context.Context, fn func(*Tx) error) error {
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	tx, err := db.w.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if err := fn(&Tx{tx}); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
+	return db.w.WithContext(ctx).Transaction(func(g *gorm.DB) error { return fn(&Tx{g}) })
 }
 
-func (t *Tx) exec(ctx context.Context, q string, args ...any) (sql.Result, error) {
-	return t.tx.ExecContext(ctx, q, args...)
-}
-
-func (t *Tx) query(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
-	return t.tx.QueryContext(ctx, q, args...)
-}
-
-func (t *Tx) queryRow(ctx context.Context, q string, args ...any) *sql.Row {
-	return t.tx.QueryRowContext(ctx, q, args...)
-}
+// q 返回事务中带 ctx 的查询。
+func (t *Tx) q(ctx context.Context) *gorm.DB { return t.g.WithContext(ctx) }
 
 // SchemaVersion 返回当前数据库版本。
 func (db *DB) SchemaVersion(ctx context.Context) (int, error) {
-	var v int
-	err := db.r.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_version`).Scan(&v)
-	return v, err
+	var v sql.NullInt64
+	err := db.rsql.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_version`).Scan(&v)
+	return int(v.Int64), err
 }
 
 type migration struct {
@@ -164,33 +185,39 @@ func LatestVersion() int {
 	return ms[len(ms)-1].version
 }
 
+// migrate 按版本号顺序执行迁移（00 §4.2）。数据库版本高于程序时拒绝。
 func (db *DB) migrate(ctx context.Context) error {
 	ms, err := loadMigrations()
 	if err != nil {
 		return err
 	}
-	if _, err := db.w.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)`); err != nil {
+	if _, err := db.wsql.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)`); err != nil {
 		return err
 	}
-	var cur int
-	if err := db.w.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_version`).Scan(&cur); err != nil {
+	var cur sql.NullInt64
+	if err := db.wsql.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_version`).Scan(&cur); err != nil {
 		return err
 	}
-	if len(ms) > 0 && cur > ms[len(ms)-1].version {
-		return fmt.Errorf("%w：数据库 %d，程序 %d", ErrSchemaNewer, cur, ms[len(ms)-1].version)
+	if len(ms) > 0 && int(cur.Int64) > ms[len(ms)-1].version {
+		return fmt.Errorf("%w：数据库 %d，程序 %d", ErrSchemaNewer, cur.Int64, ms[len(ms)-1].version)
 	}
 	for _, m := range ms {
-		if m.version <= cur {
+		if m.version <= int(cur.Int64) {
 			continue
 		}
-		err := db.Write(ctx, func(t *Tx) error {
-			if _, err := t.exec(ctx, m.sql); err != nil {
-				return fmt.Errorf("迁移 %s：%w", m.name, err)
-			}
-			_, err := t.exec(ctx, `INSERT INTO schema_version(version,name,applied_at) VALUES(?,?,strftime('%s','now')*1000)`, m.version, m.name)
-			return err
-		})
+		tx, err := db.wsql.BeginTx(ctx, nil)
 		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("迁移 %s：%w", m.name, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_version(version,name,applied_at) VALUES(?,?,?)`, m.version, m.name, time.Now().UnixMilli()); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}

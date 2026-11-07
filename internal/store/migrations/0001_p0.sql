@@ -120,7 +120,7 @@ CREATE TABLE messages (
     reply_to_me       INTEGER NOT NULL DEFAULT 0,
     reply_platform_id TEXT NOT NULL DEFAULT '',
     reply_to_seq      INTEGER,
-    flags             TEXT NOT NULL DEFAULT '',
+    flags             TEXT NOT NULL DEFAULT '[]',  -- JSON 数组
     forward_state     TEXT NOT NULL DEFAULT '',   -- ''、pending、done、unavailable
     forward_count     INTEGER NOT NULL DEFAULT 0,
     platform_time     INTEGER NOT NULL,

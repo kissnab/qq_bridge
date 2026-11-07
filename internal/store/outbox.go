@@ -2,8 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
@@ -25,53 +23,63 @@ const (
 
 // Outbox 是 outbox 表的一行（06 §9.1）。
 type Outbox struct {
-	ID                string
-	Source            string // reply、system
-	Chat              core.ChatKey
-	Ordinal           int
-	Kind              string
-	Text              string
-	State             OutState
-	Reason            core.ReasonCode
-	PlatformMessageID string
-	RetryCount        int
-	NextAttemptAt     time.Time
-	PublishedAt       time.Time
-	SendStartedAt     time.Time
-	SentAt            time.Time
-	ConfirmClosedAt   time.Time
-	ExpiresAt         time.Time
-	ResultVer         int
+	ID                string          `gorm:"column:out_id;primaryKey"`
+	Source            string          `gorm:"column:source"` // reply、system
+	WakID             string          `gorm:"column:wak_id"`
+	AttID             string          `gorm:"column:att_id"`
+	BatID             string          `gorm:"column:bat_id"`
+	SesID             string          `gorm:"column:ses_id"`
+	Chat              core.ChatKey    `gorm:"column:chat"`
+	Ordinal           int             `gorm:"column:ordinal"`
+	Kind              string          `gorm:"column:kind"`
+	Text              string          `gorm:"column:text"`
+	QuoteSeq          int64           `gorm:"column:quote_seq;serializer:nullint"`
+	State             OutState        `gorm:"column:state"`
+	Reason            core.ReasonCode `gorm:"column:reason_code"`
+	PlatformMessageID string          `gorm:"column:platform_message_id;serializer:nullstr"`
+	RetryCount        int             `gorm:"column:retry_count"`
+	NextAttemptAt     time.Time       `gorm:"column:next_attempt_at;serializer:millis"`
+	PublishedAt       time.Time       `gorm:"column:published_at;serializer:millis"`
+	SendStartedAt     time.Time       `gorm:"column:send_started_at;serializer:millis"`
+	SentAt            time.Time       `gorm:"column:sent_at;serializer:millis"`
+	ConfirmClosedAt   time.Time       `gorm:"column:confirm_closed_at;serializer:millis"`
+	ExpiresAt         time.Time       `gorm:"column:expires_at;serializer:millis"`
+	ResultVer         int             `gorm:"column:result_ver"`
 }
 
-const outCols = `out_id,source,chat,ordinal,kind,text,state,reason_code,COALESCE(platform_message_id,''),retry_count,next_attempt_at,
-	published_at,send_started_at,sent_at,confirm_closed_at,expires_at,result_ver`
-
-func scanOut(sc interface{ Scan(...any) error }) (Outbox, error) {
-	var o Outbox
-	var chat, st, rc string
-	var na, pa, ss, sa, cc, ea int64
-	err := sc.Scan(&o.ID, &o.Source, &chat, &o.Ordinal, &o.Kind, &o.Text, &st, &rc, &o.PlatformMessageID, &o.RetryCount, &na, &pa, &ss, &sa, &cc, &ea, &o.ResultVer)
-	o.Chat, o.State, o.Reason = core.ChatKey(chat), OutState(st), core.ReasonCode(rc)
-	o.NextAttemptAt, o.PublishedAt, o.SendStartedAt, o.SentAt = core.FromMillis(na), core.FromMillis(pa), core.FromMillis(ss), core.FromMillis(sa)
-	o.ConfirmClosedAt, o.ExpiresAt = core.FromMillis(cc), core.FromMillis(ea)
-	return o, err
-}
+func (Outbox) TableName() string { return "outbox" }
 
 // InsertOutbox 写入一行待发消息。
 func (t *Tx) InsertOutbox(ctx context.Context, o Outbox) error {
-	_, err := t.exec(ctx, `INSERT INTO outbox(out_id,source,chat,ordinal,kind,text,state,published_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-		o.ID, o.Source, string(o.Chat), o.Ordinal, o.Kind, o.Text, string(o.State), core.Millis(o.PublishedAt), core.Millis(o.ExpiresAt))
-	return err
+	if o.Kind == "" {
+		o.Kind = "text"
+	}
+	return insert(t.q(ctx), &o)
 }
 
 // GetOutbox 读取一行待发消息。
 func (t *Tx) GetOutbox(ctx context.Context, id string) (Outbox, error) {
-	return scanOut(t.queryRow(ctx, `SELECT `+outCols+` FROM outbox WHERE out_id=?`, id))
+	o, ok, err := get[Outbox](t.q(ctx), "out_id = ?", id)
+	if err == nil && !ok {
+		err = errNotFound
+	}
+	return o, err
 }
 
 func (db *DB) GetOutbox(ctx context.Context, id string) (Outbox, error) {
-	return scanOut(db.r.QueryRowContext(ctx, `SELECT `+outCols+` FROM outbox WHERE out_id=?`, id))
+	o, ok, err := get[Outbox](db.read(ctx), "out_id = ?", id)
+	if err == nil && !ok {
+		err = errNotFound
+	}
+	return o, err
+}
+
+func stateArgs(states []OutState) []string {
+	out := make([]string, len(states))
+	for i, s := range states {
+		out[i] = string(s)
+	}
+	return out
 }
 
 // OutboxByState 列出某些状态的待发消息，按发布时间和顺序排列。
@@ -79,33 +87,13 @@ func (db *DB) OutboxByState(ctx context.Context, states ...OutState) ([]Outbox, 
 	if len(states) == 0 {
 		return nil, nil
 	}
-	q := `SELECT ` + outCols + ` FROM outbox WHERE state IN (?` + repeat(",?", len(states)-1) + `) ORDER BY published_at, ordinal, out_id`
-	args := make([]any, len(states))
-	for i, s := range states {
-		args[i] = string(s)
-	}
-	rows, err := db.r.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Outbox
-	for rows.Next() {
-		o, err := scanOut(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, o)
-	}
-	return out, rows.Err()
+	return list[Outbox](db.read(ctx), "published_at, ordinal, out_id", 0, "state IN ?", stateArgs(states))
 }
 
-func repeat(s string, n int) string {
-	out := ""
-	for i := 0; i < n; i++ {
-		out += s
-	}
-	return out
+// CountOutbox 统计某些状态的待发消息数。
+func (db *DB) CountOutbox(ctx context.Context, states ...OutState) (int, error) {
+	n, err := count[Outbox](db.read(ctx), "state IN ?", stateArgs(states))
+	return int(n), err
 }
 
 // OutboxUpdate 描述一次状态变化。From 不为空时按比较后更新：状态不是 From 就不改，返回 ok=false。
@@ -124,99 +112,61 @@ type OutboxUpdate struct {
 
 // UpdateOutbox 改变待发消息的状态。
 func (t *Tx) UpdateOutbox(ctx context.Context, id string, u OutboxUpdate) (bool, error) {
-	q := `UPDATE outbox SET state=?`
-	args := []any{string(u.To)}
-	if u.Reason != "" {
-		q += `, reason_code=?`
-		args = append(args, string(u.Reason))
-	}
-	if u.PlatformMessageID != "" {
-		q += `, platform_message_id=?`
-		args = append(args, u.PlatformMessageID)
-	}
-	if !u.SendStartedAt.IsZero() {
-		q += `, send_started_at=?`
-		args = append(args, core.Millis(u.SendStartedAt))
-	}
-	if !u.SentAt.IsZero() {
-		q += `, sent_at=?`
-		args = append(args, core.Millis(u.SentAt))
-	}
-	if !u.ConfirmClosedAt.IsZero() {
-		q += `, confirm_closed_at=?`
-		args = append(args, core.Millis(u.ConfirmClosedAt))
-	}
-	if u.NextAttemptAt != nil {
-		q += `, next_attempt_at=?`
-		args = append(args, core.Millis(*u.NextAttemptAt))
-	}
-	if u.IncRetry {
-		q += `, retry_count=retry_count+1`
-	}
-	if u.IncResultVer {
-		q += `, result_ver=result_ver+1`
-	}
-	q += ` WHERE out_id=?`
-	args = append(args, id)
-	if u.From != "" {
-		q += ` AND state=?`
-		args = append(args, string(u.From))
-	}
-	res, err := t.exec(ctx, q, args...)
-	if err != nil {
+	g := t.q(ctx)
+	cur, ok, err := get[Outbox](g, "out_id = ?", id)
+	if err != nil || !ok {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	if u.From != "" && cur.State != u.From {
+		return false, nil
+	}
+	set := map[string]any{"state": string(u.To)}
+	if u.Reason != "" {
+		set["reason_code"] = string(u.Reason)
+	}
+	if u.PlatformMessageID != "" {
+		set["platform_message_id"] = u.PlatformMessageID
+	}
+	if !u.SendStartedAt.IsZero() {
+		set["send_started_at"] = ms(u.SendStartedAt)
+	}
+	if !u.SentAt.IsZero() {
+		set["sent_at"] = ms(u.SentAt)
+	}
+	if !u.ConfirmClosedAt.IsZero() {
+		set["confirm_closed_at"] = ms(u.ConfirmClosedAt)
+	}
+	if u.NextAttemptAt != nil {
+		set["next_attempt_at"] = ms(*u.NextAttemptAt)
+	}
+	if u.IncRetry {
+		set["retry_count"] = cur.RetryCount + 1
+	}
+	if u.IncResultVer {
+		set["result_ver"] = cur.ResultVer + 1
+	}
+	// 比较后更新：条件中带上读到的状态（单写连接下读和写在同一个事务中，条件是第二道保护）
+	n, err := updateWhere[Outbox](g, set, "out_id = ? AND state = ?", id, string(cur.State))
+	return n == 1, err
 }
 
 // OutboxByPlatformID 按平台消息 ID 找待发消息。
 func (t *Tx) OutboxByPlatformID(ctx context.Context, pid string) (Outbox, bool, error) {
-	o, err := scanOut(t.queryRow(ctx, `SELECT `+outCols+` FROM outbox WHERE platform_message_id=?`, pid))
-	if errors.Is(err, sql.ErrNoRows) {
-		return Outbox{}, false, nil
-	}
-	return o, err == nil, err
+	return get[Outbox](t.q(ctx), "platform_message_id = ?", pid)
 }
 
 // SuspectWindowStarts 返回会话中处于 sending 或 unknown 的系统消息的开始发送时间（06 §2.1 的隔离范围）。
 func (t *Tx) SuspectWindowStarts(ctx context.Context, chat core.ChatKey) ([]time.Time, error) {
-	rows, err := t.query(ctx, `SELECT send_started_at FROM outbox WHERE chat=? AND source='system' AND state IN ('sending','unknown') AND send_started_at>0`, string(chat))
-	if err != nil {
-		return nil, err
+	rows, err := list[Outbox](t.q(ctx), "", 0, "chat = ? AND source = ? AND state IN ? AND send_started_at > 0",
+		string(chat), "system", []string{string(OutSending), string(OutUnknown)})
+	out := make([]time.Time, 0, len(rows))
+	for _, o := range rows {
+		out = append(out, o.SendStartedAt)
 	}
-	defer rows.Close()
-	var out []time.Time
-	for rows.Next() {
-		var ms int64
-		if err := rows.Scan(&ms); err != nil {
-			return nil, err
-		}
-		out = append(out, core.FromMillis(ms))
-	}
-	return out, rows.Err()
+	return out, err
 }
 
-// SentSince 返回某个时间之后发出的待发消息的发出时间（重启后恢复频率计数，06 §9.3）。
+// SentSince 返回某个时间之后发出的待发消息（重启后恢复频率计数，06 §9.3）。
 func (db *DB) SentSince(ctx context.Context, since time.Time) ([]Outbox, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT `+outCols+` FROM outbox WHERE sent_at>=? ORDER BY sent_at`, core.Millis(since))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Outbox
-	for rows.Next() {
-		o, err := scanOut(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, o)
-	}
-	return out, rows.Err()
-}
-
-// CountOutbox 统计某些状态的待发消息数。
-func (db *DB) CountOutbox(ctx context.Context, states ...OutState) (int, error) {
-	outs, err := db.OutboxByState(ctx, states...)
-	return len(outs), err
+	return list[Outbox](db.read(ctx), "sent_at", 0, "sent_at >= ?", ms(since))
 }

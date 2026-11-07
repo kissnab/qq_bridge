@@ -37,8 +37,7 @@ func TestMigrateIdempotentAndVersion(t *testing.T) {
 	}
 	// 数据库版本高于程序：拒绝（00 §4.2）
 	if err := db.Write(ctx, func(tx *Tx) error {
-		_, err := tx.exec(ctx, `INSERT INTO schema_version VALUES(9999,'future',0)`)
-		return err
+		return tx.q(ctx).Exec(`INSERT INTO schema_version VALUES(9999,'future',0)`).Error
 	}); err != nil {
 		t.Fatal(err)
 	}

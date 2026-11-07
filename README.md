@@ -24,7 +24,7 @@ go build ./cmd/bridge
 | `internal/ingest` | 消息入口（01 §4–§7） |
 | `internal/output` | 发送；P0 只有系统消息（06 §2.1） |
 | `internal/ops` | 命令、告警、状态、本机控制接口（12） |
-| `internal/store` | 唯一写 SQL 的包，迁移在 `migrations/` |
+| `internal/store` | 唯一接触数据库的包：模型、通用增删改查（`crud.go`）、迁移（`migrations/`）；SQLite 专有的全文搜索在 `search.go` |
 | `internal/testing/fakenapcat` | 测试用的假 NapCat |
 | `deploy/` | Dockerfile、安装脚本、固定的版本 |
 

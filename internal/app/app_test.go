@@ -153,7 +153,10 @@ func TestCtlAndStatusFile(t *testing.T) {
 	if err != nil || !strings.Contains(resp.Text, "qq:p:10002") {
 		t.Fatalf("chats %+v %v", resp, err)
 	}
-	e.wait(func() bool { _, err := os.Stat(filepath.Join(e.a.Paths.Data, "status.json")); return err == nil })
+	e.wait(func() bool {
+		s, err := ops.ReadStatusFile(filepath.Join(e.a.Paths.Data, "status.json"))
+		return err == nil && s.Channel.State == "online"
+	})
 	s, err := ops.ReadStatusFile(filepath.Join(e.a.Paths.Data, "status.json"))
 	if err != nil || s.Channel.State != "online" || s.Chats.Active != 1 {
 		t.Fatalf("status file %+v %v", s, err)

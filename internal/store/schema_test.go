@@ -1,0 +1,38 @@
+package store
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// 迁移和模型是两份定义：逐个比对每个模型的字段和迁移后的列，不一致就失败。新增表时把模型加进这个列表。
+var allModels = []any{
+	&Decision{}, &Chat{}, &ChatAdmission{}, &SyncState{}, &Gap{}, &ChannelStateRow{}, &Person{}, &RawEvent{}, &RejectedRow{},
+	&Message{}, &ForwardNode{}, &PendingRecall{}, &Outbox{}, &Alert{},
+}
+
+func TestModelsMatchSchema(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	for _, m := range allModels {
+		want, err := columnsOf(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cts, err := db.w.WithContext(ctx).Migrator().ColumnTypes(m)
+		if err != nil {
+			t.Fatalf("%T: %v", m, err)
+		}
+		var got []string
+		for _, c := range cts {
+			got = append(got, c.Name())
+		}
+		sort.Strings(want)
+		sort.Strings(got)
+		if strings.Join(want, ",") != strings.Join(got, ",") {
+			t.Errorf("%T\n  模型：%v\n  表：  %v", m, want, got)
+		}
+	}
+}
