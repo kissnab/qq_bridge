@@ -4,8 +4,11 @@ QQ 拟人 Agent “c小姐”的桥接程序。设计文档在 [docs/](docs/)，
 
 ## 进度
 
-- **P0（连通）**：代码已完成，用假 NapCat 测试通过；还没有接真实的 QQ。包括 QQ 收发、准入、去重、补齐、撤回、转发展开、维护者命令、告警、状态文件、安装脚本。
-- **P1（对话）**：设计已完成，还没开始写代码。
+- **P0（连通）**：已接入真实 QQ 运行。QQ 收发、准入、去重、补齐、撤回、转发展开、维护者命令、告警、状态文件、安装脚本。
+- **P1（对话）**：主链路已完成，用假 claude 和假 NapCat 端到端测试通过；已部署，但基础身份还没放入，所以她暂时不会开口。
+  - 已有：唤醒判断（02）、唤醒编排（03）、上下文组装（04）、大脑运行器（05 §3–§6）、回复的发送（06）、用量账本（00 §6）、维护命令。
+  - 待补：工具网关和 `history_search`（05 §7）、`/check`、完整的探测租约（03 §4.3）、定时任务（09，推迟提交和隐私轮换的定时检查）、关系网 `<people>`（04 §4.5）、长内容文转图（现在用合并转发）、回放评估（11）。
+- **上线前**：维护者逐字确认基础身份（Q-01），放入 `runtime/bridge/identity/base.md`。
 
 ## 开发
 
@@ -22,10 +25,15 @@ go build ./cmd/bridge
 | `cmd/bridge` | 入口：`run`、`ctl`、`doctor`、`health` |
 | `internal/channel/onebot` | NapCat 连接（01 §2–§3） |
 | `internal/ingest` | 消息入口（01 §4–§7） |
-| `internal/output` | 发送；P0 只有系统消息（06 §2.1） |
+| `internal/router` | 唤醒判断（02） |
+| `internal/wake` | 唤醒编排（03） |
+| `internal/ctxbuild` | 上下文组装（04） |
+| `internal/brain` | 大脑运行器（05） |
+| `internal/usage` | 用量账本（00 §6） |
+| `internal/output` | 发送（06） |
 | `internal/ops` | 命令、告警、状态、本机控制接口（12） |
 | `internal/store` | 唯一接触数据库的包：模型、通用增删改查（`crud.go`）、迁移（`migrations/`）；SQLite 专有的全文搜索在 `search.go` |
-| `internal/testing/fakenapcat` | 测试用的假 NapCat |
+| `internal/testing/fakenapcat`、`fakeclaude` | 测试用的假 NapCat、假 claude |
 | `deploy/` | Dockerfile、安装脚本、固定的版本 |
 
 ## 部署
