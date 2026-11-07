@@ -198,7 +198,15 @@ func (p *Processor) chatOf(e onebot.Event) (k core.ChatKey, typ core.ChatType, f
 
 // admitted 判断准入（01 §5.2）。backfill 时另外检查准入区间和代次。
 func (p *Processor) admitted(ctx context.Context, tx *store.Tx, k core.ChatKey, platformTime time.Time, checkInterval bool, epoch int64) (bool, error) {
+	// 平台时间只精确到秒：按这一秒的末尾判断，避免准入后同一秒内的消息被误判在准入之前
+	inInterval := func() (bool, error) {
+		return tx.InAdmission(ctx, k, platformTime.Truncate(time.Second).Add(time.Second-time.Millisecond))
+	}
 	if p.d.Identity.IsMaintainerChat(k) {
+		// 维护者私聊始终准入，但同样从第一次启动时算起：补齐不取回安装之前的历史（01 §5.2、§6.1）
+		if checkInterval {
+			return inInterval()
+		}
 		return true, nil
 	}
 	c, ok, err := tx.GetChat(ctx, k)
@@ -209,8 +217,7 @@ func (p *Processor) admitted(ctx context.Context, tx *store.Tx, k core.ChatKey, 
 		return false, nil
 	}
 	if checkInterval {
-		// 平台时间只精确到秒：按这一秒的末尾判断，避免准入后同一秒内的消息被误判在准入之前
-		return tx.InAdmission(ctx, k, platformTime.Truncate(time.Second).Add(time.Second-time.Millisecond))
+		return inInterval()
 	}
 	return true, nil
 }

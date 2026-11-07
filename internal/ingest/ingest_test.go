@@ -471,3 +471,20 @@ func TestMetaNotRejected(t *testing.T) {
 		t.Fatal("meta rejected")
 	}
 }
+
+// 维护者私聊同样不取回安装之前的历史（01 §5.2、§6.1）
+func TestMaintainerBackfillRespectsInstallTime(t *testing.T) {
+	e := newEnv(t, nil) // newEnv 中 EnsureMaintainerChat 已在“现在”开始准入区间
+	old := e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("安装之前"))
+	old["time"] = time.Now().Add(-time.Hour).Unix()
+	e.fake.Record(old)
+	time.Sleep(1100 * time.Millisecond)
+	e.fake.Record(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("安装之后")))
+	e.start()
+	ms := e.waitMsgs(core.PrivateChat(maintQQ), 1)
+	settle()
+	ms, _ = e.db.Messages(e.ctx, core.PrivateChat(maintQQ))
+	if len(ms) != 1 || ms[0].Text != "安装之后" {
+		t.Fatalf("messages %+v", ms)
+	}
+}
