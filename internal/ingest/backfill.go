@@ -172,7 +172,7 @@ func (p *Processor) Backfill(ctx context.Context, k core.ChatKey) {
 		if h.ev.PostType == "" {
 			h.ev.PostType = "message"
 		}
-		if err := p.handleMessage(ctx, h.ev, "backfill", epoch, true); err != nil {
+		if err := p.handleMessage(ctx, h.ev, "backfill", epoch, k); err != nil {
 			if errors.Is(err, errStale) {
 				p.decideNow(ctx, "chat", string(k), "stale", "BACKFILL_STALE_EPOCH", nil)
 				return

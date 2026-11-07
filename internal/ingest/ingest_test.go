@@ -488,3 +488,21 @@ func TestMaintainerBackfillRespectsInstallTime(t *testing.T) {
 		t.Fatalf("messages %+v", ms)
 	}
 }
+
+// 补齐到她自己发出的私聊消息：历史中没有 target_id，按正在补齐的会话保存，不作废补齐
+func TestBackfillSelfPrivateWithoutTarget(t *testing.T) {
+	e := newEnv(t, nil)
+	time.Sleep(1100 * time.Millisecond)
+	mine := e.fake.PrivateMessage(maintQQ, "c小姐", fk.Text("我发的"))
+	mine["post_type"], mine["user_id"], mine["target_id"] = "message_sent", selfQQ, maintQQ
+	e.fake.Record(mine)
+	e.start()
+	ms := e.waitMsgs(core.PrivateChat(maintQQ), 1)
+	if !ms[0].FromSelf || ms[0].SelfSource != core.SelfBackfill {
+		t.Fatalf("%+v", ms[0])
+	}
+	settle()
+	if ds, _ := e.db.DecisionsByReason(e.ctx, "BACKFILL_STALE_EPOCH"); len(ds) != 0 {
+		t.Fatal("backfill marked stale")
+	}
+}

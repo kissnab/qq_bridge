@@ -313,6 +313,7 @@ func (f *Fake) historyPage(key string, seq int64, count int) []map[string]any {
 		}
 		if cp["post_type"] == "message_sent" {
 			cp["post_type"] = "message"
+			delete(cp, "target_id") // 真实的历史记录中，她发出的私聊消息没有可靠的 target_id
 		}
 		out = append(out, cp)
 	}

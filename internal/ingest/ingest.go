@@ -164,7 +164,7 @@ func (p *Processor) Rejected(ctx context.Context, reason core.ReasonCode, size i
 func (p *Processor) Handle(ctx context.Context, e onebot.Event) {
 	switch e.PostType {
 	case "message", "message_sent":
-		p.handleMessage(ctx, e, "realtime", 0, false)
+		p.handleMessage(ctx, e, "realtime", 0, "")
 	case "notice":
 		p.handleNotice(ctx, e)
 	case "request":
@@ -233,10 +233,19 @@ type afterCommit struct {
 	enriched  []int64
 }
 
-// handleMessage 处理一条消息。origin 为 realtime 或 backfill；backfill 时 epoch 是补齐开始时的准入代次，checkInterval=true。
+// handleMessage 处理一条消息。origin 为 realtime 或 backfill；补齐时 backfillChat 是正在补齐的会话，epoch 是补齐开始时的准入代次。
 // 返回 errStale 表示代次已变（补齐应作废）。
-func (p *Processor) handleMessage(ctx context.Context, e onebot.Event, origin string, epoch int64, backfill bool) error {
+func (p *Processor) handleMessage(ctx context.Context, e onebot.Event, origin string, epoch int64, backfillChat core.ChatKey) error {
+	backfill := backfillChat != ""
 	k, typ, fromSelf, bad := p.chatOf(e)
+	if backfill {
+		// 补齐时会话是已知的：历史记录中她自己发出的私聊消息没有可靠的对方号码（target_id），不能从消息里推断
+		k = backfillChat
+		typ, _, _ = core.ParseChat(k)
+		if bad == "INGEST_DECODE_FAILED" {
+			bad = ""
+		}
+	}
 	now := p.d.Clock.Now()
 	if bad != "" {
 		if err := p.d.DB.InsertRejected(ctx, store.Rejected{Chat: k, PostType: e.PostType, DetailType: e.MessageType, Reason: bad, At: now}); err != nil {
