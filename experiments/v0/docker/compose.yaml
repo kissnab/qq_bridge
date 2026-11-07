@@ -5,7 +5,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.bridge
-    env_file: ../../../.env          # 只有 CLAUDE_CODE_OAUTH_TOKEN
+    env_file: ../../../runtime/bridge/.env   # V0 时在项目根目录，现已移到 runtime/bridge/
     environment:
       HTTP_PROXY: http://host.docker.internal:${PROXY_PORT:-10809}
       HTTPS_PROXY: http://host.docker.internal:${PROXY_PORT:-10809}

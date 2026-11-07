@@ -1,6 +1,7 @@
 # 正式部署（12 §8.2）。由 deploy/install.sh 和 ./ctl 调用：
-#   docker compose --env-file deploy/versions.env --env-file deploy/local.env ...
-# deploy/local.env 由安装脚本生成，只有非敏感的设置；凭证在 .env 中，以只读文件挂载给 bridge，不进入环境变量。
+#   docker compose --env-file deploy/versions.env --env-file runtime/compose.env ...
+# 运行时的文件都在 runtime/ 下，每个容器一个子目录（12 §8.1），不和源码混放，不进 git。
+# runtime/compose.env 只有非敏感的设置；凭证在 runtime/bridge/.env 中，以只读文件挂载给 bridge，不进入环境变量。
 name: claude-bridge
 
 services:
@@ -21,8 +22,8 @@ services:
     ports:
       - 127.0.0.1:6099:6099          # 扫码页，只绑定回环；OneBot 端口不发布
     volumes:
-      - ./napcat/config:/app/napcat/config
-      - ./napcat/qq:/app/.config/QQ
+      - ./runtime/napcat/config:/app/napcat/config
+      - ./runtime/napcat/qq:/app/.config/QQ
     restart: unless-stopped
     logging: &logging
       driver: json-file
@@ -46,12 +47,12 @@ services:
     extra_hosts:
       - host.docker.internal:host-gateway   # 迁移到 Linux 时不用改写法（E06）
     volumes:
-      - ./config.toml:/srv/config.toml:ro
-      - ./.env:/srv/.env:ro
-      - ./data:/srv/data
-      - ./mind:/srv/mind
-      - ./identity:/srv/identity:ro
-      - ./relations:/srv/relations:ro
+      - ./runtime/bridge/config.toml:/srv/config.toml:ro
+      - ./runtime/bridge/.env:/srv/.env:ro
+      - ./runtime/bridge/data:/srv/data
+      - ./runtime/bridge/mind:/srv/mind
+      - ./runtime/bridge/identity:/srv/identity:ro
+      - ./runtime/bridge/relations:/srv/relations:ro
     depends_on:
       - napcat
     restart: unless-stopped

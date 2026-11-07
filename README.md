@@ -30,7 +30,7 @@ go build ./cmd/bridge
 
 ## 部署
 
-在 WSL 中的项目目录运行 `bash deploy/install.sh`，按提示操作（12 §10）。之后：
+在 WSL 中的项目目录运行 `bash deploy/install.sh`，按提示操作（12 §10）。运行时的文件都在 `runtime/` 下，每个容器一个子目录（`runtime/bridge/`、`runtime/napcat/`），不进 git。之后：
 
 ```bash
 ./ctl status      # 运行状态
