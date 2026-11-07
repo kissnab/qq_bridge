@@ -110,7 +110,9 @@ func (t *Tx) gormDB(ctx context.Context) *gorm.DB  { return t.q(ctx) }
 func Insert[T any](ctx context.Context, tx *Tx, v *T) error { return insert(tx.q(ctx), v) }
 
 // InsertIgnore 写入一行；违反唯一约束时不写入，返回 false。
-func InsertIgnore[T any](ctx context.Context, tx *Tx, v *T) (bool, error) { return insertIgnore(tx.q(ctx), v) }
+func InsertIgnore[T any](ctx context.Context, tx *Tx, v *T) (bool, error) {
+	return insertIgnore(tx.q(ctx), v)
+}
 
 // Get 按条件取一行，找不到时 ok=false。
 func Get[T any](ctx context.Context, q Querier, cond string, args ...any) (T, bool, error) {

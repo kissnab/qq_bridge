@@ -836,4 +836,3 @@ func (r *Resolver) Resolve(ref string) (int64, bool, string) {
 	}
 	return 0, false, "QUOTE_REF_UNKNOWN"
 }
-
