@@ -1,0 +1,240 @@
+package store
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/core"
+)
+
+// Trigger 是唤醒的一个触发（03 §3.1）。
+type Trigger struct {
+	Reason      core.ReasonCode `json:"reason"`
+	MsgSeq      int64           `json:"msg_seq,omitempty"`
+	Sender      core.PersonKey  `json:"sender,omitempty"`
+	Deadline    int64           `json:"deadline,omitempty"` // 毫秒；0 表示不过期
+	RequestedAt int64           `json:"requested_at"`
+	Kind        string          `json:"kind"` // 这个触发对应的唤醒类型
+}
+
+// Wake 是 wakes 表的一行（03 §10.1）。
+type Wake struct {
+	ID              string       `gorm:"column:wak_id;primaryKey"`
+	Kind            string       `gorm:"column:kind"`
+	Chat            core.ChatKey `gorm:"column:chat"`
+	Priority        int          `gorm:"column:priority"`
+	State           string       `gorm:"column:state"`
+	Triggers        []Trigger    `gorm:"column:triggers_json;serializer:json"`
+	CreatedAt       time.Time    `gorm:"column:created_at;serializer:millis"`
+	NotBefore       time.Time    `gorm:"column:not_before;serializer:millis"`
+	FirstTriggerAt  time.Time    `gorm:"column:first_trigger_at;serializer:millis"`
+	RangeFromSeq    int64        `gorm:"column:range_from_seq;serializer:nullint"`
+	RangeToSeq      int64        `gorm:"column:range_to_seq;serializer:nullint"`
+	StartedAt       time.Time    `gorm:"column:started_at;serializer:millis"`
+	EndedAt         time.Time    `gorm:"column:ended_at;serializer:millis"`
+	AttemptsCounted int          `gorm:"column:attempts_counted"`
+	DeferReason     string       `gorm:"column:defer_reason"`
+	EndReason       string       `gorm:"column:end_reason"`
+	MergedInto      string       `gorm:"column:merged_into"`
+	Probe           bool         `gorm:"column:probe"`
+	OriginPerson    string       `gorm:"column:origin_person"`
+	OriginReason    string       `gorm:"column:origin_reason"`
+}
+
+func (Wake) TableName() string { return "wakes" }
+
+// Attempt 是 attempts 表的一行（03 §10.2）。
+type Attempt struct {
+	ID              string    `gorm:"column:att_id;primaryKey"`
+	WakID           string    `gorm:"column:wak_id"`
+	Seq             int       `gorm:"column:seq"`
+	RangeFromSeq    int64     `gorm:"column:range_from_seq"`
+	RangeToSeq      int64     `gorm:"column:range_to_seq"`
+	SesID           string    `gorm:"column:ses_id"`
+	SessionDecision string    `gorm:"column:session_decision"`
+	Model           string    `gorm:"column:model"`
+	BatID           string    `gorm:"column:bat_id"`
+	ManifestID      string    `gorm:"column:ctx_manifest_id"`
+	State           string    `gorm:"column:state"`
+	Delivery        string    `gorm:"column:delivery"`
+	ErrorClass      string    `gorm:"column:error_class"`
+	Counted         bool      `gorm:"column:counted"`
+	StartedAt       time.Time `gorm:"column:started_at;serializer:millis"`
+	EndedAt         time.Time `gorm:"column:ended_at;serializer:millis"`
+}
+
+func (Attempt) TableName() string { return "attempts" }
+
+// Session 是 sessions 表的一行（03 §6.1）。
+type Session struct {
+	ID                      string          `gorm:"column:ses_id;primaryKey"`
+	Chat                    core.ChatKey    `gorm:"column:chat"`
+	ClaudeSessionID         string          `gorm:"column:claude_session_id"`
+	Model                   string          `gorm:"column:model"`
+	SystemHash              string          `gorm:"column:system_hash"`
+	SystemParts             json.RawMessage `gorm:"column:system_parts_json;serializer:json"`
+	State                   string          `gorm:"column:state"`
+	OpenedAt                time.Time       `gorm:"column:opened_at;serializer:millis"`
+	LastUsedAt              time.Time       `gorm:"column:last_used_at;serializer:millis"`
+	ClosedAt                time.Time       `gorm:"column:closed_at;serializer:millis"`
+	CloseReason             string          `gorm:"column:close_reason"`
+	ContextTokens           int64           `gorm:"column:context_tokens"`
+	ModelUsage              json.RawMessage `gorm:"column:model_usage_json;serializer:json"`
+	FirstPrivateInjectionAt time.Time       `gorm:"column:first_private_injection_at;serializer:millis"`
+	LastWake                string          `gorm:"column:last_wake"`
+}
+
+func (Session) TableName() string { return "sessions" }
+
+// ChatState 是 chat_state 表的一行（03 §10.3）。
+type ChatState struct {
+	Chat         core.ChatKey `gorm:"column:chat;primaryKey"`
+	ProcessedSeq int64        `gorm:"column:processed_seq"`
+	MutedUntil   time.Time    `gorm:"column:muted_until;serializer:millis"`
+	LastWakeAt   time.Time    `gorm:"column:last_wake_at;serializer:millis"`
+	LastReplyAt  time.Time    `gorm:"column:last_reply_at;serializer:millis"`
+}
+
+func (ChatState) TableName() string { return "chat_state" }
+
+// Pause 是全局暂停（03 §4.2）。
+type Pause struct {
+	ID    int       `gorm:"column:id;primaryKey"`
+	Until time.Time `gorm:"column:until_at;serializer:millis"`
+	By    string    `gorm:"column:by_who"`
+	At    time.Time `gorm:"column:at;serializer:millis"`
+}
+
+func (Pause) TableName() string { return "pauses" }
+
+// BrainState 是大脑状态（05 §6.3），只有一行。
+type BrainState struct {
+	ID       int       `gorm:"column:id;primaryKey"`
+	State    string    `gorm:"column:state"`
+	Ver      int64     `gorm:"column:ver"`
+	Since    time.Time `gorm:"column:since;serializer:millis"`
+	Reason   string    `gorm:"column:reason"`
+	RetryAt  time.Time `gorm:"column:retry_at;serializer:millis"`
+	ProbeAtt string    `gorm:"column:probe_att"`
+	CheckAtt string    `gorm:"column:check_att"`
+}
+
+func (BrainState) TableName() string { return "brain_state" }
+
+// AttemptRun 是一段运行的记录（05 §8.2）。
+type AttemptRun struct {
+	AttID           string          `gorm:"column:att_id;primaryKey"`
+	RunNo           int             `gorm:"column:run_no;primaryKey"`
+	Kind            string          `gorm:"column:kind"`
+	ClaudeSessionID string          `gorm:"column:claude_session_id"`
+	Resumed         bool            `gorm:"column:resumed"`
+	StartedAt       time.Time       `gorm:"column:started_at;serializer:millis"`
+	EndedAt         time.Time       `gorm:"column:ended_at;serializer:millis"`
+	ExitStatus      string          `gorm:"column:exit_status"`
+	LocalStop       string          `gorm:"column:local_stop"`
+	InitOK          *bool           `gorm:"column:init_ok"`
+	Result          json.RawMessage `gorm:"column:result_json;serializer:json"`
+	Usage           json.RawMessage `gorm:"column:usage_json;serializer:json"`
+	ModelUsageBase  json.RawMessage `gorm:"column:model_usage_base_json;serializer:json"`
+	ModelUsageEnd   json.RawMessage `gorm:"column:model_usage_end_json;serializer:json"`
+	ErrorClass      string          `gorm:"column:error_class"`
+	InvalidRule     string          `gorm:"column:invalid_rule"`
+	LogPath         string          `gorm:"column:log_path"`
+}
+
+func (AttemptRun) TableName() string { return "attempt_runs" }
+
+// Batch 是变更批次（00 §5.2）。
+type Batch struct {
+	ID          string    `gorm:"column:bat_id;primaryKey"`
+	AttID       string    `gorm:"column:att_id"`
+	State       string    `gorm:"column:state"`
+	CreatedAt   time.Time `gorm:"column:created_at;serializer:millis"`
+	CommittedAt time.Time `gorm:"column:committed_at;serializer:millis"`
+	PublishedAt time.Time `gorm:"column:published_at;serializer:millis"`
+}
+
+func (Batch) TableName() string { return "change_batches" }
+
+// OutboxDep 是一次回复的发送依赖（06 §9.2）。
+type OutboxDep struct {
+	AttID    string `gorm:"column:att_id;primaryKey"`
+	DepOutID string `gorm:"column:dep_out_id;primaryKey"`
+}
+
+func (OutboxDep) TableName() string { return "outbox_deps" }
+
+// Manifest 是上下文清单（04 §9.1）。
+type Manifest struct {
+	ID          string       `gorm:"column:manifest_id;primaryKey"`
+	AttID       string       `gorm:"column:att_id"`
+	SesID       string       `gorm:"column:ses_id"`
+	Chat        core.ChatKey `gorm:"column:chat"`
+	Mode        string       `gorm:"column:mode"`
+	Delivery    string       `gorm:"column:delivery"`
+	EstTokens   int64        `gorm:"column:est_tokens"`
+	SystemHash  string       `gorm:"column:system_hash"`
+	CreatedAt   time.Time    `gorm:"column:created_at;serializer:millis"`
+	SubmittedAt time.Time    `gorm:"column:submitted_at;serializer:millis"`
+	SettledAt   time.Time    `gorm:"column:settled_at;serializer:millis"`
+}
+
+func (Manifest) TableName() string { return "context_manifests" }
+
+// ManifestItem 是清单中的一项（04 §9.2）。
+type ManifestItem struct {
+	ManifestID string `gorm:"column:manifest_id;primaryKey"`
+	Idx        int    `gorm:"column:idx;primaryKey"`
+	Section    string `gorm:"column:section"`
+	Kind       string `gorm:"column:item_kind"`
+	Key        string `gorm:"column:item_key"`
+	Ref        string `gorm:"column:item_ref"`
+	Outcome    string `gorm:"column:outcome"`
+	Reason     string `gorm:"column:reason_code"`
+	Tokens     int    `gorm:"column:tokens"`
+}
+
+func (ManifestItem) TableName() string { return "context_items" }
+
+// Injection 是会话中带过的一项（04 §9.3）。
+type Injection struct {
+	ID      int64     `gorm:"column:id;primaryKey;autoIncrement"`
+	SesID   string    `gorm:"column:ses_id"`
+	Kind    string    `gorm:"column:kind"`
+	Key     string    `gorm:"column:item_key"`
+	Ref     string    `gorm:"column:item_ref"`
+	Outcome string    `gorm:"column:outcome"`
+	AttID   string    `gorm:"column:att_id"`
+	At      time.Time `gorm:"column:at;serializer:millis"`
+}
+
+func (Injection) TableName() string { return "session_injections" }
+
+// NoticeAck 是会话已确认的发送结果版本（04 §9.6）。
+type NoticeAck struct {
+	SesID     string    `gorm:"column:ses_id;primaryKey"`
+	OutID     string    `gorm:"column:out_id;primaryKey"`
+	ResultVer int       `gorm:"column:result_ver"`
+	AttID     string    `gorm:"column:att_id"`
+	At        time.Time `gorm:"column:at;serializer:millis"`
+}
+
+func (NoticeAck) TableName() string { return "notice_acks" }
+
+// HeldMessage 是暂缓渲染的回声（04 §9.8）。
+type HeldMessage struct {
+	Chat       core.ChatKey `gorm:"column:chat;primaryKey"`
+	MsgSeq     int64        `gorm:"column:msg_seq;primaryKey"`
+	HeldAt     time.Time    `gorm:"column:held_at;serializer:millis"`
+	FirstAttID string       `gorm:"column:first_att_id"`
+}
+
+func (HeldMessage) TableName() string { return "held_messages" }
+
+// AttemptRef 是本次尝试中 history_search 返回过的消息（04 §9.7）。
+type AttemptRef struct {
+	AttID  string `gorm:"column:att_id;primaryKey"`
+	MsgSeq int64  `gorm:"column:msg_seq;primaryKey"`
+}
+
+func (AttemptRef) TableName() string { return "attempt_refs" }

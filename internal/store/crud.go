@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -93,3 +94,48 @@ func columnsOf(model any) ([]string, error) {
 	}
 	return out, nil
 }
+
+// Querier 是可以读的对象：*DB（读连接）或 *Tx（写事务内）。只有 store 的类型能满足它。
+type Querier interface {
+	gormDB(ctx context.Context) *gorm.DB
+}
+
+func (db *DB) gormDB(ctx context.Context) *gorm.DB { return db.read(ctx) }
+func (t *Tx) gormDB(ctx context.Context) *gorm.DB  { return t.q(ctx) }
+
+// 以下是导出给各模块的通用方法：传入模型和条件就能读写对应的表（P-29）。
+// 条件用标准 SQL 的写法（例如 "chat = ? AND state IN ?"）；表的归属仍按 00 §4.3，谁的表谁来写。
+
+// Insert 写入一行。
+func Insert[T any](ctx context.Context, tx *Tx, v *T) error { return insert(tx.q(ctx), v) }
+
+// InsertIgnore 写入一行；违反唯一约束时不写入，返回 false。
+func InsertIgnore[T any](ctx context.Context, tx *Tx, v *T) (bool, error) { return insertIgnore(tx.q(ctx), v) }
+
+// Get 按条件取一行，找不到时 ok=false。
+func Get[T any](ctx context.Context, q Querier, cond string, args ...any) (T, bool, error) {
+	return get[T](q.gormDB(ctx), cond, args...)
+}
+
+// List 按条件取多行；cond 为空时取全部。
+func List[T any](ctx context.Context, q Querier, order string, limit int, cond string, args ...any) ([]T, error) {
+	return list[T](q.gormDB(ctx), order, limit, cond, args...)
+}
+
+// Count 统计行数。
+func Count[T any](ctx context.Context, q Querier, cond string, args ...any) (int64, error) {
+	return count[T](q.gormDB(ctx), cond, args...)
+}
+
+// Update 按条件更新若干列，返回改了几行。状态变化在条件里带上原来的状态（比较后更新）。时间用 Ms 转换。
+func Update[T any](ctx context.Context, tx *Tx, set map[string]any, cond string, args ...any) (int64, error) {
+	return updateWhere[T](tx.q(ctx), set, cond, args...)
+}
+
+// Delete 按条件删除。
+func Delete[T any](ctx context.Context, tx *Tx, cond string, args ...any) (int64, error) {
+	return deleteWhere[T](tx.q(ctx), cond, args...)
+}
+
+// Ms 把时间转为库中的毫秒，供 Update 的字段表和条件使用。
+func Ms(t time.Time) int64 { return ms(t) }

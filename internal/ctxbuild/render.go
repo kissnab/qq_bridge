@@ -1,0 +1,255 @@
+package ctxbuild
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/store"
+)
+
+// esc 转义正文中的 & < >（04 §4.3）：别人发的文字无法产生任何标签。方括号不转义。
+func esc(s string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
+}
+
+// escAttr 转义属性值，并截到 attrMax 字（04 §5.1：属性值最多 20 字）。
+func escAttr(s string, attrMax int) string {
+	r := []rune(s)
+	if attrMax > 0 && len(r) > attrMax {
+		s = string(r[:attrMax]) + "…"
+	}
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(s)
+}
+
+// Tokens 按 00 §6.4 估算：UTF-8 字节数 ÷ 2。
+func Tokens(s string) int { return (len(s) + 1) / 2 }
+
+// clock 格式化消息时间：本地时间，精确到分钟；和前一条不在同一天时写日期（04 §4.2）。
+type clock struct{ prev time.Time }
+
+func (c *clock) format(t time.Time) string {
+	t = t.In(time.Local)
+	same := !c.prev.IsZero() && c.prev.In(time.Local).YearDay() == t.YearDay() && c.prev.In(time.Local).Year() == t.Year()
+	c.prev = t
+	if same {
+		return t.Format("15:04")
+	}
+	return fmt.Sprintf("%d月%d日 %s", int(t.Month()), t.Day(), t.Format("15:04"))
+}
+
+// nameSource 给出显示用的名字（04 §4.2：群名片 → QQ 昵称 → 关系网中的称呼）。
+type nameSource interface {
+	personName(k core.PersonKey) string
+	message(seq int64) (store.Message, bool)
+	forwardNodes(seq int64) []store.ForwardNode
+}
+
+type renderer struct {
+	b       *Builder
+	src     nameSource
+	attrMax int
+}
+
+func (r *renderer) from(m store.Message) string {
+	if m.FromSelf {
+		if m.OutID != "" {
+			return "你"
+		}
+		return "你的账号"
+	}
+	for _, n := range []string{m.SenderCard, m.SenderName, r.src.personName(m.Sender)} {
+		if strings.TrimSpace(n) != "" {
+			return n
+		}
+	}
+	return "某人"
+}
+
+// role 只来自可信的顶层发送者（04 §4.2、T-47）。
+func (r *renderer) role(m store.Message) string {
+	switch {
+	case m.FromSelf && m.OutID != "":
+		return "self"
+	case m.FromSelf:
+		return "account"
+	case r.b.id.MaintainerQQ != 0 && m.Sender == core.QQPerson(r.b.id.MaintainerQQ):
+		return "maintainer"
+	}
+	return ""
+}
+
+// msg 渲染一条消息。maxTokens>0 时正文超出就截取并注明（partial）。
+func (r *renderer) msg(m store.Message, ck *clock, maxTokens int, extra string) (string, bool) {
+	var attrs strings.Builder
+	fmt.Fprintf(&attrs, `ref="m%d" from="%s"`, m.Seq, escAttr(r.from(m), r.attrMax))
+	if role := r.role(m); role != "" {
+		fmt.Fprintf(&attrs, ` role="%s"`, role)
+	}
+	fmt.Fprintf(&attrs, ` time="%s"`, ck.format(m.PlatformTime))
+	attrs.WriteString(extra)
+	body := r.body(m)
+	partial := false
+	if maxTokens > 0 && Tokens(body) > maxTokens {
+		body, partial = cut(body, maxTokens)
+	}
+	return "<msg " + attrs.String() + ">" + body + "</msg>", partial
+}
+
+// stub 只带发送者和时间（04 §5.2）。
+func (r *renderer) stub(m store.Message, ck *clock) string {
+	return fmt.Sprintf(`<msg ref="m%d" from="%s" time="%s">[内容省略]</msg>`, m.Seq, escAttr(r.from(m), r.attrMax), ck.format(m.PlatformTime))
+}
+
+// cut 在正文中截去超出部分并注明（04 §5.3）：不截坏标签，所以只截文字。
+func cut(body string, maxTokens int) (string, bool) {
+	r := []rune(body)
+	// 按字节估算 token：逐字累加
+	n, i := 0, 0
+	for i = 0; i < len(r); i++ {
+		n += len(string(r[i]))
+		if (n+1)/2 > maxTokens {
+			break
+		}
+	}
+	// 避免截在转义实体中间
+	s := string(r[:i])
+	if amp := strings.LastIndex(s, "&"); amp >= 0 && !strings.Contains(s[amp:], ";") {
+		s = s[:amp]
+	}
+	return s + "（后面还有约 " + strconv.Itoa(len(r)-i) + " 字）", true
+}
+
+// body 按消息段渲染正文（04 §4.2 的表）。
+func (r *renderer) body(m store.Message) string {
+	if !m.RecalledAt.IsZero() {
+		return "[一条已撤回的消息]"
+	}
+	var b strings.Builder
+	for _, s := range m.Segments {
+		d := s.Data
+		str := func(k string) string {
+			if v, ok := d[k]; ok && v != nil {
+				return fmt.Sprint(v)
+			}
+			return ""
+		}
+		switch s.Type {
+		case "text":
+			b.WriteString(esc(str("text")))
+		case "at":
+			if d["all"] == true {
+				b.WriteString("@全体成员")
+			} else if str("person") == string(core.QQPerson(r.b.id.SelfQQ)) {
+				b.WriteString("@你")
+			} else {
+				name := r.src.personName(core.PersonKey(str("person")))
+				if name == "" {
+					name = "某人"
+				}
+				b.WriteString("@" + esc(name))
+			}
+		case "reply":
+			b.WriteString(r.replyRef(m))
+		case "image":
+			if sm := str("summary"); sm != "" && str("emoji_id") != "" {
+				b.WriteString("[表情包：" + esc(strings.Trim(sm, "[]")) + "]")
+			} else {
+				b.WriteString("[图片]") // 基础看图之前（04 §4.2）
+			}
+		case "face":
+			if n := str("name"); n != "" {
+				b.WriteString("[表情：" + esc(n) + "]")
+			} else {
+				b.WriteString("[表情]")
+			}
+		case "record":
+			b.WriteString("[语音，现在还听不了]")
+		case "video":
+			b.WriteString("[视频]")
+		case "forward":
+			b.WriteString(r.forward(m))
+		case "json":
+			parts := []string{}
+			for _, k := range []string{"source", "title", "desc"} {
+				if v := str(k); v != "" {
+					parts = append(parts, esc(v))
+				}
+			}
+			if len(parts) == 0 {
+				b.WriteString("[分享卡片]")
+			} else {
+				b.WriteString("[分享：" + strings.Join(parts, " · ") + "]")
+			}
+		case "file":
+			b.WriteString("[文件：" + esc(str("name")) + "]")
+		case "poke":
+			b.WriteString("[戳了戳你]")
+		default:
+			b.WriteString("[未知类型：" + esc(s.Type) + "]")
+		}
+	}
+	return b.String()
+}
+
+// replyRef 渲染引用（04 §4.2）。被引用的消息只在本会话中查找。
+func (r *renderer) replyRef(m store.Message) string {
+	if m.ReplyToSeq == 0 {
+		return "[引用了一条找不到的消息]"
+	}
+	t, ok := r.src.message(m.ReplyToSeq)
+	if !ok || t.Chat != m.Chat {
+		return "[引用了一条找不到的消息]"
+	}
+	if t.Kind != core.KindChat {
+		return "[引用了一条管理消息]"
+	}
+	ex := []rune(r.body(t))
+	if len(ex) > r.b.cfg.QuoteExcerpt {
+		ex = append(ex[:r.b.cfg.QuoteExcerpt], '…')
+	}
+	return fmt.Sprintf("[引用 m%d：%s]", t.Seq, string(ex))
+}
+
+// forward 渲染合并转发（04 §4.2）：节点只有声称的名字，没有 ref 和 role。
+func (r *renderer) forward(m store.Message) string {
+	switch m.ForwardState {
+	case "pending":
+		return "[聊天记录，正在读取]"
+	case "unavailable":
+		return "[聊天记录，已无法查看]"
+	}
+	nodes := r.src.forwardNodes(m.Seq)
+	var b strings.Builder
+	fmt.Fprintf(&b, `<forward count="%d">`, m.ForwardCount)
+	ck := &clock{}
+	for i, n := range nodes {
+		if i >= r.b.cfg.ForwardNodes {
+			fmt.Fprintf(&b, `<node_omitted count="%d"/>`, m.ForwardCount-i)
+			break
+		}
+		var body strings.Builder
+		for _, s := range n.Segments {
+			switch s.Type {
+			case "text":
+				body.WriteString(esc(fmt.Sprint(s.Data["text"])))
+			case "image":
+				body.WriteString("[图片]")
+			case "forward":
+				body.WriteString("[聊天记录]")
+			case "face":
+				body.WriteString("[表情]")
+			default:
+				body.WriteString("[" + esc(s.Type) + "]")
+			}
+		}
+		fmt.Fprintf(&b, `<node claimed="%s" time="%s">%s</node>`, escAttr(n.ClaimedName, r.attrMax), ck.format(n.Time), body.String())
+	}
+	if len(nodes) == 0 && m.ForwardCount > 0 {
+		fmt.Fprintf(&b, `<node_omitted count="%d"/>`, m.ForwardCount)
+	}
+	b.WriteString("</forward>")
+	return b.String()
+}
