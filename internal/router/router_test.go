@@ -97,7 +97,9 @@ func TestRules(t *testing.T) {
 		{func(m *store.Message) { m.ReplyToMe = true }, 20001, "ROUTE_REPLY_TO_ME"},
 		{func(m *store.Message) { m.NameMention = true }, 20001, "ROUTE_NAME_MENTION"},
 		{func(m *store.Message) { m.AtMe = true }, 30009, "ROUTE_IGNORED_SENDER"},
-		{func(m *store.Message) { m.AtMe, m.Origin, m.PlatformTime = true, "backfill", time.Now().Add(-3 * time.Hour) }, 20001, "ROUTE_STALE_BACKFILL"},
+		{func(m *store.Message) {
+			m.AtMe, m.Origin, m.PlatformTime = true, "backfill", time.Now().Add(-3*time.Hour)
+		}, 20001, "ROUTE_STALE_BACKFILL"},
 	}
 	for _, c := range cases {
 		seq := f.msg(c.from, c.mod)

@@ -44,6 +44,11 @@ var alertText = map[string]string{
 	"channel_down":            "与 NapCat 的连接已断开超过 5 分钟",
 	"chat_left":               "她被移出了一个群或被删除好友，会话已标为 left",
 	"request":                 "有新的好友申请或进群邀请。P1 请在手机上处理",
+	"brain_config_error":      "大脑配置错误，需要模型的唤醒都已暂停。修复后重启 bridge。如果原因是基础身份文件不存在，说明还没有放入确认过的身份",
+	"brain_auth_failed":       "订阅令牌失效。在 WSL 中运行 claude setup-token，再用 deploy/install.sh --update-token 更新",
+	"brain_limited":           "Pro 额度被服务端拒绝，到重置时间后会自动探测一次",
+	"brain_proxy_down":        "代理不可达，需要模型的唤醒已暂停；代理恢复后自动恢复",
+	"brain_gateway_down":      "工具网关不可用，需要模型的唤醒已暂停",
 }
 
 // Open 打开或累加一条告警。新打开时通知一次（12 §3.1）。

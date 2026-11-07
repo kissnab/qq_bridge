@@ -65,7 +65,8 @@ type App struct {
 	Ops     *ops.Ops
 	log     *slog.Logger
 
-	downSince atomic.Int64
+	downSince  atomic.Int64
+	proxyCheck func(context.Context) error
 }
 
 // Option 调整组装（测试用）。
@@ -132,6 +133,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		ExtraEnv: op.claudeEnv, Log: log}
 	if httpsProxy != "" {
 		rcfg.ProxyCheck = proxyCheck(httpsProxy)
+		a.proxyCheck = rcfg.ProxyCheck
 	}
 	for _, d := range []string{rcfg.WorkDir, rcfg.AttemptRoot, rcfg.ConfigDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -149,6 +151,20 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Wake.SetNotifier(a.Router)
 	a.Sender.SetNotifier(a.Router)
 	a.Ingest.SetRouter(a.Router)
+	a.Ops.RegisterWake(a.Wake)
+	a.Wake.BrainStates().OnChange(func(from, to, reason string) {
+		ctx := context.Background()
+		if from != wake.BrainHealthy {
+			a.Alerter.Resolve(ctx, "brain_"+from)
+		}
+		if to != wake.BrainHealthy {
+			a.Alerter.Open(ctx, "brain_"+to, "brain_"+to, "urgent", map[string]any{"reason": reason})
+		}
+	})
+	if err := a.Wake.BrainStates().ResetConfigErrorOnStart(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := ccfg.Validate(); err != nil { // 04 §5.4：预算配置矛盾时进入 config_error
 		_ = a.Wake.BrainStates().ReportFault(ctx, wake.BrainConfigError, err.Error())
 	}
@@ -230,6 +246,7 @@ func (a *App) Run(ctx context.Context) {
 	}()
 	go a.watchDown(ctx)
 	go a.Wake.Run(ctx)
+	go a.Wake.BrainStates().RunRecovery(ctx, a.proxyCheck)
 	go a.Router.Rescan(ctx)
 	for {
 		select {

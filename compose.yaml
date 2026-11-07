@@ -37,6 +37,7 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         GO_VERSION: ${GO_VERSION:?}
+        CLAUDE_VERSION: ${CLAUDE_VERSION:?}
         BRIDGE_VERSION: ${BRIDGE_VERSION:-dev}
     image: claude-bridge:local
     environment:

@@ -24,3 +24,4 @@ __pycache__/
 
 # 部署时的运行文件：每个容器一个子目录（12 §8.1）
 /runtime/
+/deploy/vendor/

@@ -140,6 +140,15 @@ fi
 if [ "$NO_START" = 1 ]; then echo; echo "已按 --no-start 结束"; exit 0; fi
 
 say "6. 构建和启动"
+# Claude Code 固定版本：从本机的安装中拷入构建目录（12 §8.3、V0 E11）
+CLAUDE_VERSION=$(grep -E '^CLAUDE_VERSION=' deploy/versions.env | cut -d= -f2)
+mkdir -p deploy/vendor
+SRC="$HOME/.local/share/claude/versions/$CLAUDE_VERSION"
+if [ ! -x deploy/vendor/claude ] || [ "$(deploy/vendor/claude --version 2>/dev/null | cut -d' ' -f1)" != "$CLAUDE_VERSION" ]; then
+  [ -x "$SRC" ] || die "本机没有 Claude Code $CLAUDE_VERSION（$SRC）。请先安装这个版本，或修改 deploy/versions.env"
+  cp "$SRC" deploy/vendor/claude
+fi
+echo "Claude Code $CLAUDE_VERSION"
 dc build bridge
 dc up -d
 echo "等待 bridge 启动……"
