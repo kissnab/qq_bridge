@@ -129,6 +129,17 @@ func init() {
 		"SEND_STAGED", "回复写入待发消息",
 		"SEND_LONG_IMAGE_FAILED", "文转图失败或放不下两张，改用合并转发",
 	)
+	// 11 §9
+	reg("11",
+		"SAMPLE_IMPORTED", "样例导入完成，状态 draft",
+		"SAMPLE_APPROVED", "样例已确认",
+		"SAMPLE_DELETED", "样例已删除",
+		"SAMPLE_STITCH_AMBIGUOUS", "无法确定拼接位置",
+		"SAMPLE_MEDIA_UNAVAILABLE", "媒体已失效",
+		"REPLAY_STATE_MISMATCH", "候选的初始状态不一致，或样例在确认后被改动，不运行",
+		"REPLAY_POINT_FAILED", "判断点运行失败",
+		"REPLAY_NOT_APPROVED", "样例未确认，不能回放",
+	)
 	// 03 §13
 	reg("03",
 		"WAKE_CREATED", "新建唤醒",

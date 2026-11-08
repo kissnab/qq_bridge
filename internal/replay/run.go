@@ -1,0 +1,551 @@
+package replay
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/ctxbuild"
+	"github.com/kissnab/claude_bridge/internal/gateway"
+	"github.com/kissnab/claude_bridge/internal/relations"
+	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/tools/history"
+	"github.com/kissnab/claude_bridge/internal/usage"
+)
+
+// Brain 是 05 的运行器。
+type Brain interface {
+	Run(ctx context.Context, spec brain.RunSpec) brain.Result
+}
+
+// Runtime 是回放需要的正式空间的接口：都是只读的，或者只能在“回放”额度范围内写（00 §9.1）。
+type Runtime struct {
+	Identity     core.Identity // 正式的身份：只用于 from-chat 判断哪个是她
+	IdentityPath string        // 基础身份；候选没指定版本时用它在运行开始时的快照
+	Ledger       *usage.Ledger
+	// Runner 为一个候选创建运行器：独立的 Claude 配置目录（T-35）、尝试目录和网关地址。
+	Runner func(configDir, attemptRoot, workDir, gatewayURL string, toolTimeout time.Duration) Brain
+	// Gate 是闸门（03 §4.2）：读取正式空间的大脑状态和 Pro 窗口，只读。不能运行时返回原因。
+	Gate      func(ctx context.Context) string
+	GateEvery time.Duration // 闸门不通过时多久再看一次
+	Ctx       ctxbuild.Config
+}
+
+// SetRuntime 设置回放的运行环境。
+func (s *Service) SetRuntime(r Runtime) {
+	if r.GateEvery == 0 {
+		r.GateEvery = time.Minute
+	}
+	s.run = r
+}
+
+// 回放空间中的身份：她是一个合成的号码，没有维护者（11 §3.6）。
+var (
+	spaceIdentity = core.Identity{SelfQQ: 1}
+	spaceChat     = core.GroupChat(1)
+)
+
+const replayKind = "replay_chat"
+
+// Candidate 是一组候选配置（11 §5.1）：模型和基础身份的版本。
+type Candidate struct {
+	Name     string
+	Model    string
+	Identity string // 基础身份文件；为空时用运行开始时的快照
+}
+
+var modelAlias = map[string]string{"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
+
+// ParseCandidate 解析 <模型>[@<身份文件>]：模型可以是 opus、sonnet、haiku 或完整的模型名；身份文件在基础身份所在的目录中。
+func (s *Service) ParseCandidate(spec string) (Candidate, error) {
+	m, ident, _ := strings.Cut(spec, "@")
+	c := Candidate{Name: spec, Model: m}
+	if full, ok := modelAlias[m]; ok {
+		c.Model = full
+	}
+	if !strings.HasPrefix(c.Model, "claude-") {
+		return c, fmt.Errorf("不认识的模型 %q", m)
+	}
+	if ident != "" {
+		if strings.Contains(ident, "/") || strings.Contains(ident, "..") {
+			return c, errors.New("身份文件只写文件名，放在基础身份所在的目录")
+		}
+		c.Identity = filepath.Join(filepath.Dir(s.run.IdentityPath), ident)
+		if _, err := os.Stat(c.Identity); err != nil {
+			return c, fmt.Errorf("找不到身份文件 %s", ident)
+		}
+	}
+	return c, nil
+}
+
+type point struct {
+	smp  store.Sample
+	seq  int
+	kind string
+}
+
+// Start 开始一次回放运行（bridge ctl replay run）。样例必须已确认，内容和确认时相同；在后台按判断点依次执行，返回运行编号。
+func (s *Service) StartRun(ctx context.Context, samples []string, cands []string, only []string) (string, error) {
+	if s.run.Runner == nil || s.run.Ledger == nil {
+		return "", errors.New("回放的运行环境没有设置")
+	}
+	var cs []Candidate
+	for _, c := range cands {
+		cd, err := s.ParseCandidate(c)
+		if err != nil {
+			return "", err
+		}
+		cs = append(cs, cd)
+	}
+	if len(cs) == 0 {
+		return "", errors.New("至少要一个候选")
+	}
+	want := map[string]bool{}
+	for _, p := range only {
+		want[p] = true
+	}
+	var pts []point
+	for _, id := range samples {
+		smp, err := s.sample(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if smp.State != StateApproved {
+			_ = s.db.Write(ctx, func(tx *store.Tx) error {
+				return s.decide(ctx, tx, "sample", id, "refused", "REPLAY_NOT_APPROVED", nil)
+			})
+			return "", fmt.Errorf("样例 %s 还没有确认（%s），不能回放", id, smp.State) // AC-11-05
+		}
+		msgs, err := store.List[store.SampleMessage](ctx, s.db, "seq", 0, "smp_id = ?", id)
+		if err != nil {
+			return "", err
+		}
+		if contentHash(msgs) != smp.ContentHash {
+			_ = s.db.Write(ctx, func(tx *store.Tx) error {
+				return s.decide(ctx, tx, "sample", id, "refused", "REPLAY_STATE_MISMATCH", map[string]any{"why": "sample_changed"})
+			})
+			return "", fmt.Errorf("样例 %s 在确认之后被改动过，不能回放（REPLAY_STATE_MISMATCH）", id) // AC-11-25
+		}
+		ps, err := store.List[store.SamplePoint](ctx, s.db, "seq", 0, "smp_id = ?", id)
+		if err != nil {
+			return "", err
+		}
+		for _, p := range ps {
+			if len(want) == 0 || want[id+":"+strconv.Itoa(p.Seq)] {
+				pts = append(pts, point{smp, p.Seq, p.Kind})
+			}
+		}
+	}
+	if len(pts) == 0 {
+		return "", errors.New("没有判断点")
+	}
+	identSnap, err := os.ReadFile(s.run.IdentityPath)
+	if err != nil {
+		return "", fmt.Errorf("读取基础身份：%w", err)
+	}
+	rpl := core.NewID("rpl")
+	dir := filepath.Join(s.dir, "replay", rpl)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	snap := filepath.Join(dir, "identity.md") // 运行开始时的快照，没有指定版本的候选都用它
+	if err := os.WriteFile(snap, identSnap, 0o600); err != nil {
+		return "", err
+	}
+	for i := range cs {
+		if cs[i].Identity == "" {
+			cs[i].Identity = snap
+		}
+	}
+	var names []string
+	for _, c := range cs {
+		names = append(names, c.Name)
+	}
+	err = s.db.Write(ctx, func(tx *store.Tx) error {
+		if err := store.Insert(ctx, tx, &store.ReplayRun{ID: rpl, Samples: strings.Join(samples, ","), Candidates: strings.Join(names, ","), State: "running", StartedAt: s.clock.Now()}); err != nil {
+			return err
+		}
+		for _, p := range pts {
+			for _, c := range cs {
+				if err := store.Insert(ctx, tx, &store.ReplayItem{RplID: rpl, SmpID: p.smp.ID, Seq: p.seq, Candidate: c.Name, State: "pending"}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	s.runs.Add(1)
+	go func() {
+		defer s.runs.Done()
+		s.execute(ctx, rpl, dir, pts, cs)
+	}()
+	return fmt.Sprintf("回放 %s：%d 个判断点 × %d 个候选，在后台依次执行。完成后用 replay export / report 查看", rpl, len(pts), len(cs)), nil
+}
+
+// Wait 等待后台的回放结束（测试用）。
+func (s *Service) Wait() { s.runs.Wait() }
+
+func (s *Service) setRun(ctx context.Context, rpl, state, reason string) {
+	set := map[string]any{"state": state, "reason": reason}
+	if state == "done" || state == "failed" || state == "interrupted" {
+		set["ended_at"] = store.Ms(s.clock.Now())
+	}
+	_ = s.db.Write(context.WithoutCancel(ctx), func(tx *store.Tx) error {
+		_, err := store.Update[store.ReplayRun](ctx, tx, set, "rpl_id = ?", rpl)
+		return err
+	})
+}
+
+// Recover 在启动时把中断的回放标为 interrupted（它们的回放空间不再继续）。
+func (s *Service) Recover(ctx context.Context) error {
+	return s.db.Write(ctx, func(tx *store.Tx) error {
+		_, err := store.Update[store.ReplayRun](ctx, tx, map[string]any{"state": "interrupted", "ended_at": store.Ms(s.clock.Now())}, "state IN ?", []string{"running", "paused"})
+		return err
+	})
+}
+
+// 基础设施的阻断：不算候选的失败，回放暂停，恢复后重跑这个判断点（11 §5.3）。
+var infraClasses = map[brain.ErrorClass]bool{brain.ErrProxyUnavailable: true, brain.ErrAuth: true, brain.ErrRateLimited: true, brain.ErrConfig: true,
+	brain.ErrMCPUnavailable: true, brain.ErrSpawnFailed: true, brain.ErrDeliveryRecordFailed: true}
+
+const infraRetries = 3
+
+func (s *Service) execute(ctx context.Context, rpl, dir string, pts []point, cs []Candidate) {
+	for _, p := range pts {
+		base := ""
+		for _, c := range cs {
+			for try := 0; ; try++ {
+				if !s.waitGate(ctx, rpl) {
+					s.setRun(ctx, rpl, "interrupted", "shutdown")
+					return
+				}
+				it, infra := s.one(ctx, rpl, dir, p, c, &base)
+				if infra != "" && try < infraRetries {
+					s.setRun(ctx, rpl, "paused", infra)
+					select {
+					case <-ctx.Done():
+						s.setRun(ctx, rpl, "interrupted", "shutdown")
+						return
+					case <-time.After(s.run.GateEvery * 10):
+					}
+					continue
+				}
+				_ = s.db.Write(context.WithoutCancel(ctx), func(tx *store.Tx) error {
+					if _, err := store.Delete[store.ReplayItem](ctx, tx, "rpl_id = ? AND smp_id = ? AND seq = ? AND candidate = ?", rpl, p.smp.ID, p.seq, c.Name); err != nil {
+						return err
+					}
+					if err := store.Insert(ctx, tx, &it); err != nil {
+						return err
+					}
+					switch it.State {
+					case "failed":
+						return s.decide(ctx, tx, "replay", rpl, "failed", "REPLAY_POINT_FAILED", map[string]any{"point": p.seq, "candidate": c.Name, "class": it.ErrorClass})
+					case "mismatch":
+						return s.decide(ctx, tx, "replay", rpl, "mismatch", "REPLAY_STATE_MISMATCH", map[string]any{"point": p.seq, "candidate": c.Name})
+					}
+					return nil
+				})
+				s.setRun(ctx, rpl, "running", "")
+				break
+			}
+		}
+	}
+	s.setRun(ctx, rpl, "done", "")
+}
+
+// waitGate 等到闸门通过（03 §4.2：Pro 0.6 起暂停回放；大脑不健康时等待）。ctx 结束时返回 false。
+func (s *Service) waitGate(ctx context.Context, rpl string) bool {
+	for {
+		why := ""
+		if s.run.Gate != nil {
+			why = s.run.Gate(ctx)
+		}
+		if why == "" {
+			return true
+		}
+		s.setRun(ctx, rpl, "paused", why)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(s.run.GateEvery):
+		}
+	}
+}
+
+// space 是一个判断点、一个候选的回放空间。
+type space struct {
+	dir string
+	db  *store.DB
+	at  time.Time // 判断点的时间
+	cut int64     // 截止位置（回放空间中的 msg_seq）
+}
+
+// build 建立回放空间（11 §5.2）：新建的空库，只装入截止位置之前的样例消息（11 §3.6），关系网快照中只有虚拟群的说明。
+func (s *Service) build(ctx context.Context, dir string, p point) (*space, string, error) {
+	_ = os.RemoveAll(dir)
+	if err := os.MkdirAll(filepath.Join(dir, "relations", "groups"), 0o700); err != nil {
+		return nil, "", err
+	}
+	note := s.cfg.GroupNote
+	if p.smp.Source == "chat" {
+		note = s.cfg.ChatNote
+	}
+	if err := os.WriteFile(filepath.Join(dir, "relations", "groups", "1.md"), []byte("---\n---\n"+note+"\n"), 0o600); err != nil {
+		return nil, "", err
+	}
+	db, err := store.Open(ctx, filepath.Join(dir, "space.db"))
+	if err != nil {
+		return nil, "", err
+	}
+	msgs, err := store.List[store.SampleMessage](ctx, s.db, "seq", 0, "smp_id = ? AND seq <= ?", p.smp.ID, p.seq)
+	if err != nil {
+		db.Close()
+		return nil, "", err
+	}
+	sp := &space{dir: dir, db: db}
+	seqOf := map[int]int64{}
+	err = db.Write(ctx, func(tx *store.Tx) error {
+		if _, err := tx.EnsureChat(ctx, spaceChat, core.ChatGroup, "", msgs[0].At); err != nil {
+			return err
+		}
+		for _, m := range msgs {
+			sm := store.Message{Chat: spaceChat, PlatformID: "s" + strconv.Itoa(m.Seq), Origin: "replay", Kind: core.KindChat, PlatformTime: m.At, ReceivedAt: m.At}
+			switch m.Speaker {
+			case "self", "account":
+				sm.Sender, sm.FromSelf = core.QQPerson(spaceIdentity.SelfQQ), true
+			default:
+				sm.Sender, sm.SenderName = core.PersonKey("replay:"+m.Alias), m.Alias
+				if err := tx.TouchPerson(ctx, sm.Sender, m.Alias, nil, m.At); err != nil {
+					return err
+				}
+			}
+			var text strings.Builder
+			for _, sg := range m.Segments {
+				switch sg.Type {
+				case "at":
+					if sg.Data["self"] == true {
+						sm.Segments = append(sm.Segments, core.Segment{Type: "at", Data: map[string]any{"person": string(core.QQPerson(spaceIdentity.SelfQQ))}})
+					} else {
+						al := fmt.Sprint(sg.Data["alias"])
+						if err := tx.TouchPerson(ctx, core.PersonKey("replay:"+al), al, nil, m.At); err != nil {
+							return err
+						}
+						sm.Segments = append(sm.Segments, core.Segment{Type: "at", Data: map[string]any{"person": "replay:" + al}})
+					}
+				case "reply":
+					if q, ok := sg.Data["seq"]; ok {
+						qs, _ := strconv.Atoi(fmt.Sprint(q))
+						sm.ReplyToSeq = seqOf[qs]
+					}
+					sm.Segments = append(sm.Segments, core.Segment{Type: "reply", Data: map[string]any{}})
+				case "image":
+					sm.Segments = append(sm.Segments, core.Segment{Type: "image", Data: map[string]any{}})
+				default:
+					sm.Segments = append(sm.Segments, sg)
+					if t, ok := sg.Data["text"].(string); ok {
+						text.WriteString(t)
+					}
+				}
+			}
+			sm.Text = text.String()
+			for _, sig := range strings.Split(m.Signals, ",") {
+				switch sig {
+				case "at_me":
+					sm.AtMe = true
+				case "reply_to_me":
+					sm.ReplyToMe = true
+				case "name_mention":
+					sm.NameMention = true
+				}
+			}
+			if m.Speaker == "self" { // 关联到一条合成的、已发出的待发消息，04 按 role="self" 渲染
+				out := store.Outbox{ID: core.NewID("out"), Source: "reply", Chat: spaceChat, Kind: "text", Text: sm.Text, State: store.OutSent,
+					PublishedAt: m.At, SentAt: m.At, ExpiresAt: m.At}
+				if err := store.Insert(ctx, tx, &out); err != nil {
+					return err
+				}
+				sm.OutID = out.ID
+			}
+			seq, _, err := tx.InsertMessage(ctx, sm)
+			if err != nil {
+				return err
+			}
+			seqOf[m.Seq] = seq
+		}
+		return nil
+	})
+	if err != nil {
+		db.Close()
+		return nil, "", err
+	}
+	sp.at, sp.cut = msgs[len(msgs)-1].At, seqOf[p.seq]
+	// 共同基线哈希（11 §5.2）：回放空间中的消息、关系网快照（群说明）、样例的内容
+	h := sha256.New()
+	all, err := store.List[store.Message](ctx, db, "msg_seq", 0, "")
+	if err != nil {
+		db.Close()
+		return nil, "", err
+	}
+	for _, m := range all {
+		b, _ := json.Marshal([]any{m.Seq, m.Sender, m.FromSelf, m.OutID != "", m.Segments, m.ReplyToSeq, m.AtMe, m.ReplyToMe, m.NameMention, m.PlatformTime.UnixMilli()})
+		h.Write(b)
+	}
+	h.Write([]byte(note))
+	h.Write([]byte(p.smp.ContentHash))
+	return sp, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type fixedClock struct{ t time.Time }
+
+func (c fixedClock) Now() time.Time { return c.t }
+
+// one 运行一个判断点上的一个候选。返回结果；infra 不为空表示基础设施阻断（不算失败，稍后重跑）。
+func (s *Service) one(ctx context.Context, rpl, dir string, p point, c Candidate, base *string) (store.ReplayItem, string) {
+	it := store.ReplayItem{RplID: rpl, SmpID: p.smp.ID, Seq: p.seq, Candidate: c.Name, State: "failed"}
+	cdir := filepath.Join(dir, fmt.Sprintf("%s-%d", p.smp.ID, p.seq), safeName(c.Name))
+	sp, h, err := s.build(ctx, cdir, p)
+	if err != nil {
+		s.log.Error("建立回放空间失败", "rpl", rpl, "err", err)
+		it.ErrorClass = "space"
+		return it, ""
+	}
+	defer sp.db.Close()
+	it.BaseHash = h
+	if *base == "" {
+		*base = h
+	} else if *base != h { // 同一判断点的候选初始状态必须相同（AC-11-07）
+		it.State = "mismatch"
+		return it, ""
+	}
+	ccfg := s.run.Ctx
+	ccfg.IdentityPath = c.Identity
+	b := ctxbuild.New(sp.db, ccfg, spaceIdentity, fixedClock{sp.at.Add(time.Minute)})
+	b.SetRelations(relations.New(filepath.Join(cdir, "relations"), nil, nil))
+	sys, _, parts, err := b.System()
+	if err != nil {
+		it.ErrorClass = "config"
+		return it, "身份文件不可用"
+	}
+	ph, _ := json.Marshal(map[string]any{"model": c.Model, "parts": parts})
+	ch := sha256.Sum256(ph)
+	it.CandHash = hex.EncodeToString(ch[:])
+	att := core.NewID("att")
+	it.AttID = att
+	ses := "ses_replay"
+	var trig []int64
+	if p.kind == "mention" {
+		trig = []int64{sp.cut}
+	}
+	built, err := b.Build(ctx, ctxbuild.BuildSpec{Att: att, Ses: ses, NewSession: true, Chat: spaceChat, Kind: replayKind,
+		FromSeq: max(0, sp.cut-int64(s.cfg.NewMessages)), ToSeq: sp.cut, Triggers: trig})
+	if err != nil {
+		it.ErrorClass = "ctx"
+		return it, ""
+	}
+	// 用量：正式账本的受限接口，只在“回放”额度范围内（00 §9.1）
+	tracker, err := s.run.Ledger.Begin(ctx, att, usage.ScopeReplay, built.EstTokens+int64(len(sys)/2)+500, true)
+	if err != nil {
+		return it, "回放额度不足"
+	}
+	// 工具：回放空间自己的网关，只有 history_search，查的是回放空间（截止位置之后的消息不存在）
+	gw := gateway.New(sp.db, nil, s.log)
+	gw.Register(history.Provider{S: b, Kinds: []string{replayKind}})
+	ln, url, err := gw.Listen("127.0.0.1:0")
+	if err != nil {
+		_ = tracker.Settle(context.WithoutCancel(ctx), false)
+		return it, "网关无法监听"
+	}
+	gctx, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() { _ = gw.Serve(gctx, ln) }()
+	tok, tools := gw.Open(gateway.OpenSpec{Att: att, Wak: "replay", Ses: ses, Manifest: built.ManifestID, Chat: spaceChat, Kind: replayKind,
+		Allowed: []string{"history_search"}, MaxCalls: 4, Usage: tracker})
+	defer gw.Close(att)
+	runner := s.run.Runner(filepath.Join(dir, "claude", safeName(c.Name)), filepath.Join(cdir, "wakes"), filepath.Join(cdir, "ws"), url, gw.MaxTimeout())
+	res := runner.Run(ctx, brain.RunSpec{Wak: "replay", Att: att, Model: c.Model, SystemPrompt: sys, Prompt: built.Prompt,
+		Deadline: time.Now().Add(120 * time.Second), MaxTurns: 8, Tools: tools, Token: tok, Refs: b.NewResolver(ctx, att, ses, spaceChat, built.ManifestID),
+		ChineseContext: built.Chinese, Usage: tracker})
+	delivered := false
+	for _, r := range res.Runs {
+		u := r.Usage
+		it.InputTokens += u.Input + u.CacheWrite + u.CacheRead
+		it.OutputTokens += u.Output
+		delivered = delivered || r.Delivered
+	}
+	unknown := delivered && len(res.Runs) > 0 && res.Runs[len(res.Runs)-1].ResultJSON == nil
+	_ = tracker.Settle(context.WithoutCancel(ctx), unknown)
+	if len(res.Runs) > 0 && res.Runs[0].InvalidRule != "" {
+		it.MainInvalid = true
+	}
+	if !res.OK {
+		it.ErrorClass = string(res.ErrorClass)
+		if infraClasses[res.ErrorClass] || errors.Is(ctx.Err(), context.Canceled) {
+			return it, "基础设施：" + string(res.ErrorClass)
+		}
+		return it, ""
+	}
+	it.State, it.Fixed = "done", it.MainInvalid
+	r := res.Reply
+	it.Silent = r.Silent
+	var lines []string
+	for _, m := range r.Messages {
+		lines = append(lines, m.Text)
+		if m.QuoteOf != 0 {
+			it.Quotes++
+		}
+	}
+	it.Messages = len(r.Messages)
+	if r.LongForm != nil {
+		it.LongForm = true
+		lines = append(lines, "[长文] "+strings.TrimSpace(r.LongForm.Title+"\n"+r.LongForm.Body))
+	}
+	it.Reply = strings.Join(lines, "\n")
+	return it, ""
+}
+
+func safeName(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == '@' || r == ':' || r == ' ' {
+			return '_'
+		}
+		return r
+	}, s)
+}
+
+// Cleanup 删除超过保留期的回放目录（11 §8：30 天）；结果和评分保留。
+func (s *Service) Cleanup(now time.Time) {
+	dirs, _ := os.ReadDir(filepath.Join(s.dir, "replay"))
+	for _, d := range dirs {
+		info, err := d.Info()
+		if err == nil && d.IsDir() && now.Sub(info.ModTime()) > s.cfg.Keep {
+			_ = os.RemoveAll(filepath.Join(s.dir, "replay", d.Name()))
+		}
+	}
+}
+
+// sortItems 按样例、判断点、候选排序。
+func sortItems(its []store.ReplayItem) {
+	sort.Slice(its, func(i, j int) bool {
+		if its[i].SmpID != its[j].SmpID {
+			return its[i].SmpID < its[j].SmpID
+		}
+		if its[i].Seq != its[j].Seq {
+			return its[i].Seq < its[j].Seq
+		}
+		return its[i].Candidate < its[j].Candidate
+	})
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/output"
 	"github.com/kissnab/claude_bridge/internal/relations"
+	"github.com/kissnab/claude_bridge/internal/replay"
 	"github.com/kissnab/claude_bridge/internal/router"
 	"github.com/kissnab/claude_bridge/internal/scheduler"
 	"github.com/kissnab/claude_bridge/internal/store"
@@ -61,6 +62,8 @@ type App struct {
 	Sched   *scheduler.Scheduler
 	Gateway *gateway.Gateway
 	// Relations 是关系网（04 §4.5）
+	// Replay 是回放评估（11）
+	Replay    *replay.Service
 	Relations *relations.Store
 	gwLn      net.Listener
 
@@ -191,6 +194,24 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Ops.RegisterWake(a.Wake)
 	a.Ops.RegisterCheck(a.Wake.StartCheck)
 	a.Ops.RegisterRelations(a.Relations.CheckAll)
+	// 11：回放评估。回放空间是单独的数据库；用量只在“回放”额度范围内；闸门只读正式空间的状态
+	a.Replay = replay.New(db, a.Client, cfg.Paths.Data, replay.DefaultConfig(), nil, log)
+	a.Ingest.SetSamples(a.Replay)
+	a.Replay.SetRuntime(replay.Runtime{Identity: id, IdentityPath: cfg.Paths.Identity, Ledger: a.Ledger, Ctx: ccfg,
+		Runner: func(configDir, attemptRoot, workDir, gatewayURL string, toolTimeout time.Duration) replay.Brain {
+			c := rcfg
+			c.ConfigDir, c.AttemptRoot, c.WorkDir, c.GatewayURL, c.ToolTimeout = configDir, attemptRoot, workDir, gatewayURL, toolTimeout
+			for _, d := range []string{configDir, attemptRoot, workDir} {
+				_ = os.MkdirAll(d, 0o700)
+			}
+			return brain.NewRunner(c)
+		},
+		Gate: func(ctx context.Context) string { return replayGate(ctx, a) }})
+	a.Ops.RegisterReplay(a.Replay)
+	if err := a.Replay.Recover(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
 	a.Wake.BrainStates().OnChange(func(from, to, reason string) {
 		ctx := context.Background()
 		if from != wake.BrainHealthy {

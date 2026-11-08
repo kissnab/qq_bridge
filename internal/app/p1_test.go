@@ -296,3 +296,42 @@ func TestP1Check(t *testing.T) {
 		t.Fatal("lease not released")
 	}
 }
+
+// AC-11-02、03：导入模式中维护者转发的记录不作为聊天消息保存、不唤醒她；普通好友发 /sample start 只是普通消息
+func TestP1SampleImport(t *testing.T) {
+	e := startP1(t, reply("[沉默]")) // 好友的消息会唤醒她一次
+	chat := core.PrivateChat(maintQQ)
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("/sample start 测试")))
+	e.waitLong(func() bool { return e.a.Replay.Importing() })
+	e.fake.SetForward("fw1", []map[string]any{
+		{"time": 1000, "sender": map[string]any{"user_id": 1, "nickname": "甲"}, "message": []any{fk.Text("在吗？")}},
+		{"time": 1001, "sender": map[string]any{"user_id": 1, "nickname": "乙"}, "message": []any{fk.Text("在")}},
+	})
+	before, _ := store.Count[store.Message](e.ctx, e.a.DB, "chat = ? AND kind = ?", string(chat), string(core.KindChat))
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", map[string]any{"type": "forward", "data": map[string]any{"id": "fw1"}}))
+	time.Sleep(300 * time.Millisecond)
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("/sample end")))
+	e.waitLong(func() bool {
+		ss, _ := store.List[store.Sample](e.ctx, e.a.DB, "", 0, "state = ?", "draft")
+		return len(ss) == 1 && ss[0].Count == 2
+	})
+	after, _ := store.Count[store.Message](e.ctx, e.a.DB, "chat = ? AND kind = ?", string(chat), string(core.KindChat))
+	if after != before {
+		t.Fatalf("forward saved as chat: %d -> %d", before, after)
+	}
+	if n, _ := store.Count[store.Wake](e.ctx, e.a.DB, "chat = ?", string(chat)); n != 0 {
+		t.Fatal("woken by forward")
+	}
+	// 好友的 /sample start：普通消息，不进入导入模式
+	if err := e.a.Ingest.SetStatus(e.ctx, core.PrivateChat(friend), store.ChatActive, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.fake.Push(e.fake.PrivateMessage(friend, "小林", fk.Text("/sample start 我也要")))
+	e.waitLong(func() bool {
+		n, _ := store.Count[store.Message](e.ctx, e.a.DB, "chat = ? AND text LIKE ?", string(core.PrivateChat(friend)), "/sample%")
+		return n == 1
+	})
+	if e.a.Replay.Importing() {
+		t.Fatal("friend started import")
+	}
+}

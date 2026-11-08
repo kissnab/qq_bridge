@@ -149,3 +149,129 @@ func (o *Ops) RegisterRelations(check func() (int, []relations.Problem)) {
 			return b.String(), nil
 		}})
 }
+
+// Replay 是 11 提供给命令的操作。
+type Replay interface {
+	Start(ctx context.Context, name string) (string, error)
+	End(ctx context.Context) (string, error)
+	List(ctx context.Context) (string, error)
+	Show(ctx context.Context, id string) (string, error)
+	Alias(ctx context.Context, id, name, alias string) (string, error)
+	Approve(ctx context.Context, id string) (string, error)
+	Delete(ctx context.Context, id string) (string, error)
+	Point(ctx context.Context, id string, seq int, del bool) (string, error)
+	FromChat(ctx context.Context, chat core.ChatKey, from, to time.Time, name string) (string, error)
+	StartRun(ctx context.Context, samples, cands, points []string) (string, error)
+	Runs(ctx context.Context) (string, error)
+	Export(ctx context.Context, rpl string) (string, error)
+	ImportScores(ctx context.Context, rpl, path string) (string, error)
+	Report(ctx context.Context, rpl string) (string, error)
+}
+
+// RegisterReplay 注册 /sample 和 /replay（11 §3、§5、§6）。QQ 中只能开始和结束导入、列出、看汇总；
+// 会显示内容的（show、from-chat、export 等）只在本机（概要设计 §3.14、AC-11-06）。
+func (o *Ops) RegisterReplay(rp Replay) {
+	localOnly := func(r Request, sub string) error {
+		if r.Entry != EntryLocal {
+			return fmt.Errorf("%s 只能在本机用（./ctl …），因为会显示内容", sub)
+		}
+		return nil
+	}
+	o.Register(&Command{Name: "sample", Usage: "start <名字>|end|list；本机：show|alias|approve|delete|point|from-chat", Desc: "回放样例", QQ: true, Local: true,
+		Run: func(ctx context.Context, r Request) (string, error) {
+			if len(r.Args) == 0 {
+				return "用法：/sample start <名字>、/sample end、/sample list；本机还有 show <样例>、alias <样例> <名字> <代号>、approve <样例>、delete <样例>、point <样例> <序号> [del]、from-chat <会话> <开始> <结束>（时间写成 2026-11-08T14:00）", nil
+			}
+			sub, a := r.Args[0], r.Args[1:]
+			arg := func(i int) string {
+				if i < len(a) {
+					return a[i]
+				}
+				return ""
+			}
+			switch sub {
+			case "start":
+				if r.Entry != EntryQQ {
+					return "", errors.New("导入要在维护者的 QQ 私聊中进行：开始后把合并转发发给她")
+				}
+				id, err := rp.Start(ctx, strings.Join(a, " "))
+				if err != nil {
+					return "", err
+				}
+				return "开始导入样例 " + id + "。把合并转发发过来，完成后发 /sample end（30 分钟没有新的转发会自动结束）", nil
+			case "end":
+				return rp.End(ctx)
+			case "list":
+				return rp.List(ctx)
+			}
+			if err := localOnly(r, "sample "+sub); err != nil {
+				return "", err
+			}
+			switch sub {
+			case "show":
+				return rp.Show(ctx, arg(0))
+			case "alias":
+				return rp.Alias(ctx, arg(0), arg(1), strings.Join(a[min(2, len(a)):], " "))
+			case "approve":
+				return rp.Approve(ctx, arg(0))
+			case "delete":
+				return rp.Delete(ctx, arg(0))
+			case "point":
+				n, err := strconv.Atoi(arg(1))
+				if err != nil {
+					return "用法：sample point <样例> <序号> [del]", nil
+				}
+				return rp.Point(ctx, arg(0), n, arg(2) == "del")
+			case "from-chat":
+				k, err := o.resolveChat(ctx, arg(0))
+				if err != nil {
+					return "", err
+				}
+				from, err1 := time.ParseInLocation("2006-01-02T15:04", arg(1), time.Local)
+				to, err2 := time.ParseInLocation("2006-01-02T15:04", arg(2), time.Local)
+				if err1 != nil || err2 != nil {
+					return "时间写成 2026-11-08T14:00", nil
+				}
+				return rp.FromChat(ctx, k, from, to, strings.Join(a[min(3, len(a)):], " "))
+			}
+			return "不认识的子命令 " + sub, nil
+		}})
+	o.Register(&Command{Name: "replay", Usage: "report <回放>|list；本机：run|export|import-scores", Desc: "回放评估", QQ: true, Local: true,
+		Run: func(ctx context.Context, r Request) (string, error) {
+			if len(r.Args) == 0 {
+				return "用法：/replay list、/replay report <回放>；本机还有 run --samples a,b --candidates opus,sonnet[@身份文件] [--points 样例:序号,…]、export <回放>、import-scores <回放> <文件>", nil
+			}
+			sub, a := r.Args[0], r.Args[1:]
+			switch sub {
+			case "report":
+				if len(a) == 0 {
+					return "用法：replay report <回放>", nil
+				}
+				return rp.Report(ctx, a[0])
+			case "list":
+				return rp.Runs(ctx)
+			}
+			if err := localOnly(r, "replay "+sub); err != nil {
+				return "", err
+			}
+			switch sub {
+			case "run":
+				flags := map[string][]string{}
+				for i := 0; i+1 < len(a); i += 2 {
+					flags[strings.TrimPrefix(a[i], "--")] = strings.Split(a[i+1], ",")
+				}
+				return rp.StartRun(ctx, flags["samples"], flags["candidates"], flags["points"])
+			case "export":
+				if len(a) == 0 {
+					return "用法：replay export <回放>", nil
+				}
+				return rp.Export(ctx, a[0])
+			case "import-scores":
+				if len(a) < 2 {
+					return "用法：replay import-scores <回放> <文件>", nil
+				}
+				return rp.ImportScores(ctx, a[0], a[1])
+			}
+			return "不认识的子命令 " + sub, nil
+		}})
+}

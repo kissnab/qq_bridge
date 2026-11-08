@@ -34,6 +34,12 @@ type MediaSink interface {
 	Ingest(ctx context.Context, msgSeq int64, segIdx int, url string)
 }
 
+// SampleSink 是 11 的样例导入（01 §7）：导入模式中维护者转发的合并转发交给它。
+type SampleSink interface {
+	Importing() bool
+	Forward(ctx context.Context, forwardID string)
+}
+
 // CommandSink 是维护者命令的入口（12 §2.1）。
 type CommandSink interface {
 	IsCommand(name string) bool
@@ -80,6 +86,7 @@ type Deps struct {
 	Router   Router
 	Media    MediaSink
 	Commands CommandSink
+	Samples  SampleSink
 	Self     SelfHooks
 	Chats    []ChatHooks
 	Alerts   AlertSink
@@ -225,6 +232,7 @@ func (p *Processor) admitted(ctx context.Context, tx *store.Tx, k core.ChatKey, 
 var errStale = errors.New("准入代次已变化")
 
 type afterCommit struct {
+	sampleFwd string // 样例导入模式中的转发，交给 11（01 §7）
 	seq       int64
 	toRouter  bool
 	command   string
@@ -353,6 +361,11 @@ func (p *Processor) handleMessage(ctx context.Context, e onebot.Event, origin st
 		if n.forwardID != "" {
 			m.ForwardState = "pending"
 		}
+		// 样例导入模式中维护者转发的合并转发：不保存为聊天消息，只留 raw_events，交给 11（01 §7、AC-11-02）
+		if n.forwardID != "" && !fromSelf && p.d.Identity.IsMaintainerChat(k) && origin == "realtime" && p.d.Samples != nil && p.d.Samples.Importing() {
+			ac.sampleFwd = n.forwardID
+			return nil
+		}
 		cmd := ""
 		if !fromSelf && p.d.Identity.IsMaintainerChat(k) && p.d.Commands != nil && origin == "realtime" {
 			if name, ok := commandName(n.segs); ok && p.d.Commands.IsCommand(name) {
@@ -402,6 +415,10 @@ func (p *Processor) handleMessage(ctx context.Context, e onebot.Event, origin st
 	if err != nil {
 		p.storeFailed(ctx, k, pid, ptime, err)
 		return err
+	}
+	if ac.sampleFwd != "" {
+		go p.d.Samples.Forward(context.WithoutCancel(ctx), ac.sampleFwd)
+		return nil
 	}
 	if rejected || ac.seq == 0 {
 		return nil
@@ -590,3 +607,6 @@ func (p *Processor) SetAlerts(a AlertSink) { p.d.Alerts = a }
 
 // SetRouter 接上唤醒判断（02）。必须在开始处理事件之前调用。
 func (p *Processor) SetRouter(r Router) { p.d.Router = r }
+
+// SetSamples 设置样例导入（11 在 ingest 之后创建）。
+func (p *Processor) SetSamples(s SampleSink) { p.d.Samples = s }
