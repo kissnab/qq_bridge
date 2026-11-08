@@ -5,17 +5,23 @@ package tools
 import (
 	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/tools/history"
+	"github.com/kissnab/claude_bridge/internal/tools/web"
 )
 
 // Deps 是各工具需要的业务接口。
 type Deps struct {
 	History   history.Searcher
-	ChatKinds []string // 聊天唤醒的类型
+	ChatKinds []string      // 聊天唤醒的类型
+	Web       *web.Searcher // 为空时不提供 web_search（没有配置后台）
 }
 
 // All 返回所有工具的提供者，交给 gateway.Register。
 func All(d Deps) []gateway.Provider {
-	return []gateway.Provider{
+	ps := []gateway.Provider{
 		history.Provider{S: d.History, Kinds: d.ChatKinds},
 	}
+	if d.Web != nil {
+		ps = append(ps, web.Provider{S: d.Web, Kinds: d.ChatKinds})
+	}
+	return ps
 }

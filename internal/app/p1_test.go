@@ -3,10 +3,14 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,7 +42,10 @@ type p1env struct {
 }
 
 // startP1 启动一个带身份文件和假 claude 的 bridge。runs 是假 claude 依次的输出。
-func startP1(t *testing.T, runs ...map[string]any) *p1env {
+func startP1(t *testing.T, runs ...map[string]any) *p1env { return startP1With(t, nil, runs...) }
+
+// startP1With 可以在启动前修改配置。
+func startP1With(t *testing.T, mod func(*config.Config), runs ...map[string]any) *p1env {
 	ctx, cancel := context.WithCancel(context.Background())
 	f := fk.New("tok", selfQQ)
 	t.Cleanup(f.Close)
@@ -55,6 +62,9 @@ func startP1(t *testing.T, runs ...map[string]any) *p1env {
 	cfg.Brain.ClaudeBin = fakeClaude
 	cfg.OneBot.URL = f.URL()
 	cfg.OneBot.ReconnectMin.Duration, cfg.OneBot.ReconnectMax.Duration = 20*time.Millisecond, 50*time.Millisecond
+	if mod != nil {
+		mod(&cfg)
+	}
 	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("tok"), ClaudeToken: config.NewSecret("x"), ClaudeIssuedAt: time.Now().Format("2006-01-02")}, nil,
 		WithClaudeEnv("FAKE_CLAUDE_SCRIPT="+filepath.Join(dir, "script.json"), "FAKE_CLAUDE_STATE="+state))
 	if err != nil {
@@ -212,5 +222,50 @@ func TestP1HistorySearch(t *testing.T) {
 	cfgs, _ := filepath.Glob(filepath.Join(e.a.Cfg.Paths.Data, "wakes", "*", "*", "mcp.json"))
 	if len(cfgs) != 0 {
 		t.Fatalf("mcp.json left behind: %v", cfgs)
+	}
+}
+
+// 网页搜索端到端（05 §7.5）：经网关调用 web_search，后台是假的 open-webSearch；含维护者 QQ 号的搜索词不发出去
+func TestP1WebSearch(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, `{"status":"ok","data":{"results":[{"title":"Go 1.27 发布说明","url":"https://go.dev/doc/go1.27?utm_source=x","description":"新版本……","source":"go.dev","engine":"baidu"}],"partialFailures":[]}}`)
+	}))
+	defer srv.Close()
+	run := reply("查到了")
+	run["calls"] = []map[string]any{
+		{"tool": "web_search", "args": map[string]any{"query": "Go 1.27 发布"}},
+		{"tool": "web_search", "args": map[string]any{"query": fmt.Sprintf("%d 是谁", maintQQ)}},
+	}
+	e := startP1With(t, func(c *config.Config) { c.Search.URL = srv.URL }, run)
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("Go 新版本出了吗")))
+	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 1 })
+	r0, _ := os.ReadFile(filepath.Join(e.state, "0.tool0"))
+	r1, _ := os.ReadFile(filepath.Join(e.state, "0.tool1"))
+	if !strings.Contains(string(r0), "<web_results>") || !strings.Contains(string(r0), "https://go.dev/doc/go1.27") || strings.Contains(string(r0), "utm_source") {
+		t.Fatalf("tool0: %s", r0)
+	}
+	if !strings.Contains(string(r1), "不该发出去") || hits.Load() != 1 {
+		t.Fatalf("tool1: %s (backend hits %d)", r1, hits.Load())
+	}
+	tcs, _ := store.List[store.ToolCall](e.ctx, e.a.DB, "started_at", 0, "tool = ?", "web_search")
+	if len(tcs) != 2 || tcs[0].Status != "ok" || tcs[0].Meta["engine"] != "baidu" || tcs[1].Reason != "SEARCH_QUERY_BLOCKED" {
+		t.Fatalf("tool_calls %+v", tcs)
+	}
+	// 当天的计数能从 tool_calls 接上：只有访问过后台的那一次
+	if n, _ := store.Count[store.ToolCall](e.ctx, e.a.DB, "tool = ? AND result_meta_json LIKE ?", "web_search", `%"backend":true%`); n != 1 {
+		t.Fatalf("backend count %d", n)
+	}
+}
+
+// 没有配置搜索后台时不开放 web_search
+func TestP1NoWebSearchWithoutBackend(t *testing.T) {
+	e := startP1(t, reply("好"))
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("在吗")))
+	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 1 })
+	tools, _ := os.ReadFile(filepath.Join(e.state, "0.tools"))
+	if string(tools) != "mcp__bridge__history_search" {
+		t.Fatalf("tools: %s", tools)
 	}
 }

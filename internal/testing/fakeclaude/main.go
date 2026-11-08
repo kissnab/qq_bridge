@@ -7,7 +7,7 @@
 //	FAKE_CLAUDE_STATE   状态目录：调用计数，以及每次调用的参数（N.args）和 stdin（N.stdin）
 //
 // 带 --mcp-config 并且脚本没有指定 tools 时，真的连接网关：工具列表来自网关，calls 中的工具调用真的发出，
-// 结果写到 N.toolK。
+// 工具列表写到 N.tools，结果写到 N.toolK。
 package main
 
 import (
@@ -94,6 +94,7 @@ func live(cfgPath string, calls []ToolCall, state string, n int) (string, []stri
 	for _, x := range lt.Tools {
 		tools = append(tools, "mcp__bridge__"+x.Name)
 	}
+	_ = os.WriteFile(filepath.Join(state, fmt.Sprintf("%d.tools", n)), []byte(strings.Join(tools, "\n")), 0o600)
 	for k, call := range calls {
 		var args any = map[string]any{}
 		if len(call.Args) > 0 {

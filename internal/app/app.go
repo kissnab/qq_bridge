@@ -150,7 +150,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
 	a.Gateway = gateway.New(db, nil, log)
-	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: wake.ChatKinds()})...)
+	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: wake.ChatKinds(), Web: searcher(cfg, db, a.Alerter)})...)
 	if a.gwLn, rcfg.GatewayURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
 		db.Close()
 		return nil, err

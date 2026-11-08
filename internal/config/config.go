@@ -94,6 +94,12 @@ type Config struct {
 		SuspectLead      Duration `toml:"suspect_lead"`
 	} `toml:"send"`
 
+	Search struct {
+		URL        string   `toml:"url"`         // open-webSearch 的地址；为空时不提供 web_search（05 §7.5）
+		Engines    []string `toml:"engines"`     // 按顺序选第一个可用的
+		DailyLimit int      `toml:"daily_limit"` // 全天合计访问后台的次数
+	} `toml:"search"`
+
 	Ops struct {
 		StatusInterval Duration `toml:"status_interval"`
 		ReplyMax       int      `toml:"reply_max"`
@@ -132,6 +138,8 @@ func Defaults() Config {
 	c.Backfill.MaxMessages = 300
 	c.Backfill.MaxAge = dur(24 * time.Hour)
 	c.Backfill.ResyncDelay = dur(time.Minute)
+	c.Search.Engines = []string{"baidu", "sogou", "bing", "duckduckgo"}
+	c.Search.DailyLimit = 100
 	c.Send.MinGap = dur(time.Second)
 	c.Send.PerMinuteChat = 20
 	c.Send.PerMinuteGlobal = 40

@@ -31,6 +31,31 @@ services:
         max-size: 10m
         max-file: "5"
 
+  # 网页搜索的后台（05 §7.5、P-31）。不映射端口，只有 bridge 访问；bridge 只调用 POST /search。
+  # 它的网页读取接口（/fetch-*）在守护进程模式下无法关闭，靠“只有 bridge 能访问、bridge 不调用”隔离。
+  websearch:
+    image: ${WEBSEARCH_IMAGE:?}
+    command: ["node", "build/index.js", "serve", "--host", "0.0.0.0", "--port", "3210"]
+    environment:
+      TZ: Asia/Shanghai
+      USE_PROXY: "true"
+      PROXY_URL: http://host.docker.internal:${PROXY_PORT:?}
+      ALLOWED_SEARCH_ENGINES: baidu,sogou,bing,duckduckgo   # 不启用需要密钥或把搜索词转给托管服务的引擎
+      DEFAULT_SEARCH_ENGINE: baidu
+      SEARCH_MODE: request          # 不用浏览器
+      MCP_TOOL_FETCH_WEB_NAME: <disabled>
+      MCP_TOOL_FETCH_GITHUB_NAME: <disabled>
+      MCP_TOOL_FETCH_CSDN_NAME: <disabled>
+      MCP_TOOL_FETCH_JUEJIN_NAME: <disabled>
+      MCP_TOOL_FETCH_LINUXDO_NAME: <disabled>
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    logging: *logging
+
   bridge:
     build:
       context: .
@@ -44,7 +69,7 @@ services:
       TZ: Asia/Shanghai
       HTTPS_PROXY: http://host.docker.internal:${PROXY_PORT:?}
       HTTP_PROXY: http://host.docker.internal:${PROXY_PORT:?}
-      NO_PROXY: 127.0.0.1,localhost,napcat,embedding,voice,host.docker.internal
+      NO_PROXY: 127.0.0.1,localhost,napcat,websearch,embedding,voice,host.docker.internal
     extra_hosts:
       - host.docker.internal:host-gateway   # 迁移到 Linux 时不用改写法（E06）
     volumes:

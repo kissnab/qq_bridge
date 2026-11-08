@@ -24,6 +24,13 @@ url = "ws://napcat:3001"   # 只在 Compose 内部网络中
 # action_timeout = "10s"
 # reconnect_max = "60s"
 
+# 网页搜索（05 §7.5）：不写 url 时不提供 web_search。
+# 打开之前，基础身份中“你背后的技术”一段需要先按 05 §7.5 修改并经维护者确认。
+# [search]
+# url = "http://websearch:3210"
+# engines = ["baidu", "sogou", "bing", "duckduckgo"]   # 按顺序选第一个可用的
+# daily_limit = 100
+
 # [backfill]
 # max_messages = 300
 # max_age = "24h"
