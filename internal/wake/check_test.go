@@ -2,11 +2,14 @@ package wake
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/relations"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/usage"
 )
@@ -151,5 +154,27 @@ func TestCheckRecover(t *testing.T) {
 	a, _, _ := store.Get[store.Attempt](f.ctx, f.db, "att_id = ?", c.att)
 	if bs.CheckAtt != "" || a.State == "running" {
 		t.Fatalf("%+v %+v", bs, a)
+	}
+}
+
+// 会话中带过的关系网条目被删除：下一次唤醒关闭会话、新建（03 §6.2 relations_revoked）；只是改了内容则恢复同一个会话
+func TestRelationsRevokedNewSession(t *testing.T) {
+	f := setup(t)
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "people"), 0o700)
+	p := filepath.Join(dir, "people", "10002.md")
+	os.WriteFile(p, []byte("---\nqq: 10002\n---\n是维护者\n"), 0o600)
+	f.o.d.Builder.SetRelations(relations.New(dir, nil, nil))
+	f.runNow(f.enqueue(f.msg("一")).Wake)
+	os.WriteFile(p, []byte("---\nqq: 10002\n---\n改过了\n"), 0o600)
+	f.runNow(f.enqueue(f.msg("二")).Wake)
+	if n, _ := store.Count[store.Session](f.ctx, f.db, ""); n != 1 {
+		t.Fatalf("edit should resume, sessions %d", n)
+	}
+	os.Remove(p)
+	f.runNow(f.enqueue(f.msg("三")).Wake)
+	ss, _ := store.List[store.Session](f.ctx, f.db, "opened_at", 0, "")
+	if len(ss) != 2 || ss[0].CloseReason != "relations_revoked" {
+		t.Fatalf("%+v", ss)
 	}
 }

@@ -293,3 +293,17 @@ type ToolCall struct {
 }
 
 func (ToolCall) TableName() string { return "tool_calls" }
+
+// RelationSnapshot 是关系网条目的快照（04 §9.5）。
+type RelationSnapshot struct {
+	ID          string    `gorm:"column:snap_id;primaryKey"`
+	Kind        string    `gorm:"column:kind"`
+	Key         string    `gorm:"column:snap_key"`
+	Path        string    `gorm:"column:path"`
+	Hash        string    `gorm:"column:hash"`
+	Content     string    `gorm:"column:content"`
+	Parsed      string    `gorm:"column:parsed_json"`
+	FirstSeenAt time.Time `gorm:"column:first_seen_at;serializer:millis"`
+}
+
+func (RelationSnapshot) TableName() string { return "relation_snapshots" }

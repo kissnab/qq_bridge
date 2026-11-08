@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/relations"
 	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
@@ -129,5 +130,22 @@ func (o *Ops) RegisterCheck(start func(ctx context.Context) (*wake.CheckStart, e
 				}
 			}()
 			return "开始检查，结果稍后发给你", nil
+		}})
+}
+
+// RegisterRelations 注册本机命令 relations check（12 §2.4、§7.1）：检查关系网的全部文件。只在本机，因为原因中有文件名（QQ 号）。
+func (o *Ops) RegisterRelations(check func() (int, []relations.Problem)) {
+	o.Register(&Command{Name: "relations", Usage: "check", Desc: "检查关系网文件", Local: true,
+		Run: func(_ context.Context, r Request) (string, error) {
+			if len(r.Args) == 0 || r.Args[0] != "check" {
+				return "用法：relations check", nil
+			}
+			n, ps := check()
+			var b strings.Builder
+			fmt.Fprintf(&b, "有效 %d 个，无效 %d 个", n, len(ps))
+			for _, p := range ps {
+				b.WriteString("\n" + p.Error())
+			}
+			return b.String(), nil
 		}})
 }

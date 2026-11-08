@@ -11,6 +11,7 @@ timezone = "Asia/Shanghai"
 [paths]
 data = "/srv/data"
 identity = "/srv/identity/base.md"   # 基础身份正文：维护者逐字确认后放入（Q-01）；不存在时她不会开口
+relations = "/srv/relations"         # 关系网：people/<QQ号>.md、groups/<群号>.md（04 §4.5），改动下一次唤醒生效
 
 # [brain]
 # model_chat = "claude-opus-5-5"

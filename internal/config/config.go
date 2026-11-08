@@ -41,8 +41,9 @@ type Config struct {
 	} `toml:"identity"`
 
 	Paths struct {
-		Data     string `toml:"data"`
-		Identity string `toml:"identity"` // 基础身份正文（04 §3）；文件不存在时不运行需要模型的唤醒
+		Data      string `toml:"data"`
+		Identity  string `toml:"identity"`  // 基础身份正文（04 §3）；文件不存在时不运行需要模型的唤醒
+		Relations string `toml:"relations"` // 关系网目录（04 §4.5、12 §7.1）
 	} `toml:"paths"`
 
 	Brain struct {
@@ -114,6 +115,7 @@ func Defaults() Config {
 	c.Identity.Timezone = "Asia/Shanghai"
 	c.Paths.Data = "data"
 	c.Paths.Identity = "identity/base.md"
+	c.Paths.Relations = "relations"
 	c.Brain.ClaudeBin = "claude"
 	c.Brain.ModelChat = "claude-opus-5-5"
 	c.Brain.ModelChatLow = "claude-sonnet-5-5"

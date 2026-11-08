@@ -160,6 +160,7 @@ func init() {
 		"AUTH_CHECK_FAILED", "认证检查失败",
 		"CTX_OVER_BUDGET", "组装后仍超过总上限",
 		"CTX_NO_IDENTITY", "基础身份文件不存在",
+		"CTX_PEOPLE_BUDGET", "关系网条目放不下 <people> 的剩余空间",
 	)
 	// 02 §9
 	reg("02",

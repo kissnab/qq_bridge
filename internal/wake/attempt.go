@@ -149,6 +149,15 @@ func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat cor
 		case cur.ClaudeSessionID == "":
 			reason = "no_claude_session"
 		}
+		if reason == "" { // 带过的关系网条目被删除或已不可见：只省略新内容不能让旧内容失效（03 §6.2、04 §4.5）
+			revoked, _, err := o.d.Builder.RelationsRevoked(ctx, tx, cur.ID, chat)
+			if err != nil {
+				return store.Session{}, false, "", err
+			}
+			if revoked {
+				reason = "relations_revoked"
+			}
+		}
 		if reason == "" {
 			return cur, false, "", nil
 		}

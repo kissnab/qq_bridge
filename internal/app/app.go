@@ -21,6 +21,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/ingest"
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/output"
+	"github.com/kissnab/claude_bridge/internal/relations"
 	"github.com/kissnab/claude_bridge/internal/router"
 	"github.com/kissnab/claude_bridge/internal/scheduler"
 	"github.com/kissnab/claude_bridge/internal/store"
@@ -59,7 +60,9 @@ type App struct {
 	Router  *router.Router
 	Sched   *scheduler.Scheduler
 	Gateway *gateway.Gateway
-	gwLn    net.Listener
+	// Relations 是关系网（04 §4.5）
+	Relations *relations.Store
+	gwLn      net.Listener
 
 	Cfg     config.Config
 	Paths   Paths
@@ -134,6 +137,11 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	ccfg := ctxbuild.DefaultConfig()
 	ccfg.IdentityPath = cfg.Paths.Identity
 	a.Builder = ctxbuild.New(db, ccfg, id, nil)
+	// 04 §4.5：关系网。无效的文件按不存在处理并告警，修正后解除（12 §7.1）
+	a.Relations = relations.New(cfg.Paths.Relations, func(p relations.Problem) {
+		a.Alerter.Open(context.Background(), "relations_invalid", "relations_invalid:"+p.Path, "normal", map[string]any{"reason": p.Reason})
+	}, func(path string) { a.Alerter.Resolve(context.Background(), "relations_invalid:"+path) })
+	a.Builder.SetRelations(a.Relations)
 	httpsProxy, noProxy := os.Getenv("HTTPS_PROXY"), os.Getenv("NO_PROXY")
 	rcfg := brain.Config{ClaudeBin: cfg.Brain.ClaudeBin, WorkDir: filepath.Join(cfg.Paths.Data, "ws"), AttemptRoot: filepath.Join(cfg.Paths.Data, "wakes"),
 		ConfigDir: filepath.Join(cfg.Paths.Data, "claude"), OAuthToken: sec.ClaudeToken.Value(), HTTPSProxy: httpsProxy, NoProxy: noProxy,
@@ -176,6 +184,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Ingest.SetRouter(a.Router)
 	a.Ops.RegisterWake(a.Wake)
 	a.Ops.RegisterCheck(a.Wake.StartCheck)
+	a.Ops.RegisterRelations(a.Relations.CheckAll)
 	a.Wake.BrainStates().OnChange(func(from, to, reason string) {
 		ctx := context.Background()
 		if from != wake.BrainHealthy {

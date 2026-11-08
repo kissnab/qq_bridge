@@ -50,6 +50,7 @@ var alertText = map[string]string{
 	"brain_proxy_down":        "代理不可达，需要模型的唤醒已暂停；代理恢复后自动恢复",
 	"brain_gateway_down":      "工具网关不可用，需要模型的唤醒已暂停",
 	"token_expiring":          "订阅令牌快到期了（有效期一年，从填入日期算）。在 WSL 中运行 claude setup-token，再用 deploy/install.sh --update-token 更新",
+	"relations_invalid":       "关系网文件无效，已按不存在处理；如果这个人带入过某个会话，那个会话会重建。用 ./ctl relations check 查看原因",
 	"websearch_down":          "网页搜索连续 1 小时都失败。检查 websearch 容器（docker compose logs websearch）和代理；其他功能不受影响",
 	"token_issued_unknown":    ".env 中没有 CLAUDE_TOKEN_ISSUED_AT，无法提醒续期。用 deploy/install.sh --update-token 更新令牌时会写入",
 }
