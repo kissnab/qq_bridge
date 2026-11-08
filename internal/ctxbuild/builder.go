@@ -702,6 +702,8 @@ func (b *Builder) notices(ctx context.Context, spec BuildSpec, sendItems []item)
 			t = fmt.Sprintf("你说的“%s”太久没发出，已经作废", ex)
 		case o.State == store.OutCancelled:
 			t = fmt.Sprintf("你说的“%s”没有发出，因为它前面的话没有确认发出", ex)
+		case o.State == store.OutUnknown && !o.ConfirmClosedAt.IsZero() && o.CandidateMsgSeq != 0: // N_SEND_UNKNOWN_SEEN
+			t = fmt.Sprintf("你说的“%s”不确定是不是这条发出的；聊天里有一条你的账号发出的相同内容（m%d）", ex, o.CandidateMsgSeq)
 		case o.State == store.OutUnknown && !o.ConfirmClosedAt.IsZero():
 			t = fmt.Sprintf("你说的“%s”不确定有没有发出去", ex)
 		case o.State == store.OutSent && o.Reason == "SEND_CONFIRMED_LATE":

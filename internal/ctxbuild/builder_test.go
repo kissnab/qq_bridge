@@ -247,3 +247,23 @@ func TestSelfLongRender(t *testing.T) {
 		t.Fatalf("%s", p)
 	}
 }
+
+// N_SEND_UNKNOWN 和 N_SEND_UNKNOWN_SEEN（04 §4.6、06 §5.6 第 6 条）
+func TestUnknownNotices(t *testing.T) {
+	f := setup(t)
+	a := f.msg(other, "在吗", nil)
+	now := f.now
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
+		for i, cand := range []int64{0, 1842} {
+			if err := store.Insert(f.ctx, tx, &store.Outbox{ID: "out_" + itoa(int64(i)), Source: "reply", SesID: "ses_1", Chat: f.g, Kind: "text",
+				Text: "好" + itoa(int64(i)), State: store.OutUnknown, ConfirmClosedAt: now, ResultVer: 1, CandidateMsgSeq: cand, PublishedAt: now, ExpiresAt: now}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	p, _ := f.build(BuildSpec{NewSession: true, FromSeq: 0, ToSeq: a})
+	if !strings.Contains(p, "你说的“好0”不确定有没有发出去") || !strings.Contains(p, "你说的“好1”不确定是不是这条发出的；聊天里有一条你的账号发出的相同内容（m1842）") {
+		t.Fatalf("%s", p)
+	}
+}

@@ -136,6 +136,20 @@ func TestFormatFix(t *testing.T) {
 	}
 }
 
+// 03 §5.1：校正前闸门不通过（例如中途暂停）：不启动校正，尝试以 gated 结束
+func TestFormatFixGated(t *testing.T) {
+	e := newEnv(t, ok("[沉默]\n其实想说"), ok("好"))
+	spec := e.spec()
+	spec.BeforeFix = func(context.Context) error { return errors.New("WAKE_PAUSED") }
+	res := e.r.Run(context.Background(), spec)
+	if res.OK || res.ErrorClass != ErrGated || len(res.Runs) != 1 || !strings.Contains(res.Runs[0].LocalStop, "WAKE_PAUSED") {
+		t.Fatalf("%+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(e.state, "1.args")); err == nil {
+		t.Fatal("fix run started")
+	}
+}
+
 func TestFormatFixToolUse(t *testing.T) {
 	fix := ok("好")
 	fix["assistant"] = []map[string]any{{"id": "m9", "tool_use": true}}

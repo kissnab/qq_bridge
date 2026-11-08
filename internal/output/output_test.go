@@ -180,6 +180,10 @@ func TestReleaseAfterFailure(t *testing.T) {
 	if ms := e.maintMsgs(); ms[0].Kind != core.KindChat {
 		t.Fatalf("after %+v", ms)
 	}
+	// 放行的消息登记为暂缓的回声，04 下一次组装时补入（04 §4.1）
+	if n, _ := store.Count[store.HeldMessage](e.ctx, e.db, "msg_seq = ?", e.maintMsgs()[0].Seq); n != 1 {
+		t.Fatal("not registered in held_messages")
+	}
 }
 
 // 超时后晚到的成功响应：改为 sent，并关联

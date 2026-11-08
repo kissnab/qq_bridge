@@ -42,6 +42,7 @@ const (
 	ErrCrash                ErrorClass = "crash"
 	ErrSpawnFailed          ErrorClass = "spawn_failed"
 	ErrDeliveryRecordFailed ErrorClass = "delivery_record_failed"
+	ErrGated                ErrorClass = "gated" // 校正运行前闸门不通过（03 §5.1）：不计次数，唤醒延期
 )
 
 // ErrOverBudgetSignal 由 UsageSink 返回，表示已用量超过预留总额，要立即结束进程（00 §6.4）。
@@ -97,8 +98,9 @@ type RunSpec struct {
 	AllowAttention bool
 	BeforeDeliver  func(ctx context.Context, run int) error
 	Usage          UsageSink
-	Raw            bool // 不按她的结果格式解析，不做格式校正：正常结束就算成功（05 §6.4 的认证检查）
-	NoPersist      bool // 不保留会话（--no-session-persistence）
+	BeforeFix      func(ctx context.Context) error // 启动校正运行之前的检查（03 §5.1）；返回错误时不校正，尝试以 gated 结束
+	Raw            bool                            // 不按她的结果格式解析，不做格式校正：正常结束就算成功（05 §6.4 的认证检查）
+	NoPersist      bool                            // 不保留会话（--no-session-persistence）
 }
 
 // RunRecord 是一段运行的记录（05 §8.2）。
@@ -243,6 +245,13 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec) Result {
 	if left <= 0 || time.Until(spec.Deadline) < r.cfg.MinFixTime {
 		res.ErrorClass, res.FailedRun = ErrInvalidOutput, 0
 		return res
+	}
+	if spec.BeforeFix != nil {
+		if err := spec.BeforeFix(ctx); err != nil {
+			res.Runs[0].LocalStop = "fix_gated: " + err.Error()
+			res.ErrorClass, res.FailedRun = ErrGated, 0
+			return res
+		}
 	}
 	prompt := FormatFixPrompt
 	if inv.TooLong {

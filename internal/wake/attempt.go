@@ -92,6 +92,8 @@ func (o *Orchestrator) classOutcome(c brain.ErrorClass) (outcome, string, time.D
 		return outDefer, BrainConfigError, 0, time.Time{}
 	case brain.ErrDeliveryRecordFailed:
 		return outDefer, "", o.d.Config.DeliveryRetry, time.Time{}
+	case brain.ErrGated: // 03 §5.1：不计次数，回到 deferred
+		return outDefer, "", 0, time.Time{}
 	case brain.ErrMCPUnavailable:
 		return outDefer, BrainGatewayDown, 0, time.Time{}
 	case brain.ErrProxyUnavailable:
@@ -276,6 +278,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	res := o.d.Brain.Run(ctx, brain.RunSpec{Wak: w.ID, Att: att.ID, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
 		Prompt: built.Prompt, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: tools, Token: token,
 		Refs: o.d.Builder.NewResolver(ctx, att.ID, ses.ID, w.Chat, built.ManifestID), ChineseContext: built.Chinese, Usage: tracker,
+		BeforeFix: func(ctx context.Context) error { return o.fixGate(ctx, att.ID) },
 		BeforeDeliver: func(ctx context.Context, run int) error {
 			return o.d.DB.Write(ctx, func(tx *store.Tx) error {
 				if run == 0 {
@@ -579,4 +582,22 @@ func (o *Orchestrator) recordRuns(ctx context.Context, att string, res brain.Res
 		}
 		return nil
 	})
+}
+
+// fixGate 是校正运行的条件（03 §5.1）：没有全局暂停；大脑仍是 healthy，或者 limited 并且这次尝试持有探测租约。
+// 剩余时间、轮数和预留由 05 和账本检查。
+func (o *Orchestrator) fixGate(ctx context.Context, att string) error {
+	if p, ok, err := store.Get[store.Pause](ctx, o.d.DB, "id = 1"); err != nil {
+		return err
+	} else if ok && o.d.Clock.Now().Before(p.Until) {
+		return errors.New("WAKE_PAUSED")
+	}
+	bs, err := o.brain.Get(ctx)
+	if err != nil {
+		return err
+	}
+	if bs.State == BrainHealthy || (bs.State == BrainLimited && bs.ProbeAtt == att) {
+		return nil
+	}
+	return errors.New("WAKE_BRAIN_DOWN")
 }

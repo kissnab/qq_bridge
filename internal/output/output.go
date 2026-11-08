@@ -104,8 +104,14 @@ func (s *Sender) Recover(ctx context.Context) error {
 				if err := s.decide(ctx, tx, o.ID, "unknown", "SEND_UNKNOWN", map[string]any{"restart": true}); err != nil {
 					return err
 				}
+				if err := s.findCandidate(ctx, tx, o); err != nil { // 06 §8：按第 5.6 节找候选
+					return err
+				}
 			case o.State == store.OutUnknown && o.ConfirmClosedAt.IsZero():
 				if _, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutUnknown, To: store.OutUnknown, ConfirmClosedAt: now, IncResultVer: true}); err != nil {
+					return err
+				}
+				if err := s.findCandidate(ctx, tx, o); err != nil {
 					return err
 				}
 			case o.State == store.OutPending && !now.Before(o.ExpiresAt):
@@ -329,9 +335,12 @@ func (s *Sender) toUnknown(ctx context.Context, o store.Outbox) {
 	// 等待晚到的响应（06 §5.6 第 5 条）；等待结束只是停止等待，不是结论
 	time.AfterFunc(s.cfg.Send.LateResponseWait.Duration, func() {
 		_ = s.db.Write(context.Background(), func(tx *store.Tx) error {
-			_, err := tx.UpdateOutbox(context.Background(), o.ID, store.OutboxUpdate{From: store.OutUnknown, To: store.OutUnknown,
+			ok, err := tx.UpdateOutbox(context.Background(), o.ID, store.OutboxUpdate{From: store.OutUnknown, To: store.OutUnknown,
 				ConfirmClosedAt: s.clock.Now(), IncResultVer: true})
-			return err
+			if err != nil || !ok {
+				return err
+			}
+			return s.findCandidate(context.Background(), tx, o)
 		})
 	})
 }
@@ -504,6 +513,10 @@ func (s *Sender) releaseSuspects(ctx context.Context, tx *store.Tx, o store.Outb
 		if err := tx.SetKind(ctx, m.Seq, core.KindChat); err != nil {
 			return err
 		}
+		// 登记为暂缓的回声（04 §4.1）：处理位置可能已经越过它，04 仍会在下一次组装时补入
+		if _, err := store.InsertIgnore(ctx, tx, &store.HeldMessage{Chat: o.Chat, MsgSeq: m.Seq, HeldAt: s.clock.Now()}); err != nil {
+			return err
+		}
 		if err := s.decide(ctx, tx, o.ID, "released", "SEND_SUSPECT_RELEASED", map[string]any{"msg_seq": m.Seq}); err != nil {
 			return err
 		}
@@ -537,3 +550,37 @@ func (s *Sender) OnDeactivated(ctx context.Context, tx *store.Tx, chat core.Chat
 
 // SetTextImage 设置文转图（06 §4.2）和生成图片的保存目录。
 func (s *Sender) SetTextImage(t *TextImage, mediaDir string) { s.img, s.mediaDir = t, mediaDir }
+
+// candidateWindow 是候选回声的时间窗（06 §12）[初始值]。
+const candidateWindow = 30 * time.Second
+
+// findCandidate 在确认等待结束时找候选回声（06 §5.6 第 6 条）：同一会话中一条未关联的、她的账号发出的聊天消息，
+// 正文和这条待发消息整理后的文字相同，时间在发送开始之后 30 秒以内。只记为候选、改说明，不改为 sent，也不关联。
+// 图片和合并转发没有可比对的正文，不找。
+func (s *Sender) findCandidate(ctx context.Context, tx *store.Tx, o store.Outbox) error {
+	if o.Kind != "text" || o.SendStartedAt.IsZero() {
+		return nil
+	}
+	text := strings.TrimSpace(o.Text)
+	if o.Source == "reply" {
+		text = tidy(text)
+		if r := []rune(text); len(r) > 500 {
+			text = string(r[:500])
+		}
+	}
+	ms, err := store.List[store.Message](ctx, tx, "platform_time", 0, "chat = ? AND from_self = ? AND out_id IS NULL AND kind = ? AND platform_time >= ? AND platform_time <= ?",
+		string(o.Chat), true, string(core.KindChat), store.Ms(o.SendStartedAt.Add(-time.Second)), store.Ms(o.SendStartedAt.Add(candidateWindow)))
+	if err != nil {
+		return err
+	}
+	for _, m := range ms {
+		if strings.TrimSpace(m.Text) != text {
+			continue
+		}
+		if _, err := store.Update[store.Outbox](ctx, tx, map[string]any{"candidate_msg_seq": m.Seq, "reason_code": "SEND_UNKNOWN_CANDIDATE"}, "out_id = ?", o.ID); err != nil {
+			return err
+		}
+		return s.decide(ctx, tx, o.ID, "unknown", "SEND_UNKNOWN_CANDIDATE", map[string]any{"msg_seq": m.Seq})
+	}
+	return nil
+}

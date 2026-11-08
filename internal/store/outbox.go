@@ -48,6 +48,7 @@ type Outbox struct {
 	LongTitle         string          `gorm:"column:long_title"`
 	LongMode          string          `gorm:"column:long_mode"` // image、forward
 	MediaIDs          string          `gorm:"column:media_ids"` // 文转图生成的图片的 sha256，逗号分隔
+	CandidateMsgSeq   int64           `gorm:"column:candidate_msg_seq"`
 }
 
 func (Outbox) TableName() string { return "outbox" }

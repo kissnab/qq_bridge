@@ -178,3 +178,36 @@ func TestRelationsRevokedNewSession(t *testing.T) {
 		t.Fatalf("%+v", ss)
 	}
 }
+
+// 03 §5.1：校正之前暂停了：fixGate 不通过；gated 的尝试不计次数，唤醒回到 deferred
+func TestFixGate(t *testing.T) {
+	f := setup(t, brain.Result{ErrorClass: brain.ErrGated, Runs: []brain.RunRecord{{Delivered: true, ResultJSON: []byte(`{}`)}}})
+	if err := f.o.fixGate(f.ctx, "att_x"); err != nil {
+		t.Fatal(err)
+	}
+	f.o.Pause(f.ctx, time.Now().Add(time.Hour), "t")
+	if err := f.o.fixGate(f.ctx, "att_x"); err == nil {
+		t.Fatal("paused but passed")
+	}
+	f.o.Resume(f.ctx, "t")
+	f.report(BrainLimited)
+	if err := f.o.fixGate(f.ctx, "att_x"); err == nil {
+		t.Fatal("limited without lease passed")
+	}
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
+		_, err := store.Update[store.BrainState](f.ctx, tx, map[string]any{"probe_att": "att_x"}, "id = 1")
+		return err
+	})
+	if err := f.o.fixGate(f.ctx, "att_x"); err != nil {
+		t.Fatal("lease holder blocked")
+	}
+	// gated 的结果：不计次数，deferred
+	f2 := setup(t, brain.Result{ErrorClass: brain.ErrGated, Runs: []brain.RunRecord{{Delivered: true, ResultJSON: []byte(`{}`)}}})
+	w := f2.runNow(f2.enqueue(f2.msg("在吗")).Wake)
+	if w.State != StateDeferred || w.AttemptsCounted != 0 {
+		t.Fatalf("%+v", w)
+	}
+	if s := f2.brain.specs[0]; s.BeforeFix == nil {
+		t.Fatal("BeforeFix not set")
+	}
+}

@@ -112,3 +112,38 @@ func TestLongForwardNodes(t *testing.T) {
 		t.Fatalf("%d nodes, %d paragraphs", len(nodes), paraCount)
 	}
 }
+
+// AC-06-20、21：发送接口没有返回，之后来了一条正文相同、未关联的回声：记为候选，不改为 sent，也不关联（06 §5.6 第 6 条）
+func TestUnknownCandidate(t *testing.T) {
+	e := newEnv(t, func(f *fk.Fake) {
+		f.Handle("send_private_msg", func(map[string]any) (any, int, time.Duration, bool) { return nil, 0, 0, true }) // 没有响应
+	})
+	id := core.NewID("out")
+	now := time.Now()
+	_ = e.db.Write(e.ctx, func(tx *store.Tx) error {
+		return store.Insert(e.ctx, tx, &store.Outbox{ID: id, Source: "reply", AttID: core.NewID("att"), Chat: core.PrivateChat(maintQQ), Kind: "text",
+			Text: "**好**", State: store.OutPending, PublishedAt: now, ExpiresAt: now.Add(time.Minute)})
+	})
+	e.s.Kick()
+	e.waitOut(id, store.OutUnknown)
+	ev := e.fake.PrivateMessage(maintQQ, "c小姐", fk.Text("好")) // 整理后的文字是“好”
+	ev["post_type"], ev["user_id"], ev["target_id"] = "message_sent", selfQQ, maintQQ
+	e.fake.Push(ev)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		o, _ := e.db.GetOutbox(e.ctx, id)
+		if o.CandidateMsgSeq != 0 {
+			if o.State != store.OutUnknown || o.Reason != "SEND_UNKNOWN_CANDIDATE" || o.ConfirmClosedAt.IsZero() {
+				t.Fatalf("%+v", o)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no candidate: %+v", o)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ms := e.maintMsgs(); len(ms) != 1 || ms[0].OutID != "" {
+		t.Fatalf("echo linked: %+v", ms)
+	}
+}
