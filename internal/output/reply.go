@@ -2,6 +2,11 @@ package output
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -42,9 +47,9 @@ func (s *Sender) Stage(ctx context.Context, tx *store.Tx, in wake.StageInput) (i
 		expire = 5 * time.Minute
 	}
 	n := 0
-	add := func(kind, text string, quote int64) error {
+	add := func(kind, text, title string, quote int64) error {
 		o := store.Outbox{ID: core.NewID("out"), Source: "reply", WakID: in.Wak, AttID: in.Att, BatID: in.Bat, SesID: in.Ses, Chat: in.Chat, Ordinal: n,
-			Kind: kind, Text: text, QuoteSeq: quote, State: store.OutPending, PublishedAt: now, ExpiresAt: now.Add(expire)}
+			Kind: kind, Text: text, LongTitle: title, QuoteSeq: quote, State: store.OutPending, PublishedAt: now, ExpiresAt: now.Add(expire)}
 		if n == 0 {
 			// 第一条：打字延迟再扣除从触发消息到发布已经过去的时间（06 §5.2）
 			d := typing(text)
@@ -65,7 +70,7 @@ func (s *Sender) Stage(ctx context.Context, tx *store.Tx, in wake.StageInput) (i
 		return 0, nil
 	}
 	for _, m := range in.Reply.Messages {
-		if err := add("text", m.Text, m.QuoteOf); err != nil {
+		if err := add("text", m.Text, "", m.QuoteOf); err != nil {
 			return 0, err
 		}
 	}
@@ -74,7 +79,7 @@ func (s *Sender) Stage(ctx context.Context, tx *store.Tx, in wake.StageInput) (i
 		if lf.Title != "" {
 			text = lf.Title + "\n\n" + lf.Body
 		}
-		if err := add("long", text, 0); err != nil {
+		if err := add("long", text, lf.Title, 0); err != nil {
 			return 0, err
 		}
 	}
@@ -155,9 +160,54 @@ func (s *Sender) cancelRest(ctx context.Context, o store.Outbox) {
 	}
 }
 
-// replyPayload 组装她的回复的消息段（06 §5.4 第 2 步）。长内容用合并转发（06 §4.3；文转图在镜像带上字体后加入）。
+// longImage 是长内容的默认方式：文转图（06 §4.2）。一条消息含 1–2 个 image 段，只有一个发送动作（06 §4.1）。
+// 渲染失败、字体缺失或两张放不下时返回 false，调用方改用合并转发（06 §4.4）。
+func (s *Sender) longImage(o store.Outbox, text string, typ core.ChatType, target int64) (string, map[string]any, []string, bool) {
+	if s.img == nil {
+		return "", nil, nil, false
+	}
+	body := text
+	if o.LongTitle != "" {
+		if _, rest, ok := strings.Cut(text, "\n\n"); ok {
+			body = rest
+		}
+	}
+	pages, err := s.img.Render(o.LongTitle, body)
+	if err != nil {
+		s.log.Warn("文转图失败，改用合并转发", "out", o.ID, "err", err)
+		return "", nil, nil, false
+	}
+	var msg []map[string]any
+	var ids []string
+	for _, p := range pages {
+		h := sha256.Sum256(p)
+		id := hex.EncodeToString(h[:])
+		if s.mediaDir != "" { // 保存一份，sha256 命名；来源指向这条待发消息（outbox.media_ids）
+			if err := os.MkdirAll(s.mediaDir, 0o700); err == nil {
+				_ = os.WriteFile(filepath.Join(s.mediaDir, id+".png"), p, 0o600)
+			}
+		}
+		ids = append(ids, id)
+		msg = append(msg, map[string]any{"type": "image", "data": map[string]any{"file": "base64://" + base64.StdEncoding.EncodeToString(p)}})
+	}
+	action, params := "send_private_msg", map[string]any{"user_id": target, "message": msg}
+	if typ == core.ChatGroup {
+		action, params = "send_group_msg", map[string]any{"group_id": target, "message": msg}
+	}
+	return action, params, ids, true
+}
+
+// replyPayload 组装她的回复的消息段（06 §5.4 第 2 步）。长内容先试文转图，不行再用合并转发（06 §4.4）；方式在发送前确定并记下。
 func (s *Sender) replyPayload(ctx context.Context, o store.Outbox, text string, typ core.ChatType, target int64) (string, map[string]any, []core.Segment) {
 	if o.Kind == "long" {
+		seg := []core.Segment{{Type: "long", Data: map[string]any{"title": o.LongTitle, "text": text}}} // 她自己的记录里是全文（04 §4.2）
+		if action, params, ids, ok := s.longImage(o, text, typ, target); ok {
+			seg[0].Data["mode"] = "image"
+			s.setLongMode(ctx, o, "image", ids, "")
+			return action, params, seg
+		}
+		seg[0].Data["mode"] = "forward"
+		s.setLongMode(ctx, o, "forward", nil, "SEND_LONG_IMAGE_FAILED")
 		paras := strings.Split(text, "\n\n")
 		for len(paras) > 100 { // 段落多于 100 个时，相邻的段落合并到同一个节点中
 			var merged []string
@@ -182,7 +232,7 @@ func (s *Sender) replyPayload(ctx context.Context, o store.Outbox, text string, 
 		if typ == core.ChatGroup {
 			action, params = "send_group_forward_msg", map[string]any{"group_id": target, "messages": nodes}
 		}
-		return action, params, []core.Segment{{Type: "forward", Data: map[string]any{"text": text}}}
+		return action, params, seg
 	}
 	var msg []map[string]any
 	var segs []core.Segment
@@ -203,3 +253,19 @@ func (s *Sender) replyPayload(ctx context.Context, o store.Outbox, text string, 
 
 // leakRules 是发送前最后一道检查用的标记列表，和 05 §5.3 同一份。
 var leakRules = brain.DefaultRules()
+
+// setLongMode 记下长内容实际使用的方式（06 §9.1）。改用转发时记一条决策。
+func (s *Sender) setLongMode(ctx context.Context, o store.Outbox, mode string, ids []string, reason core.ReasonCode) {
+	err := s.db.Write(context.WithoutCancel(ctx), func(tx *store.Tx) error {
+		if _, err := store.Update[store.Outbox](ctx, tx, map[string]any{"long_mode": mode, "media_ids": strings.Join(ids, ",")}, "out_id = ?", o.ID); err != nil {
+			return err
+		}
+		if reason == "" {
+			return nil
+		}
+		return tx.InsertDecision(ctx, store.Decision{At: s.clock.Now(), Module: "06", SubjectType: "outbox", SubjectID: o.ID, Outcome: mode, Reason: reason})
+	})
+	if err != nil {
+		s.log.Error("记录长内容的方式失败", "out", o.ID, "err", err)
+	}
+}

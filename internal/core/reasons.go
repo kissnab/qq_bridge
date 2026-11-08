@@ -127,6 +127,7 @@ func init() {
 		"SEND_DEP_CANCELLED", "依赖的消息没有送达，取消",
 		"SEND_BLOCKED_LEAK", "最后的泄漏检查命中",
 		"SEND_STAGED", "回复写入待发消息",
+		"SEND_LONG_IMAGE_FAILED", "文转图失败或放不下两张，改用合并转发",
 	)
 	// 03 §13
 	reg("03",

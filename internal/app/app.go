@@ -117,6 +117,12 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}, log)
 	a.Ingest = ingest.New(ingest.Deps{DB: db, Channel: a.Client, Identity: id, Config: cfg, Log: log})
 	a.Sender = output.New(db, a.Client, a.Ingest, id, cfg, nil, log)
+	// 06 §4.2：文转图。字体缺失时只记日志，长内容改用合并转发（AC-06-09）
+	if ti, err := output.NewTextImage(cfg.Send.FontRegular, cfg.Send.FontBold); err != nil {
+		log.Warn("文转图的字体不可用，长内容将用合并转发", "err", err)
+	} else {
+		a.Sender.SetTextImage(ti, filepath.Join(cfg.Paths.Data, "media"))
+	}
 	a.Ingest.SetHooks(a.Sender, a.Sender)
 	a.Alerter = ops.NewAlerter(db, a.Sender, nil, log)
 	a.Ingest.SetAlerts(a.Alerter)

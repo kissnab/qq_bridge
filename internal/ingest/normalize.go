@@ -96,6 +96,9 @@ func normalize(raw []onebot.RawSegment, selfQQ int64, names []string, l limits) 
 			seg.Data["platform_id"] = n.replyPID
 		case "image":
 			for _, k := range []string{"file", "file_size", "sub_type", "summary", "emoji_id", "emoji_package_id", "key"} {
+				if k == "file" && strings.HasPrefix(onebot.Str(d[k]), "base64://") {
+					continue // 她的文转图的回声：图片本身不进数据库，06 另存了一份（06 §4.2）
+				}
 				if v, ok := d[k]; ok && v != nil && onebot.Str(v) != "" {
 					seg.Data[k] = onebot.Str(v)
 				}

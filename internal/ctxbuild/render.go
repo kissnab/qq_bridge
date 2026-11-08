@@ -171,6 +171,19 @@ func (r *renderer) body(m store.Message) string {
 			b.WriteString("[视频]")
 		case "forward":
 			b.WriteString(r.forward(m))
+		case "long": // 她自己发的长内容（06 §4）：标题和开头，和 <sending> 的写法一致（04 §5.3）
+			text := str("text")
+			if t := str("title"); t != "" {
+				text = strings.TrimPrefix(strings.TrimPrefix(text, t), "\n\n")
+				b.WriteString("[长文《" + esc(t) + "》] ")
+			} else {
+				b.WriteString("[长文] ")
+			}
+			if rs := []rune(text); len(rs) > 100 {
+				b.WriteString(esc(string(rs[:100])) + fmt.Sprintf("……（共 %d 字）", len(rs)))
+			} else {
+				b.WriteString(esc(text))
+			}
 		case "json":
 			parts := []string{}
 			for _, k := range []string{"source", "title", "desc"} {

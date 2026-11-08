@@ -93,6 +93,8 @@ type Config struct {
 		ExpireSystem     Duration `toml:"expire_system"`
 		LateResponseWait Duration `toml:"late_response_wait"`
 		SuspectLead      Duration `toml:"suspect_lead"`
+		FontRegular      string   `toml:"font_regular"` // 文转图的字体（06 §4.2）；缺失时长内容用合并转发
+		FontBold         string   `toml:"font_bold"`
 	} `toml:"send"`
 
 	Search struct {
@@ -143,6 +145,8 @@ func Defaults() Config {
 	c.Search.Engines = []string{"baidu", "sogou", "bing", "duckduckgo"}
 	c.Search.DailyLimit = 100
 	c.Send.MinGap = dur(time.Second)
+	c.Send.FontRegular = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+	c.Send.FontBold = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
 	c.Send.PerMinuteChat = 20
 	c.Send.PerMinuteGlobal = 40
 	c.Send.ExpireSystem = dur(5 * time.Minute)

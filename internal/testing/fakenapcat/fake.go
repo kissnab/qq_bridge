@@ -174,6 +174,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	c.SetReadLimit(32 << 20) // 文转图的消息带 base64 图片，真实的 NapCat 也接受大帧
 	f.connCount.Add(1)
 	ctx, cancel := context.WithCancel(context.Background())
 	// 令牌错误：握手仍然成功，随后发一条 retcode=1403 的响应并断开（E08）
@@ -261,7 +262,7 @@ func (f *Fake) builtin(action string, params map[string]any) (any, int) {
 	switch action {
 	case "get_login_info":
 		return map[string]any{"user_id": f.SelfID, "nickname": "c小姐"}, 0
-	case "send_private_msg", "send_group_msg":
+	case "send_private_msg", "send_group_msg", "send_private_forward_msg", "send_group_forward_msg":
 		return map[string]any{"message_id": f.NextMessageID()}, 0
 	case "get_group_msg_history", "get_friend_msg_history":
 		var key string

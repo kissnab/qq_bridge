@@ -45,6 +45,9 @@ type Outbox struct {
 	ConfirmClosedAt   time.Time       `gorm:"column:confirm_closed_at;serializer:millis"`
 	ExpiresAt         time.Time       `gorm:"column:expires_at;serializer:millis"`
 	ResultVer         int             `gorm:"column:result_ver"`
+	LongTitle         string          `gorm:"column:long_title"`
+	LongMode          string          `gorm:"column:long_mode"` // image、forward
+	MediaIDs          string          `gorm:"column:media_ids"` // 文转图生成的图片的 sha256，逗号分隔
 }
 
 func (Outbox) TableName() string { return "outbox" }

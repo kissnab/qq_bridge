@@ -234,3 +234,16 @@ func TestSystemPromptAndValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// 她自己发的长内容在之后的上下文中是标题和开头（06 §4、04 §4.2）
+func TestSelfLongRender(t *testing.T) {
+	f := setup(t)
+	a := f.msg(self, "", func(m *store.Message) {
+		m.OutID = "out_1"
+		m.Segments = []core.Segment{{Type: "long", Data: map[string]any{"title": "杭州两日", "text": "杭州两日\n\n" + strings.Repeat("西湖", 80), "mode": "image"}}}
+	})
+	p, _ := f.build(BuildSpec{NewSession: true, FromSeq: 0, ToSeq: a})
+	if !strings.Contains(p, "[长文《杭州两日》] 西湖") || !strings.Contains(p, "（共 160 字）") {
+		t.Fatalf("%s", p)
+	}
+}

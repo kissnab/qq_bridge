@@ -4,6 +4,7 @@ package output
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
@@ -36,6 +37,8 @@ type Sender struct {
 	wake  chan struct{}
 
 	notifier SentNotifier
+	img      *TextImage // 文转图；为空时长内容用合并转发
+	mediaDir string
 
 	rateMu   sync.Mutex
 	sentLog  []sentAt // 最近一分钟的发送，频率限制用（06 §9.3）
@@ -362,6 +365,12 @@ func (s *Sender) succeeded(ctx context.Context, o store.Outbox, segs []core.Segm
 		if err != nil {
 			return err
 		}
+		if o.Kind == "long" { // 回声先到时记录的是图片或转发：改成全文，她以后看到的是自己写的内容（04 §4.2）
+			b, _ := json.Marshal(segs)
+			if _, err := store.Update[store.Message](ctx, tx, map[string]any{"segments_json": string(b), "text": o.Text}, "msg_seq = ?", seq); err != nil {
+				return err
+			}
+		}
 		if err := s.link(ctx, tx, seq, o.ID, o.Source); err != nil {
 			return err
 		}
@@ -525,3 +534,6 @@ func (s *Sender) OnDeactivated(ctx context.Context, tx *store.Tx, chat core.Chat
 	}
 	return nil
 }
+
+// SetTextImage 设置文转图（06 §4.2）和生成图片的保存目录。
+func (s *Sender) SetTextImage(t *TextImage, mediaDir string) { s.img, s.mediaDir = t, mediaDir }
