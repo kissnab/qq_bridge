@@ -1,0 +1,155 @@
+package wake
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/usage"
+)
+
+func (f *fx) report(state string) {
+	f.t.Helper()
+	if err := f.db.Write(f.ctx, func(tx *store.Tx) error { return f.o.brain.Report(f.ctx, tx, state, "x", time.Time{}) }); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fx) refused(want string) {
+	f.t.Helper()
+	_, err := f.o.StartCheck(f.ctx)
+	var r CheckRefused
+	if !errors.As(err, &r) || !strings.Contains(r.Msg, want) {
+		f.t.Fatalf("want refused %q, got %v", want, err)
+	}
+}
+
+// AC-12-15：auth_failed 时检查成功，恢复 healthy；运行是 haiku、无工具、不保留会话、不解析格式
+func TestCheckRecoversAuth(t *testing.T) {
+	f := setup(t, brain.Result{OK: true})
+	f.report(BrainAuthFailed)
+	c, err := f.o.StartCheck(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bs, _ := f.o.brain.Get(f.ctx); bs.CheckAtt != c.att {
+		t.Fatalf("lease %+v", bs)
+	}
+	f.refused("已有检查或探测在进行") // 互斥
+	out := c.Run(f.ctx)
+	bs, _ := f.o.brain.Get(f.ctx)
+	if bs.State != BrainHealthy || bs.CheckAtt != "" || !strings.Contains(out, "恢复为 healthy") {
+		t.Fatalf("%+v %s", bs, out)
+	}
+	s := f.brain.specs[0]
+	if s.Model != checkModel || !s.Raw || !s.NoPersist || len(s.Tools) != 0 || s.ResumeID != "" || s.MaxTurns != 1 {
+		t.Fatalf("spec %+v", s)
+	}
+	a, _, _ := store.Get[store.Attempt](f.ctx, f.db, "att_id = ?", c.att)
+	if a.State != "succeeded" || a.Delivery != "intended" {
+		t.Fatalf("attempt %+v", a)
+	}
+	if _, ok, _ := f.db.GetSettlement(f.ctx, c.att); !ok {
+		t.Fatal("not settled")
+	}
+}
+
+// AC-12-16：limited 等状态不调用模型
+func TestCheckRefusedStates(t *testing.T) {
+	for _, st := range []string{BrainLimited, BrainProxyDown, BrainConfigError} {
+		f := setup(t)
+		f.report(st)
+		f.refused("大脑状态是 " + st)
+		if f.brain.calls() != 0 {
+			t.Fatal("model called")
+		}
+		if n, _ := store.Count[store.Reservation](f.ctx, f.db, ""); n != 0 {
+			t.Fatal("reservation left behind")
+		}
+	}
+}
+
+// 探测进行中、Pro 使用率 0.9、每天 10 次：都不调用，准入整体回滚
+func TestCheckAdmission(t *testing.T) {
+	f := setup(t)
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
+		if err := store.Insert(f.ctx, tx, &store.BrainState{ID: 1, State: BrainHealthy, Since: time.Now(), ProbeAtt: "att_x"}); err != nil {
+			return err
+		}
+		return nil
+	})
+	f.refused("已有检查或探测在进行")
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
+		_, err := store.Update[store.BrainState](f.ctx, tx, map[string]any{"probe_att": ""}, "id = 1")
+		return err
+	})
+	u := 0.92
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
+		return tx.UpsertProWindow(f.ctx, store.ProWindow{Name: "five_hour", Utilization: &u, Status: "allowed_warning", ObservedAt: time.Now(), ResetsAt: time.Now().Add(time.Hour)})
+	})
+	f.refused("Pro 使用率 92%")
+	u = 0.1
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
+		return tx.UpsertProWindow(f.ctx, store.ProWindow{Name: "five_hour", Utilization: &u, Status: "allowed", ObservedAt: time.Now(), ResetsAt: time.Now().Add(time.Hour)})
+	})
+	for range CheckPerDay {
+		c, err := f.o.StartCheck(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Run(f.ctx)
+	}
+	f.refused("今天已经检查了 10 次")
+	if n, _ := f.o.d.Ledger.CountToday(f.ctx, f.db, usage.ScopeMaintenance); n != CheckPerDay {
+		t.Fatalf("count %d", n)
+	}
+}
+
+// 检查失败：按错误分类更新状态；auth 失败保持 auth_failed，租约释放
+func TestCheckFailure(t *testing.T) {
+	f := setup(t, fail(brain.ErrAuth))
+	c, err := f.o.StartCheck(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := c.Run(f.ctx)
+	bs, _ := f.o.brain.Get(f.ctx)
+	if bs.State != BrainAuthFailed || bs.CheckAtt != "" || !strings.Contains(out, "setup-token") {
+		t.Fatalf("%+v %s", bs, out)
+	}
+}
+
+// 检查期间别的槽位报告了更严重的故障：成功也不恢复
+func TestCheckNoRecoverAfterWorse(t *testing.T) {
+	f := setup(t, brain.Result{OK: true})
+	f.report(BrainAuthFailed)
+	c, err := f.o.StartCheck(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.report(BrainConfigError)
+	out := c.Run(f.ctx)
+	if bs, _ := f.o.brain.Get(f.ctx); bs.State != BrainConfigError || bs.CheckAtt != "" || !strings.Contains(out, "没有恢复") {
+		t.Fatalf("%+v %s", bs, out)
+	}
+}
+
+// 重启：检查中途停止，启动恢复清空租约、结束尝试
+func TestCheckRecover(t *testing.T) {
+	f := setup(t)
+	c, err := f.o.StartCheck(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.o.Recover(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	bs, _ := f.o.brain.Get(f.ctx)
+	a, _, _ := store.Get[store.Attempt](f.ctx, f.db, "att_id = ?", c.att)
+	if bs.CheckAtt != "" || a.State == "running" {
+		t.Fatalf("%+v %+v", bs, a)
+	}
+}

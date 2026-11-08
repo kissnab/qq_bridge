@@ -155,6 +155,9 @@ func init() {
 		"BRAIN_STATE", "大脑状态变化",
 		"PROBE_ACQUIRED", "取得恢复探测的租约",
 		"PROBE_RELEASED", "释放恢复探测的租约",
+		"AUTH_CHECK_STARTED", "认证检查开始（05 §6.4）",
+		"AUTH_CHECK_OK", "认证检查通过",
+		"AUTH_CHECK_FAILED", "认证检查失败",
 		"CTX_OVER_BUDGET", "组装后仍超过总上限",
 		"CTX_NO_IDENTITY", "基础身份文件不存在",
 	)

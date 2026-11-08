@@ -269,3 +269,30 @@ func TestP1NoWebSearchWithoutBackend(t *testing.T) {
 		t.Fatalf("tools: %s", tools)
 	}
 }
+
+// /check（12 §6.2、05 §6.4）：QQ 中先回复“开始检查”，后台调用一次 haiku，结果用系统消息发回；不保留会话、不带工具
+func TestP1Check(t *testing.T) {
+	e := startP1(t, reply("OK"))
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("/check")))
+	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 2 })
+	var texts []string
+	for _, c := range e.fake.Calls("send_private_msg") {
+		b, _ := json.Marshal(c.Params["message"])
+		texts = append(texts, string(b))
+	}
+	if !strings.Contains(texts[0], "开始检查") || !strings.Contains(texts[1], "检查通过") {
+		t.Fatalf("%v", texts)
+	}
+	args, _ := os.ReadFile(filepath.Join(e.state, "0.args"))
+	if !strings.Contains(string(args), "claude-haiku-5-5") || !strings.Contains(string(args), "--no-session-persistence") || strings.Contains(string(args), "--mcp-config") {
+		t.Fatalf("args: %s", args)
+	}
+	stdin, _ := os.ReadFile(filepath.Join(e.state, "0.stdin"))
+	if string(stdin) != "只回复 OK" {
+		t.Fatalf("stdin: %q", stdin)
+	}
+	bs, _ := e.a.Wake.BrainStates().Get(e.ctx)
+	if bs.CheckAtt != "" {
+		t.Fatal("lease not released")
+	}
+}

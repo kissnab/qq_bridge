@@ -47,7 +47,7 @@ func DefaultConfig() Config {
 	return Config{WIn: 1, WCW: 1.25, WCR: 0.1, WOut: 5, OutCap: 4000, Protocol: 500, NewSessionExtraIn: 2000, NewSessionExtraOut: 1000,
 		OverrunFraction: 0.2, RejectedBackoff: 30 * time.Minute, StaleAfter: 6 * time.Hour,
 		Limits: map[Scope]int64{ScopeTotal: 3_000_000, ScopePrivate: 1_200_000, ScopeMention: 1_000_000, ScopeFollowUp: 400_000,
-			ScopeReplay: 300_000, ScopeMaintenance: 50_000}}
+			ScopeReplay: 300_000, ScopeMaintenance: 100_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
 }
 
 // ErrInsufficient 表示额度不足（预留失败）。
@@ -158,21 +158,37 @@ func (l *Ledger) Available(ctx context.Context, scope Scope) (int64, error) {
 // Begin 在主运行开始前预留：第一次请求的上界 + 收尾余量 + 超限余量（00 §6.4）。
 // firstInput 是 04 估算的完整提示词；恢复会话时由调用方加上上一次请求的输入侧和输出。余额不足返回 *ErrInsufficient。
 func (l *Ledger) Begin(ctx context.Context, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
-	now := l.clock.Now()
-	window := l.windowKey(now)
-	bound := l.RequestBound(firstInput)
-	total := bound + bound + l.overrun(bound, newSession)
+	var t *Tracker
 	err := l.db.Write(ctx, func(tx *store.Tx) error {
-		if err := l.ensure(ctx, tx, window, scope, total); err != nil {
-			return err
-		}
-		return tx.InsertReservation(ctx, &store.Reservation{ID: core.NewID("rsv"), AttID: att, Scope: string(scope), WindowKey: window,
-			Total: total, Closing: bound, LastInput: firstInput, State: "open", CreatedAt: now})
+		var err error
+		t, err = l.BeginTx(ctx, tx, att, scope, firstInput, newSession)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	return t, nil
+}
+
+// BeginTx 和 Begin 相同，在调用方的事务中预留：调用方需要把预留和其他准入条件放在同一个事务中（05 §6.4）。
+func (l *Ledger) BeginTx(ctx context.Context, tx *store.Tx, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
+	now := l.clock.Now()
+	window := l.windowKey(now)
+	bound := l.RequestBound(firstInput)
+	total := bound + bound + l.overrun(bound, newSession)
+	if err := l.ensure(ctx, tx, window, scope, total); err != nil {
+		return nil, err
+	}
+	if err := tx.InsertReservation(ctx, &store.Reservation{ID: core.NewID("rsv"), AttID: att, Scope: string(scope), WindowKey: window,
+		Total: total, Closing: bound, LastInput: firstInput, State: "open", CreatedAt: now}); err != nil {
+		return nil, err
+	}
 	return &Tracker{l: l, att: att, scope: scope, window: window}, nil
+}
+
+// CountToday 统计当前窗口中这个范围的预留次数（每次尝试一次）。用于按次数限制的范围，例如 /check 每天 10 次；重启后保留。
+func (l *Ledger) CountToday(ctx context.Context, q store.Querier, scope Scope) (int64, error) {
+	return store.Count[store.Reservation](ctx, q, "scope = ? AND window_key = ?", string(scope), l.windowKey(l.clock.Now()))
 }
 
 // Tracker 是一次尝试的计账。实现 brain.UsageSink。
@@ -435,8 +451,11 @@ type ProState struct {
 }
 
 // Pro 返回当前的 Pro 状态。每个窗口单独过期：到了自己的 resetsAt 就作废；没有 resetsAt 的，观测 6 小时后作废。
-func (l *Ledger) Pro(ctx context.Context) (ProState, error) {
-	ws, err := l.db.ProWindows(ctx)
+func (l *Ledger) Pro(ctx context.Context) (ProState, error) { return l.ProIn(ctx, l.db) }
+
+// ProIn 和 Pro 相同，在调用方的事务中读取。
+func (l *Ledger) ProIn(ctx context.Context, q store.Querier) (ProState, error) {
+	ws, err := store.List[store.ProWindow](ctx, q, "name", 0, "")
 	if err != nil {
 		return ProState{}, err
 	}

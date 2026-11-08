@@ -175,6 +175,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Sender.SetNotifier(a.Router)
 	a.Ingest.SetRouter(a.Router)
 	a.Ops.RegisterWake(a.Wake)
+	a.Ops.RegisterCheck(a.Wake.StartCheck)
 	a.Wake.BrainStates().OnChange(func(from, to, reason string) {
 		ctx := context.Background()
 		if from != wake.BrainHealthy {

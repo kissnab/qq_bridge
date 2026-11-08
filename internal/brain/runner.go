@@ -97,6 +97,8 @@ type RunSpec struct {
 	AllowAttention bool
 	BeforeDeliver  func(ctx context.Context, run int) error
 	Usage          UsageSink
+	Raw            bool // 不按她的结果格式解析，不做格式校正：正常结束就算成功（05 §6.4 的认证检查）
+	NoPersist      bool // 不保留会话（--no-session-persistence）
 }
 
 // RunRecord 是一段运行的记录（05 §8.2）。
@@ -224,6 +226,10 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec) Result {
 		res.ErrorClass, res.FailedRun = rec0.ErrorClass, 0
 		return res
 	}
+	if spec.Raw {
+		res.OK = true
+		return res
+	}
 	reply, err := Parse(*ev0.Result, ParseOptions{Refs: spec.Refs, AllowAttention: spec.AllowAttention, ChineseContext: spec.ChineseContext}, r.cfg.Rules)
 	if err == nil {
 		res.OK, res.Reply = true, reply
@@ -304,6 +310,9 @@ func (r *Runner) args(spec RunSpec, dir, resume string, turns int) []string {
 	}
 	if resume != "" {
 		a = append(a, "--resume", resume)
+	}
+	if spec.NoPersist {
+		a = append(a, "--no-session-persistence")
 	}
 	return a
 }

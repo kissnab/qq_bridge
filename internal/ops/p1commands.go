@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -103,5 +104,30 @@ func (o *Ops) RegisterWake(w WakeAdmin) {
 			}
 			n, err := w.ResetSession(ctx, k, by(r))
 			return fmt.Sprintf("已关闭 %d 个会话", n), err
+		}})
+}
+
+// RegisterCheck 注册 /check（12 §6.2、05 §6.4）。准入当场完成；QQ 中模型调用放到后台，结果用系统消息回复，不挡住消息处理。
+func (o *Ops) RegisterCheck(start func(ctx context.Context) (*wake.CheckStart, error)) {
+	o.Register(&Command{Name: "check", Desc: "认证检查：一次最小的模型调用，会花一点 Pro 额度", QQ: true, Local: true,
+		Run: func(ctx context.Context, r Request) (string, error) {
+			c, err := start(ctx)
+			var refused wake.CheckRefused
+			if errors.As(err, &refused) {
+				return "没有检查：" + refused.Msg, nil
+			}
+			if err != nil {
+				return "", err
+			}
+			if r.Entry == EntryLocal {
+				return c.Run(ctx), nil
+			}
+			go func() {
+				out := c.Run(ctx) // bridge 停止时取消，收尾仍会完成
+				if _, err := o.notif.SendSystem(context.WithoutCancel(ctx), out); err != nil {
+					o.log.Error("发送检查结果失败", "err", err)
+				}
+			}()
+			return "开始检查，结果稍后发给你", nil
 		}})
 }
