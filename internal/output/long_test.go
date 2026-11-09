@@ -147,3 +147,36 @@ func TestUnknownCandidate(t *testing.T) {
 		t.Fatalf("echo linked: %+v", ms)
 	}
 }
+
+// 评审 C-12、06 §4.4：长图明确失败并且是图片类失败：改用合并转发，恰好再发一次；结果不明时不换方式、不重发（AC-06-22）
+func TestLongImageMediaFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		h        fk.Handler
+		state    store.OutState
+		forwards int
+	}{
+		{"media", func(map[string]any) (any, int, time.Duration, bool) {
+			return fk.Failure{Wording: "图片上传失败"}, 1200, 0, false
+		}, store.OutSent, 1},
+		{"timeout", func(map[string]any) (any, int, time.Duration, bool) { return nil, 0, 0, true }, store.OutUnknown, 0},
+		{"muted", func(map[string]any) (any, int, time.Duration, bool) {
+			return fk.Failure{Wording: "你已被禁言"}, 1200, 0, false
+		}, store.OutFailed, 0},
+	} {
+		e := newEnv(t, func(f *fk.Fake) { f.Handle("send_private_msg", tc.h) })
+		e.s.SetTextImage(goFonts(t), t.TempDir())
+		id := e.long("Notes", "A paragraph.")
+		o := e.waitOut(id, tc.state)
+		time.Sleep(200 * time.Millisecond)
+		if n := len(e.fake.Calls("send_private_forward_msg")); n != tc.forwards {
+			t.Fatalf("%s: forwards %d", tc.name, n)
+		}
+		if n := len(e.fake.Calls("send_private_msg")); n != 1 {
+			t.Fatalf("%s: image sends %d", tc.name, n)
+		}
+		if tc.name == "media" && o.LongMode != "forward" {
+			t.Fatalf("%s: %+v", tc.name, o)
+		}
+	}
+}

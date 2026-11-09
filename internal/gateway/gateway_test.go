@@ -175,3 +175,36 @@ func TestBudgetClosing(t *testing.T) {
 		t.Fatal(tc.Status)
 	}
 }
+
+// 05 §6.3、评审 C-13：网关自检只初始化和列出工具，不调用工具；网关停了就失败；自检用的令牌之后作废
+func TestSelfCheck(t *testing.T) {
+	g, db, _ := setup(t, def("a", func(context.Context, Call) (Result, error) { t.Fatal("called"); return Result{}, nil }),
+		def("b", func(context.Context, Call) (Result, error) { return Result{}, nil }))
+	if err := g.SelfCheck(context.Background()); err == nil {
+		t.Fatal("passed without listening")
+	}
+	ln, _, err := g.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = g.Serve(ctx, ln); close(done) }()
+	if err := g.SelfCheck(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.Count[store.ToolCall](context.Background(), db, ""); n != 0 {
+		t.Fatal("self check called a tool")
+	}
+	g.mu.Lock()
+	left := len(g.byAtt)
+	g.mu.Unlock()
+	if left != 0 {
+		t.Fatal("self-check token not revoked")
+	}
+	cancel()
+	<-done
+	if err := g.SelfCheck(context.Background()); err == nil {
+		t.Fatal("passed after stop")
+	}
+}

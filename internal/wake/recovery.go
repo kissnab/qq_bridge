@@ -35,6 +35,9 @@ func (o *Orchestrator) Recover(ctx context.Context) error {
 			})
 		}
 	}
+	if err := o.settleOrphans(ctx); err != nil {
+		return err
+	}
 	ws, err := store.List[store.Wake](ctx, o.d.DB, "", 0, "state = ?", StateRunning)
 	if err != nil {
 		return err
@@ -59,4 +62,29 @@ func (o *Orchestrator) Recover(ctx context.Context) error {
 		_, err = store.Update[store.Batch](ctx, tx, map[string]any{"state": "discarded"}, "state = ?", "open")
 		return err
 	})
+}
+
+// settleOrphans 结算启动时仍未结算的预留（评审 C-07）：发布之后、结算之前停止的尝试，失败收尾之后、结算之前停止的尝试，
+// /check 和回放（回放的尝试不在 attempts 中，只有正式账本的预留）。业务结果不变，只补计账；按尝试 ID 只结算一次。
+// 有运行记录并且最后一段有 result 时按已知用量结算；否则按用量缺失（预留计入，00 §6.6）。
+func (o *Orchestrator) settleOrphans(ctx context.Context) error {
+	if o.d.Ledger == nil {
+		return nil
+	}
+	rs, err := store.List[store.Reservation](ctx, o.d.DB, "", 0, "state = ?", "open")
+	if err != nil {
+		return err
+	}
+	for _, r := range rs {
+		runs, err := store.List[store.AttemptRun](ctx, o.d.DB, "run_no", 0, "att_id = ?", r.AttID)
+		if err != nil {
+			return err
+		}
+		unknown := len(runs) == 0 || len(runs[len(runs)-1].Result) <= 2 // recordRuns 把缺失的 result 记为 {}
+		if err := o.d.Ledger.SettleAttempt(ctx, r.AttID, unknown); err != nil {
+			return err
+		}
+		o.d.Log.Info("启动时结算遗留的预留", "att", r.AttID, "scope", r.Scope, "unknown", unknown)
+	}
+	return nil
 }

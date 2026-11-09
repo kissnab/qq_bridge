@@ -23,6 +23,9 @@ type Call struct {
 	At     time.Time
 }
 
+// Failure 作为 Handler 返回的 data 时，响应的 message 和 wording 是这段说明（模拟 NapCat 的失败说明）。
+type Failure struct{ Wording string }
+
 // Handler 处理一个动作，返回响应的 data、retcode。delay>0 时延迟返回；drop=true 时不返回（模拟超时）。
 type Handler func(params map[string]any) (data any, retcode int, delay time.Duration, drop bool)
 
@@ -252,7 +255,11 @@ func (f *Fake) respond(ctx context.Context, c *websocket.Conn, action string, pa
 	if retcode != 0 {
 		status = "failed"
 	}
-	b, _ := json.Marshal(map[string]any{"status": status, "retcode": retcode, "data": data, "echo": echo, "message": "", "wording": ""})
+	wording := ""
+	if f, ok := data.(Failure); ok {
+		wording, data = f.Wording, nil
+	}
+	b, _ := json.Marshal(map[string]any{"status": status, "retcode": retcode, "data": data, "echo": echo, "message": wording, "wording": wording})
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	_ = c.Write(wctx, websocket.MessageText, b)

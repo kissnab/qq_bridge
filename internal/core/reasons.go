@@ -113,6 +113,7 @@ func init() {
 		"SEND_FAILED_MUTED", "被禁言",
 		"SEND_FAILED_REJECTED", "内容被拒",
 		"SEND_FAILED_OTHER", "其他明确失败",
+		"SEND_FAILED_MEDIA", "图片类的明确失败",
 		"SEND_RATE_LIMITED", "频率限制",
 		"SEND_UNKNOWN", "不确定是否发出",
 		"SEND_UNKNOWN_CANDIDATE", "不确定，但有正文相同的候选回声",

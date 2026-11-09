@@ -117,9 +117,16 @@ func (b *BrainStates) ReportFault(ctx context.Context, state, reason string) err
 	return b.db.Write(ctx, func(tx *store.Tx) error { return b.Report(ctx, tx, state, reason, time.Time{}) })
 }
 
-// RunRecovery 是不消耗额度的恢复条件（05 §6.3）：proxy_down 每分钟检查代理。
+// RecoveryChecks 是不消耗额度的恢复检查（05 §6.3）。为空的检查按通过处理。
+type RecoveryChecks struct {
+	Proxy   func(context.Context) error // proxy_down：经代理能连到服务端
+	Gateway func(context.Context) error // gateway_down：本机网关能初始化并列出工具
+}
+
+// RunRecovery 每分钟检查一次 proxy_down 和 gateway_down 的恢复条件，通过就按读到的版本比较后改回 healthy；
+// 检查期间别的槽位报告了更严重的故障时，版本已变，不会覆盖（评审 C-13）。
 // limited 不在这里恢复：到达 retry_at 后由 03 的闸门放行一次探测，探测拿到服务端的有效回应才恢复（03 §4.3）。
-func (b *BrainStates) RunRecovery(ctx context.Context, proxyCheck func(context.Context) error) {
+func (b *BrainStates) RunRecovery(ctx context.Context, checks RecoveryChecks) {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -132,13 +139,25 @@ func (b *BrainStates) RunRecovery(ctx context.Context, proxyCheck func(context.C
 		if err != nil {
 			continue
 		}
-		switch cur.State {
-		case BrainProxyDown:
-			if proxyCheck == nil || proxyCheck(ctx) == nil {
-				_ = b.db.Write(ctx, func(tx *store.Tx) error { _, err := b.Recover(ctx, tx, BrainProxyDown, cur.Ver); return err })
-			}
-		}
+		b.checkOnce(ctx, cur, checks)
 	}
+}
+
+// checkOnce 执行一次当前状态的恢复检查。
+func (b *BrainStates) checkOnce(ctx context.Context, cur store.BrainState, checks RecoveryChecks) {
+	var check func(context.Context) error
+	switch cur.State {
+	case BrainProxyDown:
+		check = checks.Proxy
+	case BrainGatewayDown:
+		check = checks.Gateway
+	default:
+		return
+	}
+	if check != nil && check(ctx) != nil {
+		return
+	}
+	_ = b.db.Write(ctx, func(tx *store.Tx) error { _, err := b.Recover(ctx, tx, cur.State, cur.Ver); return err })
 }
 
 // 恢复探测的退避（00 §6.2）[初始值]：被拒绝但没有 resetsAt 时从 30 分钟开始加倍，最长 4 小时；探测没有结论时 5 分钟后再探。

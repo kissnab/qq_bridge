@@ -186,7 +186,10 @@ func LatestVersion() int {
 }
 
 // migrate 按版本号顺序执行迁移（00 §4.2）。数据库版本高于程序时拒绝。
-func (db *DB) migrate(ctx context.Context) error {
+func (db *DB) migrate(ctx context.Context) error { return db.migrateTo(ctx, 0) }
+
+// migrateTo 迁移到 upTo 为止；0 表示全部。升级测试用它造出旧版本的数据库。
+func (db *DB) migrateTo(ctx context.Context, upTo int) error {
 	ms, err := loadMigrations()
 	if err != nil {
 		return err
@@ -204,6 +207,9 @@ func (db *DB) migrate(ctx context.Context) error {
 	for _, m := range ms {
 		if m.version <= int(cur.Int64) {
 			continue
+		}
+		if upTo > 0 && m.version > upTo {
+			break
 		}
 		tx, err := db.wsql.BeginTx(ctx, nil)
 		if err != nil {

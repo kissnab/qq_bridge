@@ -126,9 +126,8 @@ func run(cfgPath, envPath string) error {
 	}
 	defer a.Close()
 	log.Info("bridge 已启动", "version", ops.Version)
-	a.Run(ctx)
-	log.Info("正在停止")
-	time.Sleep(200 * time.Millisecond)
+	a.Run(ctx) // 返回时收尾已经完成（或超过时限，由启动恢复处理）
+	log.Info("已停止")
 	return nil
 }
 

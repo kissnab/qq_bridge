@@ -39,7 +39,9 @@ type Runtime struct {
 	// Gate 是闸门（03 §4.2）：读取正式空间的大脑状态和 Pro 窗口，只读。不能运行时返回原因。
 	Gate      func(ctx context.Context) string
 	GateEvery time.Duration // 闸门不通过时多久再看一次
-	Ctx       ctxbuild.Config
+	// FixGate 是格式校正之前的检查（03 §5.1）：全局暂停或大脑不健康时不校正，这一次按基础设施阻断处理。
+	FixGate func(ctx context.Context) error
+	Ctx     ctxbuild.Config
 }
 
 // SetRuntime 设置回放的运行环境。
@@ -219,7 +221,7 @@ func (s *Service) Recover(ctx context.Context) error {
 }
 
 // 基础设施的阻断：不算候选的失败，回放暂停，恢复后重跑这个判断点（11 §5.3）。
-var infraClasses = map[brain.ErrorClass]bool{brain.ErrProxyUnavailable: true, brain.ErrAuth: true, brain.ErrRateLimited: true, brain.ErrConfig: true,
+var infraClasses = map[brain.ErrorClass]bool{brain.ErrGated: true, brain.ErrProxyUnavailable: true, brain.ErrAuth: true, brain.ErrRateLimited: true, brain.ErrConfig: true,
 	brain.ErrMCPUnavailable: true, brain.ErrSpawnFailed: true, brain.ErrDeliveryRecordFailed: true}
 
 const infraRetries = 3
@@ -228,43 +230,64 @@ func (s *Service) execute(ctx context.Context, rpl, dir string, pts []point, cs 
 	for _, p := range pts {
 		base := ""
 		for _, c := range cs {
-			for try := 0; ; try++ {
-				if !s.waitGate(ctx, rpl) {
-					s.setRun(ctx, rpl, "interrupted", "shutdown")
-					return
-				}
-				it, infra := s.one(ctx, rpl, dir, p, c, &base)
-				if infra != "" && try < infraRetries {
-					s.setRun(ctx, rpl, "paused", infra)
-					select {
-					case <-ctx.Done():
-						s.setRun(ctx, rpl, "interrupted", "shutdown")
-						return
-					case <-time.After(s.run.GateEvery * 10):
-					}
-					continue
-				}
-				_ = s.db.Write(context.WithoutCancel(ctx), func(tx *store.Tx) error {
-					if _, err := store.Delete[store.ReplayItem](ctx, tx, "rpl_id = ? AND smp_id = ? AND seq = ? AND candidate = ?", rpl, p.smp.ID, p.seq, c.Name); err != nil {
-						return err
-					}
-					if err := store.Insert(ctx, tx, &it); err != nil {
-						return err
-					}
-					switch it.State {
-					case "failed":
-						return s.decide(ctx, tx, "replay", rpl, "failed", "REPLAY_POINT_FAILED", map[string]any{"point": p.seq, "candidate": c.Name, "class": it.ErrorClass})
-					case "mismatch":
-						return s.decide(ctx, tx, "replay", rpl, "mismatch", "REPLAY_STATE_MISMATCH", map[string]any{"point": p.seq, "candidate": c.Name})
-					}
-					return nil
-				})
-				s.setRun(ctx, rpl, "running", "")
-				break
+			it, stop := s.runPoint(ctx, rpl, dir, p, c, &base)
+			if stop != "" {
+				// 停止或基础设施持续阻断：这个判断点保持 pending，不算候选的失败（11 §5.3，评审 C-10）；需要时重新运行
+				s.setRun(ctx, rpl, "interrupted", stop)
+				return
 			}
+			s.saveItem(ctx, rpl, p, c, it)
+			s.setRun(ctx, rpl, "running", "")
 		}
 	}
 	s.setRun(ctx, rpl, "done", "")
+}
+
+// runPoint 运行一个判断点上的一个候选，包括基础设施阻断后的重试。stop 不为空表示整个回放应该停下（原因写给维护者）。
+func (s *Service) runPoint(ctx context.Context, rpl, dir string, p point, c Candidate, base *string) (store.ReplayItem, string) {
+	for try := 0; ; try++ {
+		if !s.waitGate(ctx, rpl) {
+			return store.ReplayItem{}, "shutdown"
+		}
+		it, infra := s.one(ctx, rpl, dir, p, c, base)
+		if infra == "" {
+			return it, ""
+		}
+		if ctx.Err() != nil {
+			return it, "shutdown"
+		}
+		if try >= infraRetries {
+			return it, infra + "（重试 " + strconv.Itoa(infraRetries) + " 次仍不行）"
+		}
+		s.setRun(ctx, rpl, "paused", infra)
+		select {
+		case <-ctx.Done():
+			return it, "shutdown"
+		case <-time.After(s.run.GateEvery * 10):
+		}
+	}
+}
+
+// saveItem 记下一个判断点上一个候选的结果。
+func (s *Service) saveItem(ctx context.Context, rpl string, p point, c Candidate, it store.ReplayItem) {
+	err := s.db.Write(context.WithoutCancel(ctx), func(tx *store.Tx) error {
+		if _, err := store.Delete[store.ReplayItem](ctx, tx, "rpl_id = ? AND smp_id = ? AND seq = ? AND candidate = ?", rpl, p.smp.ID, p.seq, c.Name); err != nil {
+			return err
+		}
+		if err := store.Insert(ctx, tx, &it); err != nil {
+			return err
+		}
+		switch it.State {
+		case "failed":
+			return s.decide(ctx, tx, "replay", rpl, "failed", "REPLAY_POINT_FAILED", map[string]any{"point": p.seq, "candidate": c.Name, "class": it.ErrorClass})
+		case "mismatch":
+			return s.decide(ctx, tx, "replay", rpl, "mismatch", "REPLAY_STATE_MISMATCH", map[string]any{"point": p.seq, "candidate": c.Name})
+		}
+		return nil
+	})
+	if err != nil {
+		s.log.Error("记录回放结果失败", "rpl", rpl, "err", err)
+	}
 }
 
 // waitGate 等到闸门通过（03 §4.2：Pro 0.6 起暂停回放；大脑不健康时等待）。ctx 结束时返回 false。
@@ -478,16 +501,13 @@ func (s *Service) one(ctx context.Context, rpl, dir string, p point, c Candidate
 	runner := s.run.Runner(filepath.Join(dir, "claude", safeName(c.Name)), filepath.Join(cdir, "wakes"), filepath.Join(cdir, "ws"), url, gw.MaxTimeout())
 	res := runner.Run(ctx, brain.RunSpec{Wak: "replay", Att: att, Model: c.Model, SystemPrompt: sys, Prompt: built.Prompt,
 		Deadline: time.Now().Add(120 * time.Second), MaxTurns: 8, Tools: tools, Token: tok, Refs: b.NewResolver(ctx, att, ses, spaceChat, built.ManifestID),
-		ChineseContext: built.Chinese, Usage: tracker})
-	delivered := false
+		ChineseContext: built.Chinese, Usage: tracker, BeforeFix: s.run.FixGate})
 	for _, r := range res.Runs {
 		u := r.Usage
 		it.InputTokens += u.Input + u.CacheWrite + u.CacheRead
 		it.OutputTokens += u.Output
-		delivered = delivered || r.Delivered
 	}
-	unknown := delivered && len(res.Runs) > 0 && res.Runs[len(res.Runs)-1].ResultJSON == nil
-	_ = tracker.Settle(context.WithoutCancel(ctx), unknown)
+	_ = tracker.Settle(context.WithoutCancel(ctx), res.UsageUnknown())
 	if len(res.Runs) > 0 && res.Runs[0].InvalidRule != "" {
 		it.MainInvalid = true
 	}

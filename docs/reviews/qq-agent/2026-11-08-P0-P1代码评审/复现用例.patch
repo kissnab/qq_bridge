@@ -1,0 +1,379 @@
+diff --git a/internal/app/review_probe_test.go b/internal/app/review_probe_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/app/review_probe_test.go
+@@ -0,0 +1,16 @@
++package app
++
++import (
++	"github.com/kissnab/claude_bridge/internal/wake"
++	"testing"
++)
++
++func TestReviewGlobalPauseBlocksReplay(t *testing.T) {
++	e := start(t)
++	if err := e.a.Wake.Pause(e.ctx, wake.Forever, "review"); err != nil {
++		t.Fatal(err)
++	}
++	if why := replayGate(e.ctx, e.a); why == "" {
++		t.Fatal("全局暂停已经生效，但回放闸门仍然放行")
++	}
++}
+diff --git a/internal/brain/review_probe_test.go b/internal/brain/review_probe_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/brain/review_probe_test.go
+@@ -0,0 +1,28 @@
++package brain
++
++import (
++	"context"
++	"errors"
++	"testing"
++)
++
++type reviewCorrectionUsage struct {
++	*recUsage
++	corrections int
++}
++
++func (u *reviewCorrectionUsage) Correction(context.Context, int64) error {
++	u.corrections++
++	return errors.New("校正额度不足")
++}
++
++func TestReviewCorrectionMustReserve(t *testing.T) {
++	e := newEnv(t, ok("[沉默]\n其实想说"), ok("好"))
++	u := &reviewCorrectionUsage{recUsage: e.usage}
++	spec := e.spec()
++	spec.Usage = u
++	res := e.r.Run(context.Background(), spec)
++	if u.corrections != 1 || len(res.Runs) != 1 || res.OK {
++		t.Fatalf("correction预留次数=%d，运行段=%d，成功=%v；额度拒绝后应不启动 r1", u.corrections, len(res.Runs), res.OK)
++	}
++}
+diff --git a/internal/ctxbuild/review_probe_test.go b/internal/ctxbuild/review_probe_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/ctxbuild/review_probe_test.go
+@@ -0,0 +1,37 @@
++package ctxbuild
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/kissnab/claude_bridge/internal/store"
++)
++
++func TestReviewHistoryRemainsQuotableInResumedSession(t *testing.T) {
++	f := setup(t)
++	seq := f.msg(other, "旧消息", nil)
++	cut := seq
++	for i := 0; i < 15; i++ {
++		cut = f.msg(other, "较近的消息", nil)
++	}
++	_, built := f.build(BuildSpec{Att: "att_first", Ses: "ses_1", NewSession: true, FromSeq: cut, ToSeq: cut})
++	if strings.Contains(string(built.Prompt), "旧消息") {
++		t.Fatal("测试前提：旧消息不在 earlier 范围内")
++	}
++	if _, err := f.b.History(f.ctx, HistorySpec{Att: "att_first", Manifest: built.ManifestID, TcID: "tc_one", Chat: f.g, Around: seq}); err != nil {
++		t.Fatal(err)
++	}
++	if err := f.db.Write(f.ctx, func(tx *store.Tx) error { return f.b.Settle(f.ctx, tx, built.ManifestID, true) }); err != nil {
++		t.Fatal(err)
++	}
++	last := f.msg(other, "新消息", nil)
++	_, next := f.build(BuildSpec{Att: "att_next", Ses: "ses_1", FromSeq: cut, ToSeq: last})
++	ref := "m" + itoa(seq)
++	_, can, reason := f.b.NewResolver(f.ctx, "att_next", "ses_1", f.g, next.ManifestID).Resolve(ref)
++	if !can {
++		t.Fatalf("同一 Claude 会话上轮 history_search 读过 %s，下轮引用被拒：%s", ref, reason)
++	}
++	if strings.Contains(string(next.Prompt), "旧消息") {
++		t.Fatal("测试前提：旧消息不应本轮自动注入")
++	}
++}
+diff --git a/internal/output/review_probe_test.go b/internal/output/review_probe_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/output/review_probe_test.go
+@@ -0,0 +1,73 @@
++package output
++
++import (
++	"context"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/kissnab/claude_bridge/internal/config"
++	"github.com/kissnab/claude_bridge/internal/core"
++	"github.com/kissnab/claude_bridge/internal/ingest"
++	"github.com/kissnab/claude_bridge/internal/store"
++)
++
++func TestReviewConfirmedReplyRestoresSuspect(t *testing.T) {
++	ctx := context.Background()
++	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "a.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	cfg := config.Defaults()
++	cfg.Identity.SelfQQ, cfg.Identity.MaintainerQQ = selfQQ, maintQQ
++	p := ingest.New(ingest.Deps{DB: db, Identity: cfg.IdentityInfo(), Config: cfg})
++	s := New(db, nil, p, cfg.IdentityInfo(), cfg, nil, nil)
++	now := time.Now()
++	o := store.Outbox{ID: "out_reply", Source: "reply", Chat: core.PrivateChat(maintQQ), Kind: "text", Text: "真实回复", State: store.OutSending, SendStartedAt: now, PublishedAt: now, ExpiresAt: now.Add(time.Minute)}
++	var seq int64
++	err = db.Write(ctx, func(tx *store.Tx) error {
++		if err := tx.InsertOutbox(ctx, o); err != nil {
++			return err
++		}
++		var err error
++		seq, _, err = tx.InsertMessage(ctx, store.Message{Chat: o.Chat, PlatformID: "123", FromSelf: true, Kind: core.KindSystemSuspect, Text: o.Text, PlatformTime: now, ReceivedAt: now})
++		return err
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.succeeded(ctx, o, []core.Segment{{Type: "text", Data: map[string]any{"text": o.Text}}}, "123", false)
++	m, err := db.GetMessage(ctx, seq)
++	if err != nil {
++		t.Fatal(err)
++	}
++	n, _ := store.Count[store.HeldMessage](ctx, db, "chat = ? AND msg_seq = ?", string(o.Chat), seq)
++	if m.Kind != core.KindChat || m.OutID != o.ID || n != 1 {
++		t.Fatalf("确认后 kind=%s out=%s held=%d，期望 chat、关联回复并登记补入", m.Kind, m.OutID, n)
++	}
++}
++
++func TestReviewConcurrentTextImage(t *testing.T) {
++	font := "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
++	ti, err := NewTextImage(font, font)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 2; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 0; j < 3; j++ {
++				_, err := ti.Render("Title", strings.Repeat("A regular long reply with several words. ", 10))
++				if err != nil {
++					t.Error(err)
++				}
++			}
++		}()
++	}
++	wg.Wait()
++}
+diff --git a/internal/replay/review_probe_test.go b/internal/replay/review_probe_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/replay/review_probe_test.go
+@@ -0,0 +1,68 @@
++package replay
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/kissnab/claude_bridge/internal/brain"
++	"github.com/kissnab/claude_bridge/internal/store"
++)
++
++func reviewRunOne(t *testing.T, f *fx, id string) string {
++	t.Helper()
++	if err := f.db.Write(f.ctx, func(tx *store.Tx) error {
++		_, err := store.Delete[store.SamplePoint](f.ctx, tx, "smp_id = ?", id)
++		return err
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := f.s.Point(f.ctx, id, 15, false); err != nil {
++		t.Fatal(err)
++	}
++	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"sonnet"}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.s.Wait()
++	return out[len("回放 "):strings.Index(out, "：")]
++}
++
++func TestReviewPersistentInfraDoesNotFailCandidate(t *testing.T) {
++	f := setup(t)
++	id := f.approved(30)
++	for i := 0; i < 4; i++ {
++		f.br.results = append(f.br.results, brain.Result{ErrorClass: brain.ErrAuth})
++	}
++	rpl := reviewRunOne(t, f, id)
++	its, _ := store.List[store.ReplayItem](f.ctx, f.db, "", 0, "rpl_id = ?", rpl)
++	for _, it := range its {
++		if it.State == "failed" {
++			t.Fatalf("持续认证失败被记为候选失败：state=%s class=%s", it.State, it.ErrorClass)
++		}
++	}
++}
++
++func TestReviewRepeatedExportHasOneActualAnswer(t *testing.T) {
++	f := setup(t)
++	id := f.approved(30)
++	rpl := reviewRunOne(t, f, id)
++	if err := f.db.Write(f.ctx, func(tx *store.Tx) error {
++		return store.Insert(f.ctx, tx, &store.SampleBaseline{SmpID: id, Seq: 15, Outcome: "replied_sent", Reply: "唯一的实际回复"})
++	}); err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < 2; i++ {
++		if _, err := f.s.Export(f.ctx, rpl); err != nil {
++			t.Fatal(err)
++		}
++	}
++	p, err := os.ReadFile(filepath.Join(f.dir, "replay", rpl, "review.html"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if n := strings.Count(string(p), "唯一的实际回复"); n != 1 {
++		t.Fatalf("连续导出两次后 actual 答案出现 %d 次，应该恰好一次", n)
++	}
++}
+diff --git a/internal/scheduler/review_probe_test.go b/internal/scheduler/review_probe_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/scheduler/review_probe_test.go
+@@ -0,0 +1,32 @@
++package scheduler
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/kissnab/claude_bridge/internal/store"
++)
++
++type reviewCountingClock struct{ calls atomic.Int64 }
++
++func (c *reviewCountingClock) Now() time.Time { c.calls.Add(1); return time.Now() }
++
++func TestReviewBusyHandlerDoesNotHotPoll(t *testing.T) {
++	s, _, _, _ := setup(t)
++	c := &reviewCountingClock{}
++	s.clock = c
++	s.Register(Handler{Kind: "slow", Run: func(ctx context.Context, _ store.Job) error { <-ctx.Done(); return ctx.Err() }})
++	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	defer cancel()
++	for _, key := range []string{"first", "second"} {
++		if _, err := s.ScheduleNow(ctx, JobSpec{Kind: "slow", DedupeKey: key, DueAt: time.Now().Add(-time.Second)}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	s.Run(ctx)
++	if n := c.calls.Load(); n > 100 {
++		t.Fatalf("同种处理器正在执行时，200ms 内调度循环调用时钟 %d 次（持续查库），应等待完成通知或退避", n)
++	}
++}
+diff --git a/internal/wake/review_probe_test.go b/internal/wake/review_probe_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/wake/review_probe_test.go
+@@ -0,0 +1,90 @@
++package wake
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/kissnab/claude_bridge/internal/brain"
++	"github.com/kissnab/claude_bridge/internal/relations"
++	"github.com/kissnab/claude_bridge/internal/store"
++	"github.com/kissnab/claude_bridge/internal/usage"
++)
++
++type reviewZeroRuns struct{}
++
++func (reviewZeroRuns) Run(context.Context, brain.RunSpec) brain.Result {
++	return brain.Result{ErrorClass: brain.ErrConfig}
++}
++
++func TestReviewEarlyRunnerErrorDoesNotPanic(t *testing.T) {
++	f := setup(t)
++	f.o.d.Brain = reviewZeroRuns{}
++	r := f.enqueue(f.msg("在吗"))
++	w, _, _ := store.Get[store.Wake](f.ctx, f.db, "wak_id = ?", r.Wake)
++	w.RangeToSeq = 1
++	defer func() {
++		if p := recover(); p != nil {
++			t.Errorf("运行器启动前配置错误导致 panic：%v", p)
++		}
++	}()
++	f.o.attempt(f.ctx, w, 1, "att_early")
++}
++
++func TestReviewRecoverPublishedReservation(t *testing.T) {
++	f := setup(t)
++	_, err := f.o.d.Ledger.Begin(f.ctx, "att_published", usage.ScopePrivate, 1000, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	err = f.db.Write(f.ctx, func(tx *store.Tx) error {
++		return store.Insert(f.ctx, tx, &store.Attempt{ID: "att_published", State: "succeeded", Delivery: "spawned", StartedAt: time.Now()})
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := f.o.Recover(f.ctx); err != nil {
++		t.Fatal(err)
++	}
++	r, _, _ := store.Get[store.Reservation](f.ctx, f.db, "att_id = ?", "att_published")
++	if r.State == "open" {
++		t.Fatal("已发布尝试在结算前中断，Recover 后仍留下 open 预留")
++	}
++}
++
++func TestReviewRelationsCallbackDeadlock(t *testing.T) {
++	f := setup(t)
++	dir := t.TempDir()
++	if err := os.MkdirAll(filepath.Join(dir, "people"), 0700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "people", "20001.md"), []byte("invalid header"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	f.o.d.Builder.SetRelations(relations.New(dir, func(relations.Problem) {
++		// app.Build 的同步 onInvalid 调用 Alerter.Open，后者同样调用 DB.Write。
++		_ = f.db.Write(f.ctx, func(*store.Tx) error { return nil })
++	}, nil))
++	_, sysHash, parts, err := f.o.d.Builder.System()
++	if err != nil {
++		t.Fatal(err)
++	}
++	err = f.db.Write(f.ctx, func(tx *store.Tx) error {
++		if err := store.Insert(f.ctx, tx, &store.Session{ID: "ses_rel", Chat: f.chat, State: "active", Model: f.o.model(), SystemHash: sysHash, SystemParts: []byte(`{}`), ModelUsage: []byte(`{}`), ClaudeSessionID: "cs", OpenedAt: time.Now(), LastUsedAt: time.Now()}); err != nil {
++			return err
++		}
++		return store.Insert(f.ctx, tx, &store.Injection{SesID: "ses_rel", Kind: relations.KindPerson, Key: "qq:20001", Ref: "ver_old", Outcome: "included", At: time.Now()})
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	err = f.db.Write(f.ctx, func(tx *store.Tx) error {
++		_, _, _, err := f.o.chooseSession(f.ctx, tx, f.chat, sysHash, parts)
++		return err
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++}

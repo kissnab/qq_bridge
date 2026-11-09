@@ -68,11 +68,14 @@ func TestInvalid(t *testing.T) {
 			t.Fatalf("%s: accepted", name)
 		}
 		s.Get(KindPerson, 123456)
+		s.flush()
 		if len(bad) != 1 || strings.Contains(bad[0].Reason, "小林喜欢") {
 			t.Fatalf("%s: problems %+v", name, bad)
 		}
 		os.WriteFile(p, []byte("---\nqq: 123456\n---\n"), 0o600)
-		if _, ok := s.Get(KindPerson, 123456); !ok || len(fixed) != 1 {
+		_, ok := s.Get(KindPerson, 123456)
+		s.flush()
+		if !ok || len(fixed) != 1 {
 			t.Fatalf("%s: not fixed", name)
 		}
 	}

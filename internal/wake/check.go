@@ -142,12 +142,7 @@ func (c *CheckStart) finish(ctx context.Context, res brain.Result) string {
 	o := c.o
 	ctx = context.WithoutCancel(ctx)
 	o.recordRuns(ctx, c.att, res)
-	delivered := false
-	for _, r := range res.Runs {
-		delivered = delivered || r.Delivered
-	}
-	unknown := delivered && (len(res.Runs) == 0 || res.Runs[len(res.Runs)-1].ResultJSON == nil)
-	_ = c.tracker.Settle(ctx, unknown)
+	_ = c.tracker.Settle(ctx, res.UsageUnknown())
 	now := o.d.Clock.Now()
 	class := res.ErrorClass
 	var msg string

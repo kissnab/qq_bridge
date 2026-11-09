@@ -310,7 +310,7 @@ func TestRunFailures(t *testing.T) {
 }
 
 // AC-11-12、13：盲评页面打乱、不显示候选名；导入评分后对应回候选；汇总只有统计数字
-func TestReview(t *testing.T) {
+func TestBlindReview(t *testing.T) {
 	f := setup(t)
 	id := f.approved(30)
 	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus", "sonnet"}, nil)

@@ -40,6 +40,7 @@ type Sender struct {
 	img      *TextImage // 文转图；为空时长内容用合并转发
 	mediaDir string
 
+	sends    sync.WaitGroup // 在途的发送：停止时等它们收尾（06 §8，评审 C-06）
 	rateMu   sync.Mutex
 	sentLog  []sentAt // 最近一分钟的发送，频率限制用（06 §9.3）
 	inflight map[core.ChatKey]bool
@@ -141,12 +142,14 @@ func (s *Sender) Recover(ctx context.Context) error {
 }
 
 // Run 是发送循环。不同会话之间并行，同一会话按顺序（06 §5.1）。
+// Run 运行发送循环。ctx 取消后不再开始新的发送，等在途的发送收尾（接口返回或超时记为 unknown）后返回（06 §8）。
 func (s *Sender) Run(ctx context.Context) {
 	t := time.NewTicker(500 * time.Millisecond)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			s.sends.Wait()
 			return
 		case <-t.C:
 		case <-s.wake:
@@ -156,6 +159,9 @@ func (s *Sender) Run(ctx context.Context) {
 }
 
 func (s *Sender) tick(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	outs, err := s.db.OutboxByState(ctx, store.OutPending)
 	if err != nil {
 		s.log.Error("读取待发消息失败", "err", err)
@@ -184,7 +190,9 @@ func (s *Sender) tick(ctx context.Context) {
 		s.rateMu.Lock()
 		s.inflight[o.Chat] = true
 		s.rateMu.Unlock()
+		s.sends.Add(1)
 		go func(o store.Outbox) {
+			defer s.sends.Done()
 			defer func() {
 				s.rateMu.Lock()
 				delete(s.inflight, o.Chat)
@@ -293,6 +301,8 @@ func (s *Sender) sendOne(ctx context.Context, o store.Outbox) {
 		return
 	}
 	o.SendStartedAt = started
+	// 已经标为 sending：之后的动作和记录不随停止信号取消，由动作超时（10 秒）约束（06 §8）
+	ctx = context.WithoutCancel(ctx)
 	var action string
 	var params map[string]any
 	var segs []core.Segment
@@ -407,12 +417,35 @@ func (s *Sender) link(ctx context.Context, tx *store.Tx, seq int64, outID, sourc
 	if err != nil || !ok {
 		return err
 	}
-	if source == "system" {
+	switch source {
+	case "system":
 		if err := tx.SetKind(ctx, seq, core.KindSystem); err != nil {
 			return err
 		}
+	case "reply":
+		// 回声先到时可能被隔离为 system_suspect（06 §2.1）。按平台 ID 关联到她的回复是可靠证据：恢复为聊天消息（评审 C-04）
+		m, err := tx.GetMessage(ctx, seq)
+		if err != nil {
+			return err
+		}
+		if m.Kind == core.KindSystemSuspect {
+			if err := s.releaseToChat(ctx, tx, m.Chat, seq, outID); err != nil {
+				return err
+			}
+		}
 	}
 	return s.decide(ctx, tx, outID, "linked", "SEND_ECHO_LINKED", map[string]any{"msg_seq": seq})
+}
+
+// releaseToChat 把隔离的消息改回 chat，并登记为暂缓的回声（04 §4.1）：处理位置可能已经越过它，04 仍会在下一次组装时补入。
+func (s *Sender) releaseToChat(ctx context.Context, tx *store.Tx, chat core.ChatKey, seq int64, outID string) error {
+	if err := tx.SetKind(ctx, seq, core.KindChat); err != nil {
+		return err
+	}
+	if _, err := store.InsertIgnore(ctx, tx, &store.HeldMessage{Chat: chat, MsgSeq: seq, HeldAt: s.clock.Now()}); err != nil {
+		return err
+	}
+	return s.decide(ctx, tx, outID, "released", "SEND_SUSPECT_RELEASED", map[string]any{"msg_seq": seq})
 }
 
 // classify 把明确失败的返回归类（01 §3.3）。归类表按 P1 试跑补全，这里只认常见的说法。
@@ -427,12 +460,17 @@ func classify(r onebot.Response) (core.ReasonCode, bool) {
 		return "SEND_FAILED_NOT_FRIEND", false
 	case strings.Contains(w, "群") && (strings.Contains(w, "不存在") || strings.Contains(w, "不在")):
 		return "SEND_FAILED_NOT_MEMBER", false
+	case mediaFailure(w):
+		return "SEND_FAILED_MEDIA", false
 	}
 	return "SEND_FAILED_OTHER", false
 }
 
 func (s *Sender) failed(ctx context.Context, o store.Outbox, r onebot.Response) {
 	reason, retry := classify(r)
+	if reason == "SEND_FAILED_MEDIA" && o.Kind == "long" && s.imageToForward(ctx, o) {
+		return
+	}
 	if retry && o.RetryCount < 2 {
 		next := s.clock.Now().Add(5 * time.Second)
 		_ = s.db.Write(ctx, func(tx *store.Tx) error {
@@ -445,6 +483,39 @@ func (s *Sender) failed(ctx context.Context, o store.Outbox, r onebot.Response) 
 		return
 	}
 	s.finish(ctx, o, store.OutSending, store.OutFailed, reason)
+}
+
+// mediaFailure 判断明确失败是不是图片类的（上传失败等）。返回码要在 P1 试跑中确认（06 §14），这里先按常见说法识别。
+func mediaFailure(w string) bool {
+	w = strings.ToLower(w)
+	for _, k := range []string{"图片", "image", "pic", "上传", "upload", "rich media", "richmedia", "富媒体"} {
+		if strings.Contains(w, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// imageToForward：长图明确没有发出、并且是图片类失败时，改用合并转发，只换一次（06 §4.4，评审 C-12）。
+// 超时、断线、结果不明不走这里（那时图片可能已经发出，概要设计 §2 第 6 条）。返回 true 表示已经退回待发。
+func (s *Sender) imageToForward(ctx context.Context, o store.Outbox) bool {
+	switched := false
+	err := s.db.Write(ctx, func(tx *store.Tx) error {
+		n, err := store.Update[store.Outbox](ctx, tx, map[string]any{"long_mode": "forward", "media_ids": ""}, "out_id = ? AND long_mode = ?", o.ID, "image")
+		if err != nil || n == 0 {
+			return err
+		}
+		now := s.clock.Now()
+		if _, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutSending, To: store.OutPending, Reason: "SEND_FAILED_MEDIA", NextAttemptAt: &now}); err != nil {
+			return err
+		}
+		switched = true
+		return s.decide(ctx, tx, o.ID, "forward", "SEND_LONG_IMAGE_FAILED", map[string]any{"after": "SEND_FAILED_MEDIA"})
+	})
+	if err != nil {
+		s.log.Error("长图改用转发失败", "out", o.ID, "err", err)
+	}
+	return switched
 }
 
 // finish 把待发消息改为终态；明确失败或作废的系统消息不再隔离任何消息（06 §2.1）。
@@ -510,14 +581,7 @@ func (s *Sender) releaseSuspects(ctx context.Context, tx *store.Tx, o store.Outb
 		if still {
 			continue
 		}
-		if err := tx.SetKind(ctx, m.Seq, core.KindChat); err != nil {
-			return err
-		}
-		// 登记为暂缓的回声（04 §4.1）：处理位置可能已经越过它，04 仍会在下一次组装时补入
-		if _, err := store.InsertIgnore(ctx, tx, &store.HeldMessage{Chat: o.Chat, MsgSeq: m.Seq, HeldAt: s.clock.Now()}); err != nil {
-			return err
-		}
-		if err := s.decide(ctx, tx, o.ID, "released", "SEND_SUSPECT_RELEASED", map[string]any{"msg_seq": m.Seq}); err != nil {
+		if err := s.releaseToChat(ctx, tx, o.Chat, m.Seq, o.ID); err != nil {
 			return err
 		}
 	}

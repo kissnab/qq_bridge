@@ -38,6 +38,8 @@ type recUsage struct {
 	failAt   int // 第几次请求时返回超额；0 表示不返回
 }
 
+func (u *recUsage) Correction(context.Context, int64) error { return nil }
+
 func (u *recUsage) Request(_ context.Context, run int, model, id string, t Tokens) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()

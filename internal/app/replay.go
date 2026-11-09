@@ -9,6 +9,9 @@ import (
 
 // replayGate 是回放的闸门（11 §5.3、03 §4.2）：大脑不健康时等待；Pro 使用率达到 0.6 或有窗口被拒绝时暂停回放，不和正常聊天抢额度。
 func replayGate(ctx context.Context, a *App) string {
+	if a.Wake.Paused(ctx) { // 全局暂停也停回放（评审 C-14）
+		return "全局暂停中"
+	}
 	bs, err := a.Wake.BrainStates().Get(ctx)
 	if err != nil {
 		return "读取大脑状态失败"

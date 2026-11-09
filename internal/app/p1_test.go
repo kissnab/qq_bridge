@@ -38,7 +38,9 @@ func TestMain(m *testing.M) {
 
 type p1env struct {
 	*env
-	state string
+	state  string
+	cancel context.CancelFunc
+	done   chan struct{} // Run 返回时关闭
 }
 
 // startP1 启动一个带身份文件和假 claude 的 bridge。runs 是假 claude 依次的输出。
@@ -70,11 +72,12 @@ func startP1With(t *testing.T, mod func(*config.Config), runs ...map[string]any)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cancel(); time.Sleep(200 * time.Millisecond); a.Close() })
-	go a.Run(ctx)
+	done := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-done; a.Close() })
+	go func() { a.Run(ctx); close(done) }()
 	e := &env{t: t, ctx: ctx, fake: f, a: a}
 	e.wait(func() bool { st, _, _, _ := a.DB.ChannelState(ctx); return st == "online" })
-	return &p1env{env: e, state: state}
+	return &p1env{env: e, state: state, cancel: cancel, done: done}
 }
 
 func (e *p1env) waitLong(cond func() bool) {
@@ -333,5 +336,41 @@ func TestP1SampleImport(t *testing.T) {
 	})
 	if e.a.Replay.Importing() {
 		t.Fatal("friend started import")
+	}
+}
+
+// 评审 C-06：停止时 Run 等收尾之后才返回。发送接口要 1 秒才返回、模型还在运行时停止：
+// Run 返回时，在途的发送已经按响应记为 sent；运行中的尝试已经结束、预留已结算、唤醒退回队列；之后才关数据库。
+func TestP1GracefulStop(t *testing.T) {
+	slow := reply("好")
+	slow["sleep_ms"] = 20000
+	e := startP1(t, reply("先回一句"), slow)
+	e.fake.Handle("send_private_msg", func(map[string]any) (any, int, time.Duration, bool) {
+		return map[string]any{"message_id": e.fake.NextMessageID()}, 0, time.Second, false
+	})
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("在吗")))
+	e.waitLong(func() bool { n, _ := store.Count[store.Outbox](e.ctx, e.a.DB, "state = ?", "sending"); return n == 1 })
+	e.fake.Push(e.fake.PrivateMessage(friend, "小林", fk.Text("x"))) // 不相关：未准入
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("再说一句")))
+	e.waitLong(func() bool { n, _ := store.Count[store.Attempt](e.ctx, e.a.DB, "state = ?", "running"); return n == 1 })
+	start := time.Now()
+	e.cancel()
+	<-e.done
+	if time.Since(start) > 30*time.Second {
+		t.Fatalf("stop took %v", time.Since(start))
+	}
+	bg := context.Background()
+	if n, _ := store.Count[store.Outbox](bg, e.a.DB, "state = ?", "sent"); n != 1 {
+		outs, _ := store.List[store.Outbox](bg, e.a.DB, "", 0, "")
+		t.Fatalf("in-flight send not finished: %+v", outs)
+	}
+	if n, _ := store.Count[store.Attempt](bg, e.a.DB, "state IN ?", []string{"running", "preparing"}); n != 0 {
+		t.Fatal("attempt still running after Run returned")
+	}
+	if n, _ := store.Count[store.Reservation](bg, e.a.DB, "state = ?", "open"); n != 0 {
+		t.Fatal("open reservation after Run returned")
+	}
+	if n, _ := store.Count[store.Wake](bg, e.a.DB, "state = ?", "running"); n != 0 {
+		t.Fatal("wake still running")
 	}
 }

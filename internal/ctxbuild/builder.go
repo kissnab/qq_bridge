@@ -136,7 +136,8 @@ type item struct {
 	tokens                                   int
 }
 
-// source 在组装期间缓存查询，所有读取用同一个读连接（00 §4.2 的读快照在 P1 规模下用读连接近似）。
+// source 在组装期间缓存查询。注意：读取是连接池上的多次独立查询，没有读事务，不是一致的快照（00 §4.2）。
+// P1 的组装只读消息和待发消息，可以接受；P2 加入版本截止和跨来源的数据时，要改成真正的读事务（评审 M-05）。
 type source struct {
 	ctx   context.Context
 	db    *store.DB
@@ -803,6 +804,12 @@ func (b *Builder) Settle(ctx context.Context, tx *store.Tx, manifest string, suc
 					return err
 				}
 			}
+		case it.Kind == "backfill" && (it.Outcome == "included" || it.Outcome == "partial"):
+			// 工具补读的旧消息：会话记得它，之后几轮仍可以引用（评审 C-09）。单独的 kind，不参与 <new_messages> 的去重，
+			// 也不算“她当时看过”（seenBefore 只认 msg），保留补读的时间语义
+			if err := store.Insert(ctx, tx, &store.Injection{SesID: m.SesID, Kind: "backfill", Key: it.Key, Ref: it.Ref, Outcome: it.Outcome, AttID: m.AttID, At: now}); err != nil {
+				return err
+			}
 		case it.Kind == "notice" && it.Outcome == "included":
 			ver, _ := strconv.Atoi(it.Ref[strings.LastIndex(it.Ref, "@")+1:])
 			if _, err := store.Delete[store.NoticeAck](ctx, tx, "ses_id = ? AND out_id = ?", m.SesID, it.Key); err != nil {
@@ -852,7 +859,7 @@ func (r *Resolver) Resolve(ref string) (int64, bool, string) {
 		r.manifest, "msg", key, []string{"included", "partial", "stub"}); n > 0 {
 		return seq, true, ""
 	}
-	if n, _ := store.Count[store.Injection](r.ctx, r.b.db, "ses_id = ? AND kind = ? AND item_key = ?", r.ses, "msg", key); n > 0 {
+	if n, _ := store.Count[store.Injection](r.ctx, r.b.db, "ses_id = ? AND kind IN ? AND item_key = ?", r.ses, []string{"msg", "backfill"}, key); n > 0 {
 		return seq, true, ""
 	}
 	if n, _ := store.Count[store.AttemptRef](r.ctx, r.b.db, "att_id = ? AND msg_seq = ?", r.att, seq); n > 0 {

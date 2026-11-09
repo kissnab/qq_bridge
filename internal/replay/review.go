@@ -63,20 +63,25 @@ func (s *Service) Export(ctx context.Context, rpl string) (string, error) {
 	err = s.db.Write(ctx, func(tx *store.Tx) error {
 		for _, k := range order {
 			g := groups[k]
-			// 第 3.5 节的样例：她当时实际的回复作为一个匿名回答（not_woken 等不放入）
+			// 第 3.5 节的样例：她当时实际的回复作为一个匿名回答（not_woken 等不放入）。已经加过就不再加（评审 C-11）
+			hasActual := false
+			for _, it := range g {
+				hasActual = hasActual || it.Candidate == actual
+			}
 			if b, ok, err := store.Get[store.SampleBaseline](ctx, tx, "smp_id = ? AND seq = ?", k.smp, k.seq); err != nil {
 				return err
-			} else if ok && (b.Outcome == "silent" || b.Outcome == "replied_sent" || b.Outcome == "replied_unsent") {
+			} else if ok && !hasActual && (b.Outcome == "silent" || b.Outcome == "replied_sent" || b.Outcome == "replied_unsent") {
 				a := store.ReplayItem{RplID: rpl, SmpID: k.smp, Seq: k.seq, Candidate: actual, State: "done", Silent: b.Outcome == "silent", Reply: b.Reply}
-				if _, err := store.Delete[store.ReplayItem](ctx, tx, "rpl_id = ? AND smp_id = ? AND seq = ? AND candidate = ?", rpl, k.smp, k.seq, actual); err != nil {
-					return err
-				}
 				if err := store.Insert(ctx, tx, &a); err != nil {
 					return err
 				}
 				g = append(g, &a)
 			}
-			perm := shuffle(len(g))
+			// 标签第一次分配后固定：重复导出用同一套标签，旧页面的评分仍对应原来的候选（评审 C-11）。
+			// 之后才完成的回答只补用没用过的字母
+			if err := assignLabels(ctx, tx, g); err != nil {
+				return err
+			}
 			p := reviewPoint{Sample: k.smp, Seq: k.seq}
 			if sp, ok, _ := store.Get[store.SamplePoint](ctx, tx, "smp_id = ? AND seq = ?", k.smp, k.seq); ok {
 				p.Kind = sp.Kind
@@ -89,18 +94,12 @@ func (s *Service) Export(ctx context.Context, rpl string) (string, error) {
 				m := msgs[i]
 				p.Context = append(p.Context, fmt.Sprintf("#%d %s %s：%s", m.Seq, m.At.Format("15:04"), speakerLabel(m), plain(m.Segments)))
 			}
-			for pos, idx := range perm {
-				it := g[idx]
-				it.Label = string(rune('A' + pos))
+			for _, it := range g {
 				text := it.Reply
 				if it.Silent {
 					text = "（不说话）"
 				}
 				p.Answers = append(p.Answers, reviewAnswer{Label: it.Label, Text: text})
-				if _, err := store.Update[store.ReplayItem](ctx, tx, map[string]any{"label": it.Label}, "rpl_id = ? AND smp_id = ? AND seq = ? AND candidate = ?",
-					rpl, it.SmpID, it.Seq, it.Candidate); err != nil {
-					return err
-				}
 			}
 			sort.Slice(p.Answers, func(i, j int) bool { return p.Answers[i].Label < p.Answers[j].Label })
 			pts = append(pts, p)
@@ -124,6 +123,34 @@ func (s *Service) Export(ctx context.Context, rpl string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("已生成 %s（%d 个判断点）。在 Windows 中用 \\\\wsl$ 路径打开，评完导出 JSON，再用 replay import-scores 导入", path, len(pts)), nil
+}
+
+// assignLabels 给还没有标签的回答随机分配没用过的字母，并写回 replay_items。
+func assignLabels(ctx context.Context, tx *store.Tx, g []*store.ReplayItem) error {
+	used := map[string]bool{}
+	var todo []*store.ReplayItem
+	for _, it := range g {
+		if it.Label != "" {
+			used[it.Label] = true
+		} else {
+			todo = append(todo, it)
+		}
+	}
+	var free []string
+	for c := 'A'; len(free) < len(todo); c++ {
+		if !used[string(c)] {
+			free = append(free, string(c))
+		}
+	}
+	for i, idx := range shuffle(len(todo)) {
+		it := todo[idx]
+		it.Label = free[i]
+		if _, err := store.Update[store.ReplayItem](ctx, tx, map[string]any{"label": it.Label}, "rpl_id = ? AND smp_id = ? AND seq = ? AND candidate = ?",
+			it.RplID, it.SmpID, it.Seq, it.Candidate); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // shuffle 返回 0..n-1 的随机排列。

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -206,7 +207,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 			}
 			return brain.NewRunner(c)
 		},
-		Gate: func(ctx context.Context) string { return replayGate(ctx, a) }})
+		Gate: func(ctx context.Context) string { return replayGate(ctx, a) }, FixGate: a.Wake.FixGate})
 	a.Ops.RegisterReplay(a.Replay)
 	if err := a.Replay.Recover(ctx); err != nil {
 		db.Close()
@@ -298,33 +299,86 @@ func (a *App) onState(s onebot.State, reason string) {
 }
 
 // Run 启动各循环并处理事件，直到 ctx 取消。
+// 停止时的等待上限（03 §9.1、06 §8）。compose 的 stop_grace_period 要比两者之和长。
+const (
+	stopWork    = 40 * time.Second // 唤醒、调度、发送、回放的收尾
+	stopChannel = 5 * time.Second  // 之后关闭通道和网关
+)
+
+// Run 运行到 ctx 取消，并在返回之前完成有界的收尾（评审 C-06）：
+//   - 工作层（唤醒、调度、发送的新工作、回放、维护接口等）随 ctx 停止，Run 等它们返回；
+//   - 通道、事件处理和工具网关在收尾层，工作层结束之后才停：在途发送的响应和回声还能收到并写入。
+//
+// Run 返回后才能 Close 数据库。
 func (a *App) Run(ctx context.Context) {
-	go a.Client.Run(ctx)
-	go a.Sender.Run(ctx)
-	go a.Status.Run(ctx, a.Cfg.Ops.StatusInterval.Duration)
-	go a.Ingest.RunResync(ctx, 10*time.Second)
-	go func() {
+	late, stopLate := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopLate()
+	var work, tail sync.WaitGroup
+	start := func(wg *sync.WaitGroup, f func()) {
+		wg.Add(1)
+		go func() { defer wg.Done(); f() }()
+	}
+	// 收尾层
+	start(&tail, func() { a.Client.Run(late) })
+	start(&tail, func() {
+		if err := a.Gateway.Serve(late, a.gwLn); err != nil {
+			a.log.Error("工具网关停止", "err", err)
+		}
+	})
+	start(&tail, func() {
+		for {
+			select {
+			case <-late.Done():
+				return
+			case ev := <-a.Client.Events():
+				a.Ingest.Handle(late, ev)
+			}
+		}
+	})
+	// 工作层
+	start(&work, func() { a.Sender.Run(ctx) })
+	start(&work, func() { a.Status.Run(ctx, a.Cfg.Ops.StatusInterval.Duration) })
+	start(&work, func() { a.Ingest.RunResync(ctx, 10*time.Second) })
+	start(&work, func() {
 		if err := a.Ops.ServeCtl(ctx, a.Paths.Sock, a.Status); err != nil {
 			a.log.Error("本机控制接口启动失败", "err", err)
 		}
-	}()
-	go a.watchDown(ctx)
-	go a.Wake.Run(ctx)
-	go a.Sched.Run(ctx)
+	})
+	start(&work, func() { a.watchDown(ctx) })
+	start(&work, func() { a.Wake.Run(ctx) })
+	start(&work, func() { a.Sched.Run(ctx) })
+	start(&work, func() { a.Wake.BrainStates().RunRecovery(ctx, a.recoveryChecks()) })
+	start(&work, func() { a.Router.Rescan(ctx) })
+	<-ctx.Done()
+	if !waitTimeout(&work, func() { a.Replay.Wait() }, stopWork) {
+		a.log.Warn("停止时有工作没有在时限内结束，启动恢复会处理", "limit", stopWork)
+	}
+	stopLate()
+	if !waitTimeout(&tail, nil, stopChannel) {
+		a.log.Warn("停止时通道没有在时限内关闭", "limit", stopChannel)
+	}
+}
+
+// recoveryChecks 是大脑状态的恢复检查（05 §6.3）。
+func (a *App) recoveryChecks() wake.RecoveryChecks {
+	return wake.RecoveryChecks{Proxy: a.proxyCheck, Gateway: a.Gateway.SelfCheck}
+}
+
+// waitTimeout 等 wg 和 extra 都结束，最多 d。超时返回 false。
+func waitTimeout(wg *sync.WaitGroup, extra func(), d time.Duration) bool {
+	done := make(chan struct{})
 	go func() {
-		if err := a.Gateway.Serve(ctx, a.gwLn); err != nil {
-			a.log.Error("工具网关停止", "err", err)
+		wg.Wait()
+		if extra != nil {
+			extra()
 		}
+		close(done)
 	}()
-	go a.Wake.BrainStates().RunRecovery(ctx, a.proxyCheck)
-	go a.Router.Rescan(ctx)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case ev := <-a.Client.Events():
-			a.Ingest.Handle(ctx, ev)
-		}
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
 	}
 }
 

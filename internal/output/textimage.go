@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"os"
 	"strings"
+	"sync"
 	"unicode"
 
 	"golang.org/x/image/font"
@@ -39,6 +40,7 @@ var ErrTooTall = errors.New("长内容超过两张图")
 
 // TextImage 把长内容画成图片（06 §4.2）：Noto Sans CJK SC，Go 直接绘制，不依赖浏览器。
 type TextImage struct {
+	mu          sync.Mutex // font.Face 不能并发使用（opentype 的文档），不同会话的发送是并行的，整次渲染串行（评审 C-05）
 	body, title font.Face
 }
 
@@ -155,6 +157,8 @@ func isWordRune(r rune) bool { return r < 0x80 && (unicode.IsLetter(r) || unicod
 
 // Render 返回 1–2 张 PNG。两张仍放不下时返回 ErrTooTall。
 func (t *TextImage) Render(title, body string) ([][]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	width := fixed.I(imgWidth - 2*imgMargin)
 	var lines []line
 	if title = strings.TrimSpace(title); title != "" {

@@ -61,14 +61,57 @@ type Store struct {
 	onInvalid func(Problem)     // 文件无效时（告警）
 	onValid   func(path string) // 之前无效的文件变为有效或被删除时（解除告警）
 
+	// 回调在自己的协程中按顺序执行：Get 常在调用方的写事务中被调用（03 选择会话时的 RelationsRevoked），
+	// 告警又要写库，同步调用会在同一把写锁上等自己（评审 C-01）。
+	qmu   sync.Mutex
+	queue []func()
+	kick  chan struct{}
+	idle  sync.WaitGroup
+
 	mu      sync.Mutex
 	invalid map[string]bool
 }
 
 // New 创建 Store。dir 不存在时等同于没有任何条目。
 func New(dir string, onInvalid func(Problem), onValid func(string)) *Store {
-	return &Store{dir: dir, onInvalid: onInvalid, onValid: onValid, invalid: map[string]bool{}}
+	s := &Store{dir: dir, onInvalid: onInvalid, onValid: onValid, invalid: map[string]bool{}, kick: make(chan struct{}, 1)}
+	if onInvalid != nil || onValid != nil {
+		go s.notifier()
+	}
+	return s
 }
+
+// notify 把回调排进队列，不阻塞调用方。
+func (s *Store) notify(f func()) {
+	s.qmu.Lock()
+	s.queue = append(s.queue, f)
+	s.idle.Add(1)
+	s.qmu.Unlock()
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) notifier() {
+	for range s.kick {
+		for {
+			s.qmu.Lock()
+			if len(s.queue) == 0 {
+				s.qmu.Unlock()
+				break
+			}
+			f := s.queue[0]
+			s.queue = s.queue[1:]
+			s.qmu.Unlock()
+			f()
+			s.idle.Done()
+		}
+	}
+}
+
+// flush 等待已排队的回调执行完（测试用）。
+func (s *Store) flush() { s.idle.Wait() }
 
 func (s *Store) path(kind string, id int64) string {
 	sub := "people"
@@ -106,9 +149,10 @@ func (s *Store) mark(path string, pr *Problem) {
 	s.mu.Unlock()
 	switch {
 	case pr != nil && !was && s.onInvalid != nil:
-		s.onInvalid(*pr)
+		p := *pr
+		s.notify(func() { s.onInvalid(p) })
 	case pr == nil && was && s.onValid != nil:
-		s.onValid(path)
+		s.notify(func() { s.onValid(path) })
 	}
 }
 

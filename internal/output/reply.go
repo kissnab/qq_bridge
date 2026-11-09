@@ -201,13 +201,16 @@ func (s *Sender) longImage(o store.Outbox, text string, typ core.ChatType, targe
 func (s *Sender) replyPayload(ctx context.Context, o store.Outbox, text string, typ core.ChatType, target int64) (string, map[string]any, []core.Segment) {
 	if o.Kind == "long" {
 		seg := []core.Segment{{Type: "long", Data: map[string]any{"title": o.LongTitle, "text": text}}} // 她自己的记录里是全文（04 §4.2）
-		if action, params, ids, ok := s.longImage(o, text, typ, target); ok {
-			seg[0].Data["mode"] = "image"
-			s.setLongMode(ctx, o, "image", ids, "")
-			return action, params, seg
+		// 方式一旦记下就不再重选：频率限制重试、图片类失败之后都按记下的方式发（评审 C-12）
+		if o.LongMode != "forward" {
+			if action, params, ids, ok := s.longImage(o, text, typ, target); ok {
+				seg[0].Data["mode"] = "image"
+				s.setLongMode(ctx, o, "image", ids, "")
+				return action, params, seg
+			}
+			s.setLongMode(ctx, o, "forward", nil, "SEND_LONG_IMAGE_FAILED")
 		}
 		seg[0].Data["mode"] = "forward"
-		s.setLongMode(ctx, o, "forward", nil, "SEND_LONG_IMAGE_FAILED")
 		paras := strings.Split(text, "\n\n")
 		for len(paras) > 100 { // 段落多于 100 个时，相邻的段落合并到同一个节点中
 			var merged []string

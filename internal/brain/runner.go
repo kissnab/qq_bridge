@@ -56,6 +56,8 @@ type UsageSink interface {
 	Retry(ctx context.Context, run int) error
 	// RateLimit 保存 Pro 使用率事件（00 §6.2）。
 	RateLimit(ctx context.Context, run int, raw json.RawMessage)
+	// Correction 在校正运行开始前为它的第一次请求追加预留（00 §6.4、05 §3.5）；返回错误时不启动校正。
+	Correction(ctx context.Context, promptTokens int64) error
 	// RunEnd 用这一段的 result.usage 和 modelUsage 差值校正（00 §6.5）。
 	RunEnd(ctx context.Context, run int, resultUsage Tokens, modelDelta ModelUsage)
 }
@@ -135,6 +137,22 @@ type Result struct {
 	Runs            []RunRecord
 	ModelUsageEnd   ModelUsage
 	TokenHash       string
+}
+
+// Delivered 表示有一段运行启动了子进程（请求可能已经交给服务端）。
+func (r Result) Delivered() bool {
+	for _, x := range r.Runs {
+		if x.Delivered {
+			return true
+		}
+	}
+	return false
+}
+
+// UsageUnknown 表示用量缺失：交付过，但最后一段没有 result 事件，结算时按预留计入（00 §6.6）。
+// 运行器在启动子进程之前就返回时 Runs 为空，这时没有交付，不是缺失（评审 C-02）。
+func (r Result) UsageUnknown() bool {
+	return len(r.Runs) > 0 && r.Delivered() && r.Runs[len(r.Runs)-1].ResultJSON == nil
 }
 
 // Runner 运行 claude 子进程。
@@ -256,6 +274,13 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec) Result {
 	prompt := FormatFixPrompt
 	if inv.TooLong {
 		prompt = FormatFixPromptTooLong
+	}
+	if spec.Usage != nil { // 预留不足就不启动校正，尝试失败（05 §3.5，评审 C-03）
+		if err := spec.Usage.Correction(ctx, int64((len(prompt)+1)/2)); err != nil {
+			res.Runs[0].LocalStop = "fix_not_reserved: " + err.Error()
+			res.ErrorClass, res.FailedRun = ErrInvalidOutput, 0
+			return res
+		}
 	}
 	rec1, ev1 := r.runOnce(ctx, spec, dir, 1, "format_fix", rec0.SessionID, rec0.ModelEnd, []byte(prompt), left)
 	res.Runs = append(res.Runs, rec1)

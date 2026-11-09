@@ -1,6 +1,7 @@
 package wake
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -209,5 +210,27 @@ func TestFixGate(t *testing.T) {
 	}
 	if s := f2.brain.specs[0]; s.BeforeFix == nil {
 		t.Fatal("BeforeFix not set")
+	}
+}
+
+// 评审 C-13：gateway_down 由自检恢复；检查期间别的槽位报了更严重的故障时，按版本比较不覆盖
+func TestGatewayRecovery(t *testing.T) {
+	f := setup(t)
+	f.report(BrainGatewayDown)
+	cur, _ := f.o.brain.Get(f.ctx)
+	f.o.brain.checkOnce(f.ctx, cur, RecoveryChecks{Gateway: func(context.Context) error { return errors.New("down") }})
+	if bs, _ := f.o.brain.Get(f.ctx); bs.State != BrainGatewayDown {
+		t.Fatal("recovered while check fails")
+	}
+	f.o.brain.checkOnce(f.ctx, cur, RecoveryChecks{Gateway: func(context.Context) error { f.report(BrainConfigError); return nil }})
+	if bs, _ := f.o.brain.Get(f.ctx); bs.State != BrainConfigError {
+		t.Fatalf("worse fault overwritten: %s", bs.State)
+	}
+	f2 := setup(t)
+	f2.report(BrainGatewayDown)
+	cur, _ = f2.o.brain.Get(f2.ctx)
+	f2.o.brain.checkOnce(f2.ctx, cur, RecoveryChecks{Gateway: func(context.Context) error { return nil }})
+	if bs, _ := f2.o.brain.Get(f2.ctx); bs.State != BrainHealthy {
+		t.Fatalf("not recovered: %s", bs.State)
 	}
 }

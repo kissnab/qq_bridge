@@ -107,6 +107,7 @@ type Gateway struct {
 	byHash map[[32]byte]*attempt
 	byAtt  map[string][32]byte
 	inner  http.Handler
+	url    string // Listen 之后的地址，自检用
 }
 
 type ctxKey struct{}
@@ -220,7 +221,11 @@ func (g *Gateway) Listen(addr string) (net.Listener, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	return ln, "http://" + ln.Addr().String() + "/mcp", nil
+	u := "http://" + ln.Addr().String() + "/mcp"
+	g.mu.Lock()
+	g.url = u
+	g.mu.Unlock()
+	return ln, u, nil
 }
 
 // Serve 提供服务，直到 ctx 取消。
@@ -428,4 +433,71 @@ func clipArgs(a json.RawMessage) string {
 		return string(a[:maxArgsBytes]) + "…(截断)"
 	}
 	return string(a)
+}
+
+type bearer struct {
+	tok  string
+	next http.RoundTripper
+}
+
+func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+b.tok)
+	return b.next.RoundTrip(r)
+}
+
+// SelfCheck 是 gateway_down 的恢复条件（05 §6.3）：用一个只给自检用的令牌连接本机网关，完成初始化并列出工具，
+// 工具数和已登记的一致就算可用。不调用任何工具，不调用模型。
+func (g *Gateway) SelfCheck(ctx context.Context) error {
+	g.mu.Lock()
+	u := g.url
+	var names []string
+	for n := range g.tools {
+		names = append(names, n)
+	}
+	g.mu.Unlock()
+	if u == "" {
+		return errors.New("网关没有监听")
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	att := core.NewID("gwcheck")
+	tok := g.openAll(att, names)
+	defer g.Close(att)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c := mcp.NewClient(&mcp.Implementation{Name: "bridge-selfcheck", Version: "1"}, nil)
+	cs, err := c.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: u, MaxRetries: -1, DisableStandaloneSSE: true,
+		HTTPClient: &http.Client{Transport: bearer{tok, &http.Transport{Proxy: nil}}}}, nil)
+	if err != nil {
+		return fmt.Errorf("初始化失败：%w", err)
+	}
+	defer cs.Close()
+	lt, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("列出工具失败：%w", err)
+	}
+	if len(lt.Tools) != len(names) {
+		return fmt.Errorf("工具数 %d，应为 %d", len(lt.Tools), len(names))
+	}
+	return nil
+}
+
+// openAll 为自检签发令牌，开放全部已登记的工具。自检不调用工具，所以没有用量和次数。
+func (g *Gateway) openAll(att string, names []string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var raw [32]byte
+	_, _ = rand.Read(raw[:])
+	tok := hex.EncodeToString(raw[:])
+	a := &attempt{spec: OpenSpec{Att: att, MaxCalls: -1}, perTool: map[string]int{}, server: mcp.NewServer(&mcp.Implementation{Name: "bridge", Version: "1"}, nil)}
+	for _, n := range names {
+		t := g.tools[n]
+		a.server.AddTool(&mcp.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema}, g.handler(a, t))
+	}
+	h := sha256.Sum256([]byte(tok))
+	g.byHash[h] = a
+	g.byAtt[att] = h
+	return tok
 }

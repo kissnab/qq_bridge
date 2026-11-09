@@ -309,15 +309,10 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if errors.Is(ctx.Err(), context.Canceled) {
 		class = "shutdown"
 	}
-	delivered := false
-	for _, r := range res.Runs {
-		if r.Delivered {
-			delivered = true
-		}
-	}
+	delivered := res.Delivered()
 	keepSession := !delivered || (res.FailedRun == 0 && class == brain.ErrSpawnFailed)
 	o.endAttempt(ctx, att, bat, string(class), "ATTEMPT_FAILED", !keepSession, delivered)
-	_ = tracker.Settle(context.WithoutCancel(ctx), res.Runs[len(res.Runs)-1].ResultJSON == nil && delivered)
+	_ = tracker.Settle(context.WithoutCancel(ctx), res.UsageUnknown())
 	if class == "shutdown" {
 		return outDefer, "shutdown", 0
 	}
@@ -587,9 +582,7 @@ func (o *Orchestrator) recordRuns(ctx context.Context, att string, res brain.Res
 // fixGate 是校正运行的条件（03 §5.1）：没有全局暂停；大脑仍是 healthy，或者 limited 并且这次尝试持有探测租约。
 // 剩余时间、轮数和预留由 05 和账本检查。
 func (o *Orchestrator) fixGate(ctx context.Context, att string) error {
-	if p, ok, err := store.Get[store.Pause](ctx, o.d.DB, "id = 1"); err != nil {
-		return err
-	} else if ok && o.d.Clock.Now().Before(p.Until) {
+	if o.Paused(ctx) {
 		return errors.New("WAKE_PAUSED")
 	}
 	bs, err := o.brain.Get(ctx)
@@ -601,3 +594,12 @@ func (o *Orchestrator) fixGate(ctx context.Context, att string) error {
 	}
 	return errors.New("WAKE_BRAIN_DOWN")
 }
+
+// Paused 表示全局暂停（/pause）生效中。读不到时按暂停处理。
+func (o *Orchestrator) Paused(ctx context.Context) bool {
+	p, ok, err := store.Get[store.Pause](ctx, o.d.DB, "id = 1")
+	return err != nil || (ok && o.d.Clock.Now().Before(p.Until))
+}
+
+// FixGate 是校正运行的条件，给不经过编排器的调用方（回放）用；它们不持有探测租约，只有 healthy 能通过。
+func (o *Orchestrator) FixGate(ctx context.Context) error { return o.fixGate(ctx, "") }

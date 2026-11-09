@@ -82,4 +82,5 @@ services:
     depends_on:
       - napcat
     restart: unless-stopped
+    stop_grace_period: 60s   # 停止时等唤醒、发送收尾（最多 40 秒）再关通道（03 §9.1、06 §8）
     logging: *logging

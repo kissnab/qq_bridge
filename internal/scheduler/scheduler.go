@@ -315,8 +315,10 @@ func (s *Scheduler) Run(ctx context.Context) {
 	}
 }
 
+// nextDue 是下一个未来到期的任务。已经到期、只因同类正在执行或工作者占满而没开始的任务不算：
+// 工作者结束时会 wake，另有 5 秒的兜底检查；否则会以 0 间隔反复查库（评审 C-08）。
 func (s *Scheduler) nextDue(ctx context.Context) time.Time {
-	js, err := store.List[store.Job](ctx, s.db, "due_at", 1, "state = ?", "pending")
+	js, err := store.List[store.Job](ctx, s.db, "due_at", 1, "state = ? AND due_at > ?", "pending", store.Ms(s.clock.Now()))
 	if err != nil || len(js) == 0 {
 		return time.Time{}
 	}
