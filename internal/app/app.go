@@ -349,6 +349,7 @@ func (a *App) Run(ctx context.Context) {
 	start(&work, func() { a.Sched.Run(ctx) })
 	start(&work, func() { a.Wake.BrainStates().RunRecovery(ctx, a.recoveryChecks()) })
 	start(&work, func() { a.Router.Rescan(ctx) })
+	start(&work, func() { a.Ops.RunWork(ctx) })
 	<-ctx.Done()
 	if !waitTimeout(&work, func() { a.Replay.Wait() }, stopWork) {
 		a.log.Warn("停止时有工作没有在时限内结束，启动恢复会处理", "limit", stopWork)

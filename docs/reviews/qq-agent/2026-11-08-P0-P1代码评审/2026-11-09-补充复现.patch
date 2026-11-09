@@ -1,0 +1,76 @@
+diff --git a/internal/app/review_followup_test.go b/internal/app/review_followup_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/app/review_followup_test.go
+@@ -0,0 +1,48 @@
++package app
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/kissnab/claude_bridge/internal/store"
++	fk "github.com/kissnab/claude_bridge/internal/testing/fakenapcat"
++)
++
++func TestReviewStopWaitsForQQCheck(t *testing.T) {
++	slow := reply("OK")
++	slow["sleep_ms"] = 8000
++	e := startP1(t, slow)
++	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("/check")))
++	e.waitLong(func() bool {
++		n, _ := store.Count[store.Attempt](e.ctx, e.a.DB, "session_decision = ? AND state = ? AND delivery <> ?", "check", "running", "none")
++		return n == 1
++	})
++	e.cancel()
++	<-e.done
++	bg := context.Background()
++	n, err := store.Count[store.Attempt](bg, e.a.DB, "session_decision = ? AND state = ?", "check", "running")
++	if err != nil {
++		t.Fatal(err)
++	}
++	r, err := store.Count[store.Reservation](bg, e.a.DB, "state = ?", "open")
++	if err != nil {
++		t.Fatal(err)
++	}
++	bs, err := e.a.Wake.BrainStates().Get(bg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// 清理时仍让检查有机会在 DB 关闭之前结束；断言采用 Run 刚返回时的快照。
++	deadline := time.Now().Add(7 * time.Second)
++	for time.Now().Before(deadline) {
++		pending, _ := store.Count[store.Attempt](bg, e.a.DB, "session_decision = ? AND state = ?", "check", "running")
++		if pending == 0 {
++			break
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	if n != 0 || r != 0 || bs.CheckAtt != "" {
++		t.Fatalf("App.Run 已返回，但 /check running=%d、open reservation=%d、check_att=%q", n, r, bs.CheckAtt)
++	}
++}
+diff --git a/internal/wake/review_followup_test.go b/internal/wake/review_followup_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/wake/review_followup_test.go
+@@ -0,0 +1,18 @@
++package wake
++
++import "testing"
++
++func TestReviewFixGateNeedsNonemptyProbeLease(t *testing.T) {
++	f := setup(t)
++	f.report(BrainLimited)
++	bs, err := f.o.brain.Get(f.ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if bs.ProbeAtt != "" {
++		t.Fatal("测试前提：没有租约")
++	}
++	if err := f.o.FixGate(f.ctx); err == nil {
++		t.Fatal("大脑 limited、probe_att 为空时，供回放使用的 FixGate 仍然放行")
++	}
++}

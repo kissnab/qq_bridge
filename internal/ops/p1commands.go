@@ -111,21 +111,31 @@ func (o *Ops) RegisterWake(w WakeAdmin) {
 // RegisterCheck 注册 /check（12 §6.2、05 §6.4）。准入当场完成；QQ 中模型调用放到后台，结果用系统消息回复，不挡住消息处理。
 func (o *Ops) RegisterCheck(start func(ctx context.Context) (*wake.CheckStart, error)) {
 	o.Register(&Command{Name: "check", Desc: "认证检查：一次最小的模型调用，会花一点 Pro 额度", QQ: true, Local: true,
-		Run: func(ctx context.Context, r Request) (string, error) {
-			c, err := start(ctx)
+		Run: func(_ context.Context, r Request) (string, error) {
+			// 用工作层的上下文，并登记为后台工作：停止时不再开始新的检查，已开始的收尾之后 App.Run 才返回（评审 R1）。
+			// 命令本身可能是从收尾层的事件处理进来的，不能用它的上下文
+			wctx, done, ok := o.beginWork()
+			if !ok {
+				return "没有检查：bridge 正在停止", nil
+			}
+			c, err := start(wctx)
 			var refused wake.CheckRefused
 			if errors.As(err, &refused) {
+				done()
 				return "没有检查：" + refused.Msg, nil
 			}
 			if err != nil {
+				done()
 				return "", err
 			}
 			if r.Entry == EntryLocal {
-				return c.Run(ctx), nil
+				defer done()
+				return c.Run(wctx), nil
 			}
 			go func() {
-				out := c.Run(ctx) // bridge 停止时取消，收尾仍会完成
-				if _, err := o.notif.SendSystem(context.WithoutCancel(ctx), out); err != nil {
+				defer done()
+				out := c.Run(wctx) // 停止时取消，收尾仍会完成
+				if _, err := o.notif.SendSystem(context.WithoutCancel(wctx), out); err != nil {
 					o.log.Error("发送检查结果失败", "err", err)
 				}
 			}()

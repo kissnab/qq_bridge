@@ -589,7 +589,8 @@ func (o *Orchestrator) fixGate(ctx context.Context, att string) error {
 	if err != nil {
 		return err
 	}
-	if bs.State == BrainHealthy || (bs.State == BrainLimited && bs.ProbeAtt == att) {
+	// 持有租约要求尝试编号非空：回放等调用方传空串，不能和“没有租约”的空串相等（评审 R2）
+	if bs.State == BrainHealthy || (bs.State == BrainLimited && att != "" && bs.ProbeAtt == att) {
 		return nil
 	}
 	return errors.New("WAKE_BRAIN_DOWN")

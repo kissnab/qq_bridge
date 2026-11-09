@@ -75,6 +75,36 @@ type Ops struct {
 	mu       sync.Mutex
 	cmds     map[string]*Command
 	confirms map[string]pendingConfirm
+
+	// 需要模型的维护工作（/check）：用工作层的上下文执行，停止时等它们收尾（评审 R1）
+	bgMu      sync.Mutex
+	bgCtx     context.Context // RunWork 设置；为空表示还没开始或已经停止
+	bgStopped bool
+	bg        sync.WaitGroup
+}
+
+// RunWork 运行到 ctx 取消：期间接受后台维护工作，取消后不再接受新的，等已经开始的结束再返回。
+// App 把它放在工作层，所以 App.Run 返回之前这些工作都已收尾。
+func (o *Ops) RunWork(ctx context.Context) {
+	o.bgMu.Lock()
+	o.bgCtx = ctx
+	o.bgMu.Unlock()
+	<-ctx.Done()
+	o.bgMu.Lock()
+	o.bgStopped = true // 在同一把锁下：之后不会再有 bg.Add，Wait 是安全的
+	o.bgMu.Unlock()
+	o.bg.Wait()
+}
+
+// beginWork 占一个后台工作的位置。停止中或还没运行时返回 ok=false。done 必须调用一次。
+func (o *Ops) beginWork() (ctx context.Context, done func(), ok bool) {
+	o.bgMu.Lock()
+	defer o.bgMu.Unlock()
+	if o.bgStopped || o.bgCtx == nil || o.bgCtx.Err() != nil {
+		return nil, nil, false
+	}
+	o.bg.Add(1)
+	return o.bgCtx, o.bg.Done, true
 }
 
 // New 创建 Ops 并注册 P0 的命令。

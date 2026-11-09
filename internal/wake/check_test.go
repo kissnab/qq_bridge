@@ -234,3 +234,28 @@ func TestGatewayRecovery(t *testing.T) {
 		t.Fatalf("not recovered: %s", bs.State)
 	}
 }
+
+// 评审 R2：持有探测租约要求尝试编号非空。healthy 放行；limited 时空编号、别人的租约都拒绝；自己持有租约时放行
+func TestFixGateLease(t *testing.T) {
+	f := setup(t)
+	if err := f.o.FixGate(f.ctx); err != nil {
+		t.Fatal("healthy blocked")
+	}
+	f.report(BrainLimited)
+	if err := f.o.FixGate(f.ctx); err == nil {
+		t.Fatal("limited + empty lease passed for replay")
+	}
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
+		_, err := store.Update[store.BrainState](f.ctx, tx, map[string]any{"probe_att": "att_other"}, "id = 1")
+		return err
+	})
+	if err := f.o.fixGate(f.ctx, "att_me"); err == nil {
+		t.Fatal("someone else's lease passed")
+	}
+	if err := f.o.FixGate(f.ctx); err == nil {
+		t.Fatal("replay passed while another attempt probes")
+	}
+	if err := f.o.fixGate(f.ctx, "att_other"); err != nil {
+		t.Fatal("lease holder blocked")
+	}
+}

@@ -374,3 +374,24 @@ func TestP1GracefulStop(t *testing.T) {
 		t.Fatal("wake still running")
 	}
 }
+
+// 评审 R1：QQ 发起的 /check 已经交给模型时停止：Run 返回之前检查已经收尾（尝试结束、租约清空、预留结算）
+func TestP1StopWaitsForQQCheck(t *testing.T) {
+	slow := reply("OK")
+	slow["sleep_ms"] = 8000
+	e := startP1(t, slow)
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("/check")))
+	e.waitLong(func() bool {
+		n, _ := store.Count[store.Attempt](e.ctx, e.a.DB, "session_decision = ? AND state = ? AND delivery <> ?", "check", "running", "none")
+		return n == 1
+	})
+	e.cancel()
+	<-e.done
+	bg := context.Background()
+	n, _ := store.Count[store.Attempt](bg, e.a.DB, "session_decision = ? AND state = ?", "check", "running")
+	r, _ := store.Count[store.Reservation](bg, e.a.DB, "state = ?", "open")
+	bs, _ := e.a.Wake.BrainStates().Get(bg)
+	if n != 0 || r != 0 || bs.CheckAtt != "" {
+		t.Fatalf("Run 返回时 /check running=%d、open reservation=%d、check_att=%q", n, r, bs.CheckAtt)
+	}
+}
