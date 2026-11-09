@@ -160,3 +160,46 @@ func TestFailures(t *testing.T) {
 		t.Fatalf("%+v hits %d", r, f.hits.Load()-before)
 	}
 }
+
+// 评审 IMG-01、01 §5.2：下载在途时会话被停用或退出：返回的图片不发布，不写 saved 和 med_id，临时文件清掉；
+// 停用前已经保存的同一张图保留
+func TestDeactivatedWhileDownloading(t *testing.T) {
+	for _, st := range []store.ChatStatus{store.ChatDisabled, store.ChatLeft} {
+		f := setup(t)
+		// 停用之前已经合法保存过同一张图
+		before := f.msg(f.g)
+		f.s.Ingest(f.ctx, before, 1, f.url+"/a.png")
+		if r := f.ref(before); r.State != "saved" {
+			t.Fatalf("%s: %+v", st, r)
+		}
+		started, release := make(chan struct{}), make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(started)
+			<-release
+			w.Write(pngBytes(5, 5)) // 另一张图
+		}))
+		seq := f.msg(f.g)
+		f.s.Ingest(f.ctx, seq, 1, srv.URL+"/b.png")
+		<-started
+		if err := f.db.Write(f.ctx, func(tx *store.Tx) error {
+			_, _, err := tx.SetChatStatus(f.ctx, f.g, st, "t", time.Now())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		r := f.ref(seq)
+		srv.Close()
+		files, _ := os.ReadDir(f.dir)
+		m, _ := f.db.GetMessage(f.ctx, seq)
+		if r.State != "failed" || r.Reason != "not_admitted" || len(files) != 1 || m.Segments[1].Data["med_id"] != nil {
+			t.Fatalf("%s: ref %+v files %d seg %+v", st, r, len(files), m.Segments[1].Data)
+		}
+		if r := f.ref(before); r.State != "saved" {
+			t.Fatalf("%s: earlier image lost: %+v", st, r)
+		}
+		if n, _ := store.Count[store.Media](f.ctx, f.db, ""); n != 1 {
+			t.Fatalf("%s: media rows %d", st, n)
+		}
+	}
+}

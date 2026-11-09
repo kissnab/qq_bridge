@@ -107,7 +107,7 @@ func (s *Service) Run(ctx context.Context) {
 var errNotAdmitted = errors.New("not_admitted")
 
 func (s *Service) save(ctx context.Context, j job) {
-	// 01 §5.5、B2-02：开始下载之前再看一次，会话已经停用就不下载
+	// 01 §5.5、B2-02：开始下载之前看一次，会话已经停用就不下载
 	m, err := s.db.GetMessage(ctx, j.seq)
 	if err != nil {
 		return
@@ -137,13 +137,31 @@ func (s *Service) save(ctx context.Context, j job) {
 	if cfg, _, err := image.DecodeConfig(bytes.NewReader(b)); err == nil {
 		w, hgt = cfg.Width, cfg.Height
 	}
-	if err := s.writeFile(sum+ext, b); err != nil {
+	// 先写临时文件；正式文件和记录只在写事务中、重新确认会话仍准入之后才发布（01 §5.2 的异步写入复查，评审 IMG-01）
+	tmp, err := s.writeTemp(b)
+	if err != nil {
 		s.log.Error("保存图片失败", "msg", j.seq, "err", err)
 		s.fail(ctx, j, "write_failed")
 		return
 	}
+	defer os.Remove(tmp) // 发布后改了名，这里删不到；没发布时清掉临时文件
+	final := filepath.Join(s.cfg.Dir, sum+ext)
 	now := s.clock.Now()
+	created, refused := false, false
 	err = s.db.Write(ctx, func(tx *store.Tx) error {
+		// 下载期间会话可能被停用或退出：只记失败，不发布文件、不写 saved、不写 med_id
+		if c, ok, err := tx.GetChat(ctx, m.Chat); err != nil {
+			return err
+		} else if !ok || c.Status != store.ChatActive {
+			refused = true
+			return setRef(ctx, tx, store.MediaRef{MsgSeq: j.seq, SegIdx: j.idx, State: "failed", Reason: errNotAdmitted.Error(), At: now})
+		}
+		if _, err := os.Stat(final); os.IsNotExist(err) {
+			if err := os.Rename(tmp, final); err != nil {
+				return err
+			}
+			created = true
+		}
 		med, found, err := store.Get[store.Media](ctx, tx, "sha256 = ?", sum)
 		if err != nil {
 			return err
@@ -165,6 +183,15 @@ func (s *Service) save(ctx context.Context, j job) {
 	})
 	if err != nil {
 		s.log.Error("记录图片失败", "msg", j.seq, "err", err)
+		if created { // 这次新发布的文件没有记录：删掉。已有记录（别的消息共用同一张图）的不动
+			if _, found, _ := store.Get[store.Media](context.WithoutCancel(ctx), s.db, "sha256 = ?", sum); !found {
+				os.Remove(final)
+			}
+		}
+		return
+	}
+	if refused {
+		s.log.Info("图片下载期间会话已停用，没有保存", "msg", j.seq, "seg", j.idx)
 	}
 }
 
@@ -197,29 +224,25 @@ func (s *Service) download(ctx context.Context, url string) ([]byte, string) {
 	return b, ""
 }
 
-// writeFile 写入文件；已经存在（同一张图）就不再写。先写临时文件再改名，不会留下半个文件。
-func (s *Service) writeFile(name string, b []byte) error {
-	p := filepath.Join(s.cfg.Dir, name)
-	if _, err := os.Stat(p); err == nil {
-		return nil
-	}
+// writeTemp 把下载的内容写到 data/media/ 中的临时文件，返回路径。和正式文件在同一个目录，发布时改名即可。
+func (s *Service) writeTemp(b []byte) (string, error) {
 	if err := os.MkdirAll(s.cfg.Dir, 0o700); err != nil {
-		return err
+		return "", err
 	}
 	tmp, err := os.CreateTemp(s.cfg.Dir, ".tmp-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	if _, err := tmp.Write(b); err != nil {
 		tmp.Close()
 		os.Remove(tmp.Name())
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmp.Name())
-		return err
+		return "", err
 	}
-	return os.Rename(tmp.Name(), p)
+	return tmp.Name(), nil
 }
 
 func (s *Service) fail(ctx context.Context, j job, reason string) {
