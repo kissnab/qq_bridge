@@ -1,6 +1,8 @@
 package replay
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -177,5 +179,53 @@ func TestFromChat(t *testing.T) {
 	its, _ := store.List[store.ReplayItem](f.ctx, f.db, "", 0, "rpl_id = ?", rpl)
 	if len(its) != 2 || its[0].Label == "" || its[1].Label == "" || its[0].Label == its[1].Label {
 		t.Fatalf("%+v", its)
+	}
+}
+
+// AC-11-22、23：样例复制自己的图片；删除样例不动正式图片，正式图片删除后样例的副本仍在
+func TestFromChatMedia(t *testing.T) {
+	f := setup(t)
+	g := core.GroupChat(30001)
+	t0 := time.Date(2026, 11, 8, 14, 0, 0, 0, time.Local)
+	official := filepath.Join(f.dir, "media", "abc.png")
+	os.MkdirAll(filepath.Dir(official), 0o700)
+	os.WriteFile(official, []byte("png"), 0o600)
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
+		if _, err := tx.EnsureChat(f.ctx, g, core.ChatGroup, "群", t0); err != nil {
+			return err
+		}
+		if _, _, err := tx.SetChatStatus(f.ctx, g, store.ChatActive, "t", t0); err != nil {
+			return err
+		}
+		if err := store.Insert(f.ctx, tx, &store.Media{ID: "med_1", SHA256: "abc", MIME: "image/png", Ext: ".png", Size: 3, CreatedAt: t0, LastSeenAt: t0}); err != nil {
+			return err
+		}
+		_, _, err := tx.InsertMessage(f.ctx, store.Message{Chat: g, PlatformID: "p1", Sender: core.QQPerson(20001), SenderName: "甲", Origin: "realtime", Kind: core.KindChat,
+			Segments: []core.Segment{{Type: "image", Data: map[string]any{"med_id": "med_1"}}}, PlatformTime: t0.Add(time.Minute), ReceivedAt: t0})
+		return err
+	})
+	out, err := f.s.FromChat(f.ctx, g, t0, t0.Add(time.Hour), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := out[len("样例 "):strings.Index(out, "：")]
+	ms := f.msgs(id)
+	if ms[0].Segments[0].Data["sha256"] != "abc" {
+		t.Fatalf("%+v", ms[0].Segments)
+	}
+	copyPath := filepath.Join(f.dir, "samples", id, "media", "abc.png")
+	if n, _ := store.Count[store.SampleMedia](f.ctx, f.db, "smp_id = ?", id); n != 1 {
+		t.Fatal("sample_media missing")
+	}
+	os.Remove(official) // 正式图片按保留期删除
+	if _, err := os.Stat(copyPath); err != nil {
+		t.Fatal("sample copy gone")
+	}
+	os.WriteFile(official, []byte("png"), 0o600)
+	if _, err := f.s.Delete(f.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(official); err != nil {
+		t.Fatal("official media removed with sample")
 	}
 }

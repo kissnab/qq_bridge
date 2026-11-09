@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -119,7 +121,12 @@ func (s *Service) FromChat(ctx context.Context, chat core.ChatKey, from, to time
 			case "long":
 				sm.Segments = append(sm.Segments, core.Segment{Type: "long", Data: map[string]any{"text": an.text(fmt.Sprint(sg.Data["text"]))}})
 			case "image":
-				sm.Segments = append(sm.Segments, core.Segment{Type: "image", Data: map[string]any{"unavailable": true}}) // 10 实现后复制到样例目录（11 §3.7）
+				// 11 §3.7：已保存的图片复制到样例自己的目录，正式图片按保留期删除后样例仍能重现
+				if sha := s.copyMedia(ctx, id, sg); sha != "" {
+					sm.Segments = append(sm.Segments, core.Segment{Type: "image", Data: map[string]any{"sha256": sha}})
+				} else {
+					sm.Segments = append(sm.Segments, core.Segment{Type: "image", Data: map[string]any{"unavailable": true}})
+				}
 			case "face":
 				sm.Segments = append(sm.Segments, core.Segment{Type: "face", Data: map[string]any{}})
 			default:
@@ -227,4 +234,33 @@ func (s *Service) baseline(ctx context.Context, q store.Querier, chat core.ChatK
 		return "replied_sent", strings.Join(texts, "\n"), nil
 	}
 	return "replied_unsent", strings.Join(texts, "\n"), nil
+}
+
+// copyMedia 把一个已保存的图片复制到 data/samples/<样例>/media/，记入 sample_media。没有保存过的返回空。
+func (s *Service) copyMedia(ctx context.Context, smp string, sg core.Segment) string {
+	medID, _ := sg.Data["med_id"].(string)
+	if medID == "" {
+		return ""
+	}
+	med, ok, err := store.Get[store.Media](ctx, s.db, "med_id = ?", medID)
+	if err != nil || !ok {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(s.dir, "media", med.SHA256+med.Ext))
+	if err != nil {
+		return ""
+	}
+	dir := filepath.Join(s.dir, "samples", smp, "media")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ""
+	}
+	name := med.SHA256 + med.Ext
+	if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+		return ""
+	}
+	_ = s.db.Write(ctx, func(tx *store.Tx) error {
+		_, err := store.InsertIgnore(ctx, tx, &store.SampleMedia{SmpID: smp, SHA256: med.SHA256, Name: name, Size: med.Size})
+		return err
+	})
+	return med.SHA256
 }

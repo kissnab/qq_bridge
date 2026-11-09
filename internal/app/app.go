@@ -20,6 +20,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
 	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/ingest"
+	"github.com/kissnab/claude_bridge/internal/media"
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/output"
 	"github.com/kissnab/claude_bridge/internal/relations"
@@ -63,6 +64,8 @@ type App struct {
 	Sched   *scheduler.Scheduler
 	Gateway *gateway.Gateway
 	// Relations 是关系网（04 §4.5）
+	// Media 保存收到的图片（10）
+	Media *media.Service
 	// Replay 是回放评估（11）
 	Replay    *replay.Service
 	Relations *relations.Store
@@ -119,7 +122,9 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		OnOversize: func(n int) { a.Ingest.Rejected(context.Background(), "INGEST_FRAME_TOO_LARGE", n) },
 		OnBadFrame: func(n int) { a.Ingest.Rejected(context.Background(), "INGEST_DECODE_FAILED", n) },
 	}, log)
-	a.Ingest = ingest.New(ingest.Deps{DB: db, Channel: a.Client, Identity: id, Config: cfg, Log: log})
+	// 10：收到图片时就保存原图（01 §5.5）；看图以后再做
+	a.Media = media.New(db, media.DefaultConfig(filepath.Join(cfg.Paths.Data, "media")), nil, log)
+	a.Ingest = ingest.New(ingest.Deps{DB: db, Channel: a.Client, Identity: id, Config: cfg, Media: a.Media, Log: log})
 	a.Sender = output.New(db, a.Client, a.Ingest, id, cfg, nil, log)
 	// 06 §4.2：文转图。字体缺失时只记日志，长内容改用合并转发（AC-06-09）
 	if ti, err := output.NewTextImage(cfg.Send.FontRegular, cfg.Send.FontBold); err != nil {
@@ -350,6 +355,7 @@ func (a *App) Run(ctx context.Context) {
 	start(&work, func() { a.Wake.BrainStates().RunRecovery(ctx, a.recoveryChecks()) })
 	start(&work, func() { a.Router.Rescan(ctx) })
 	start(&work, func() { a.Ops.RunWork(ctx) })
+	start(&work, func() { a.Media.Run(ctx) })
 	<-ctx.Done()
 	if !waitTimeout(&work, func() { a.Replay.Wait() }, stopWork) {
 		a.log.Warn("停止时有工作没有在时限内结束，启动恢复会处理", "limit", stopWork)

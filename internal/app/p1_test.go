@@ -395,3 +395,30 @@ func TestP1StopWaitsForQQCheck(t *testing.T) {
 		t.Fatalf("Run 返回时 /check running=%d、open reservation=%d、check_att=%q", n, r, bs.CheckAtt)
 	}
 }
+
+// 10（P1 只保存原图）：收到带图片的消息时就下载保存，消息段记下 med_id
+func TestP1SaveImage(t *testing.T) {
+	img := []byte("\x89PNG\r\n\x1a\n" + strings.Repeat("x", 64))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(img) }))
+	defer srv.Close()
+	e := startP1(t, reply("[沉默]"))
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("看这个"),
+		map[string]any{"type": "image", "data": map[string]any{"file": "a.png", "url": srv.URL + "/a.png", "summary": "[图片]"}}))
+	e.waitLong(func() bool {
+		n, _ := store.Count[store.MediaRef](e.ctx, e.a.DB, "state = ?", "saved")
+		return n == 1
+	})
+	ms, _ := e.a.DB.Messages(e.ctx, core.PrivateChat(maintQQ))
+	var medID any
+	for _, m := range ms {
+		for _, s := range m.Segments {
+			if s.Type == "image" {
+				medID = s.Data["med_id"]
+			}
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(e.a.Cfg.Paths.Data, "media", "*.png"))
+	if medID == nil || len(files) != 1 {
+		t.Fatalf("med_id %v files %v", medID, files)
+	}
+}

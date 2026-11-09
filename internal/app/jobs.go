@@ -46,6 +46,13 @@ func (a *App) retention() scheduler.Handler {
 		if a.Replay != nil {
 			a.Replay.Cleanup(time.Now()) // 回放空间的目录保留 30 天（11 §8）
 		}
+		if a.Media != nil {
+			if n, err := a.Media.Cleanup(ctx, time.Now()); err != nil {
+				a.log.Error("清理过期图片失败", "err", err)
+			} else if n > 0 {
+				a.log.Info("清理过期图片", "module", "10", "count", n)
+			}
+		}
 		a.log.Info("清理到期数据", "module", "09", "raw_events", raw, "jobs", jobs, "attempt_logs", logs)
 		return nil
 	}}
