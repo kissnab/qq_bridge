@@ -180,3 +180,43 @@ func TestProWindows(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+// 05 §6.5：预留带自己的输出上限（积压概要 800）：首次预留、过程中的暂记和追加都按它算；同时存在的聊天预留仍按 4,000
+func TestCappedReservation(t *testing.T) {
+	l, db, _ := setup(t, nil)
+	ctx := context.Background()
+	dg, err := l.BeginCapped(ctx, "dig_1", ScopeDigest, 5000, 800)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, err := l.Begin(ctx, "att_1", ScopeMention, 5000, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd, rc := reservation(t, db, "dig_1"), reservation(t, db, "att_1")
+	if rd.Total != 2*(5000+800) || rd.OutCap != 800 || rc.Total != 2*(5000+4000) || rc.OutCap != 0 {
+		t.Fatalf("%+v %+v", rd, rc)
+	}
+	if err := dg.Request(ctx, 0, "claude-haiku-5-5", "m1", brain.Tokens{Input: 5000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.Request(ctx, 0, "claude-opus-5-5", "m2", brain.Tokens{Input: 5000}); err != nil {
+		t.Fatal(err)
+	}
+	var ud, uc int64
+	_ = db.Write(ctx, func(tx *store.Tx) error {
+		ud, _ = tx.AttemptUsed(ctx, "dig_1")
+		uc, _ = tx.AttemptUsed(ctx, "att_1")
+		return nil
+	})
+	if ud != 5800 || uc != 9000 { // 暂记：输入加各自的输出上限
+		t.Fatalf("provisional %d %d", ud, uc)
+	}
+	if err := dg.Retry(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	// 追加：下一次输入 5000+800+500=6300，上界 6300+800=7100；收尾余量从 5800 补到 7100
+	if r := reservation(t, db, "dig_1"); r.Total != rd.Total+7100+1300 || r.Closing != 7100 {
+		t.Fatalf("after retry %+v", r)
+	}
+}

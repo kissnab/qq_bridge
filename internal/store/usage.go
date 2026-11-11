@@ -36,6 +36,7 @@ type Reservation struct {
 	LastInput int64     `gorm:"column:last_input"`
 	State     string    `gorm:"column:state"`
 	CreatedAt time.Time `gorm:"column:created_at;serializer:millis"`
+	OutCap    int64     `gorm:"column:out_cap"` // 这条预留之下每次请求的输出上限；0 表示用账本的配置（05 §6.5）
 }
 
 func (Reservation) TableName() string { return "reservations" }

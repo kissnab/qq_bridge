@@ -26,7 +26,8 @@ const (
 	ScopeFollowUp    Scope = "follow_up"
 	ScopeReplay      Scope = "replay"
 	ScopeMaintenance Scope = "maintenance"
-	ScopeTotal       Scope = "total" // 总上限：所有范围合计
+	ScopeDigest      Scope = "digest" // 积压概要（04 §4.7）
+	ScopeTotal       Scope = "total"  // 总上限：所有范围合计
 )
 
 // Config 是账本的参数 [初始值]。
@@ -47,7 +48,7 @@ func DefaultConfig() Config {
 	return Config{WIn: 1, WCW: 1.25, WCR: 0.1, WOut: 5, OutCap: 4000, Protocol: 500, NewSessionExtraIn: 2000, NewSessionExtraOut: 1000,
 		OverrunFraction: 0.2, RejectedBackoff: 30 * time.Minute, StaleAfter: 6 * time.Hour,
 		Limits: map[Scope]int64{ScopeTotal: 3_000_000, ScopePrivate: 1_200_000, ScopeMention: 1_000_000, ScopeFollowUp: 400_000,
-			ScopeReplay: 300_000, ScopeMaintenance: 100_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
+			ScopeReplay: 300_000, ScopeMaintenance: 100_000, ScopeDigest: 300_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
 }
 
 // ErrInsufficient 表示额度不足（预留失败）。
@@ -88,8 +89,19 @@ func (l *Ledger) Weighted(t brain.Tokens) int64 {
 }
 
 // RequestBound 是一次请求的上界：输入部分全部按缓存写入的权重计算，输出按上限（00 §6.4）。
-func (l *Ledger) RequestBound(input int64) int64 {
-	return int64(math.Ceil(float64(input)*l.cfg.WCW + float64(l.cfg.OutCap)*l.cfg.WOut))
+func (l *Ledger) RequestBound(input int64) int64 { return l.boundWith(input, l.cfg.OutCap) }
+
+// boundWith 按给定的输出上限计算一次请求的上界。
+func (l *Ledger) boundWith(input, outCap int64) int64 {
+	return int64(math.Ceil(float64(input)*l.cfg.WCW + float64(outCap)*l.cfg.WOut))
+}
+
+// capOf 是这条预留的输出上限：预留上记了就用它，否则用账本的配置（05 §6.5）。
+func (l *Ledger) capOf(r store.Reservation) int64 {
+	if r.OutCap > 0 {
+		return r.OutCap
+	}
+	return l.cfg.OutCap
 }
 
 func (l *Ledger) overrun(bound int64, newSession bool) int64 {
@@ -172,15 +184,38 @@ func (l *Ledger) Begin(ctx context.Context, att string, scope Scope, firstInput 
 
 // BeginTx 和 Begin 相同，在调用方的事务中预留：调用方需要把预留和其他准入条件放在同一个事务中（05 §6.4）。
 func (l *Ledger) BeginTx(ctx context.Context, tx *store.Tx, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
+	return l.beginTx(ctx, tx, att, scope, firstInput, newSession, 0)
+}
+
+// BeginCapped 和 Begin 相同，但这次运行有自己的输出上限（例如积压概要的 800）：
+// 首次预留、之后的追加和过程中的暂记都按它计算，不影响其他预留（05 §6.5）。
+func (l *Ledger) BeginCapped(ctx context.Context, att string, scope Scope, firstInput, outCap int64) (*Tracker, error) {
+	var t *Tracker
+	err := l.db.Write(ctx, func(tx *store.Tx) error {
+		var err error
+		t, err = l.beginTx(ctx, tx, att, scope, firstInput, true, outCap)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func (l *Ledger) beginTx(ctx context.Context, tx *store.Tx, att string, scope Scope, firstInput int64, newSession bool, outCap int64) (*Tracker, error) {
 	now := l.clock.Now()
 	window := l.windowKey(now)
-	bound := l.RequestBound(firstInput)
+	c := outCap
+	if c == 0 {
+		c = l.cfg.OutCap
+	}
+	bound := l.boundWith(firstInput, c)
 	total := bound + bound + l.overrun(bound, newSession)
 	if err := l.ensure(ctx, tx, window, scope, total); err != nil {
 		return nil, err
 	}
 	if err := tx.InsertReservation(ctx, &store.Reservation{ID: core.NewID("rsv"), AttID: att, Scope: string(scope), WindowKey: window,
-		Total: total, Closing: bound, LastInput: firstInput, State: "open", CreatedAt: now}); err != nil {
+		Total: total, Closing: bound, LastInput: firstInput, State: "open", CreatedAt: now, OutCap: outCap}); err != nil {
 		return nil, err
 	}
 	return &Tracker{l: l, att: att, scope: scope, window: window}, nil
@@ -207,9 +242,13 @@ func (t *Tracker) Request(ctx context.Context, run int, model, msgID string, u b
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	prov := u
-	prov.Output = t.l.cfg.OutCap
 	over := false
 	err := t.l.db.Write(ctx, func(tx *store.Tx) error {
+		r0, _, err := tx.GetReservation(ctx, t.att)
+		if err != nil {
+			return err
+		}
+		prov.Output = t.l.capOf(r0)
 		ok, err := tx.InsertUsageRequest(ctx, &store.UsageRequest{AttID: t.att, RunNo: run, MsgID: msgID, Model: model, Scope: string(t.scope),
 			WindowKey: t.window, Input: u.Input, CacheWrite: u.CacheWrite, CacheRead: u.CacheRead, Output: prov.Output,
 			Weighted: t.l.Weighted(prov), Provisional: true, At: t.l.clock.Now()})
@@ -246,8 +285,8 @@ func (t *Tracker) appendBound(ctx context.Context, extraInput int64) error {
 		if err != nil || !ok {
 			return errors.New("没有预留")
 		}
-		next := r.LastInput + t.l.cfg.OutCap + extraInput + t.l.cfg.Protocol
-		bound := t.l.RequestBound(next)
+		next := r.LastInput + t.l.capOf(r) + extraInput + t.l.cfg.Protocol
+		bound := t.l.boundWith(next, t.l.capOf(r))
 		add := bound
 		closing := r.Closing
 		if bound > closing {
@@ -284,8 +323,8 @@ func (t *Tracker) Correction(ctx context.Context, promptTokens int64) error {
 		if err != nil || !ok {
 			return errors.New("没有预留")
 		}
-		next := r.LastInput + t.l.cfg.OutCap + promptTokens
-		bound := t.l.RequestBound(next)
+		next := r.LastInput + t.l.capOf(r) + promptTokens
+		bound := t.l.boundWith(next, t.l.capOf(r))
 		add := bound + t.l.overrun(bound, false)
 		if err := t.l.ensure(ctx, tx, t.window, t.scope, add); err != nil {
 			return err

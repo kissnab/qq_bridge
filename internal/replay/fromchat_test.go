@@ -162,7 +162,7 @@ func TestFromChat(t *testing.T) {
 	if _, err := f.s.Approve(f.ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	out, err = f.s.StartRun(f.ctx, []string{id}, []string{"opus"}, []string{id + ":5"})
+	out, err = f.s.StartRun(f.ctx, []string{id}, []string{"opus"}, []string{id + ":5"}, RunOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

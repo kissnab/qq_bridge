@@ -103,6 +103,8 @@ type RunSpec struct {
 	BeforeFix      func(ctx context.Context) error // 启动校正运行之前的检查（03 §5.1）；返回错误时不校正，尝试以 gated 结束
 	Raw            bool                            // 不按她的结果格式解析，不做格式校正：正常结束就算成功（05 §6.4 的认证检查）
 	NoPersist      bool                            // 不保留会话（--no-session-persistence）
+	// MaxOutputTokens 是这次运行自己的输出上限；0 表示用运行器的配置。不修改共享配置（05 §6.5）
+	MaxOutputTokens int
 }
 
 // RunRecord 是一段运行的记录（05 §8.2）。
@@ -134,6 +136,7 @@ type Result struct {
 	FailedRun       int
 	ClaudeSessionID string
 	Reply           ChatReply
+	Text            string // Raw 运行的原始结果文字
 	Runs            []RunRecord
 	ModelUsageEnd   ModelUsage
 	TokenHash       string
@@ -248,6 +251,9 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec) Result {
 	}
 	if spec.Raw {
 		res.OK = true
+		if ev0 != nil && ev0.Result != nil {
+			res.Text = *ev0.Result
+		}
 		return res
 	}
 	reply, err := Parse(*ev0.Result, ParseOptions{Refs: spec.Refs, AllowAttention: spec.AllowAttention, ChineseContext: spec.ChineseContext}, r.cfg.Rules)
@@ -313,7 +319,10 @@ func (r *Runner) writeMCP(dir string, spec RunSpec) error {
 }
 
 // env 按白名单构造子进程的环境（00 §10），不继承 bridge 的其他环境变量。
-func (r *Runner) env() []string {
+func (r *Runner) env(maxOut int) []string {
+	if maxOut == 0 {
+		maxOut = r.cfg.MaxOutputTokens
+	}
 	e := []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "TZ=Asia/Shanghai",
 		"CLAUDE_CODE_OAUTH_TOKEN=" + r.cfg.OAuthToken,
@@ -321,7 +330,7 @@ func (r *Runner) env() []string {
 		"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 		"DISABLE_AUTOUPDATER=1",
-		"CLAUDE_CODE_MAX_OUTPUT_TOKENS=" + strconv.Itoa(r.cfg.MaxOutputTokens),
+		"CLAUDE_CODE_MAX_OUTPUT_TOKENS=" + strconv.Itoa(maxOut),
 	}
 	if r.cfg.HTTPSProxy != "" {
 		e = append(e, "HTTPS_PROXY="+r.cfg.HTTPSProxy, "NO_PROXY="+r.cfg.NoProxy)
@@ -404,7 +413,7 @@ func (r *Runner) runOnce(ctx context.Context, spec RunSpec, dir string, runNo in
 
 	cmd := exec.Command(r.cfg.ClaudeBin, r.args(spec, dir, resume, turns)...)
 	cmd.Dir = r.cfg.WorkDir
-	cmd.Env = r.env()
+	cmd.Env = r.env(spec.MaxOutputTokens)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stderr, _ := os.OpenFile(filepath.Join(dir, fmt.Sprintf("r%d.stderr", runNo)), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if stderr != nil {

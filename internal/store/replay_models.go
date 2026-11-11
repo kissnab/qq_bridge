@@ -115,6 +115,7 @@ type ReplayItem struct {
 	InputTokens  int64  `gorm:"column:input_tokens"`
 	OutputTokens int64  `gorm:"column:output_tokens"`
 	Label        string `gorm:"column:label"`
+	DigestHash   string `gorm:"column:digest_hash"`
 }
 
 func (ReplayItem) TableName() string { return "replay_items" }

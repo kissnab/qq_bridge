@@ -10,6 +10,7 @@ import (
 
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/relations"
+	"github.com/kissnab/claude_bridge/internal/replay"
 	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
@@ -171,7 +172,7 @@ type Replay interface {
 	Delete(ctx context.Context, id string) (string, error)
 	Point(ctx context.Context, id string, seq int, del bool) (string, error)
 	FromChat(ctx context.Context, chat core.ChatKey, from, to time.Time, name string) (string, error)
-	StartRun(ctx context.Context, samples, cands, points []string) (string, error)
+	StartRun(ctx context.Context, samples, cands, points []string, opt replay.RunOptions) (string, error)
 	Runs(ctx context.Context) (string, error)
 	Export(ctx context.Context, rpl string) (string, error)
 	ImportScores(ctx context.Context, rpl, path string) (string, error)
@@ -249,7 +250,7 @@ func (o *Ops) RegisterReplay(rp Replay) {
 	o.Register(&Command{Name: "replay", Usage: "report <回放>|list；本机：run|export|import-scores", Desc: "回放评估", QQ: true, Local: true,
 		Run: func(ctx context.Context, r Request) (string, error) {
 			if len(r.Args) == 0 {
-				return "用法：/replay list、/replay report <回放>；本机还有 run --samples a,b --candidates opus,sonnet[@身份文件] [--points 样例:序号,…]、export <回放>、import-scores <回放> <文件>", nil
+				return "用法：/replay list、/replay report <回放>；本机还有 run --samples a,b --candidates opus,sonnet[@身份文件] [--points 样例:序号,…] [--digest on|off|both] [--backlog on]、export <回放>、import-scores <回放> <文件>", nil
 			}
 			sub, a := r.Args[0], r.Args[1:]
 			switch sub {
@@ -270,7 +271,11 @@ func (o *Ops) RegisterReplay(rp Replay) {
 				for i := 0; i+1 < len(a); i += 2 {
 					flags[strings.TrimPrefix(a[i], "--")] = strings.Split(a[i+1], ",")
 				}
-				return rp.StartRun(ctx, flags["samples"], flags["candidates"], flags["points"])
+				opt := replay.RunOptions{Backlog: len(flags["backlog"]) > 0 && flags["backlog"][0] == "on"}
+				if len(flags["digest"]) > 0 {
+					opt.Digest = flags["digest"][0]
+				}
+				return rp.StartRun(ctx, flags["samples"], flags["candidates"], flags["points"], opt)
 			case "export":
 				if len(a) == 0 {
 					return "用法：replay export <回放>", nil

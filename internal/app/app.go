@@ -18,6 +18,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
+	"github.com/kissnab/claude_bridge/internal/digest"
 	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/ingest"
 	"github.com/kissnab/claude_bridge/internal/media"
@@ -64,6 +65,8 @@ type App struct {
 	Sched   *scheduler.Scheduler
 	Gateway *gateway.Gateway
 	// Relations 是关系网（04 §4.5）
+	// Digest 运行积压概要（04 §4.7）
+	Digest *digest.Service
 	// Media 保存收到的图片（10）
 	Media *media.Service
 	// Replay 是回放评估（11）
@@ -182,6 +185,12 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Runner = brain.NewRunner(rcfg)
 	wcfg := wake.DefaultConfig()
 	wcfg.ModelChat, wcfg.ModelChatLow, wcfg.Slots = cfg.Brain.ModelChat, cfg.Brain.ModelChatLow, cfg.Brain.Slots
+	// 04 §4.7：积压概要。用同一个运行器；自己的配置错误时停用并告警，聊天不受影响
+	a.Digest = digest.New(db, a.Runner, a.Ledger, digest.DefaultConfig(), nil, log)
+	a.Digest.OnDisabled = func(class string) {
+		a.Alerter.Open(context.Background(), "digest_disabled", "digest_disabled", "normal", map[string]any{"reason": class})
+	}
+	a.Builder.SetDigester(a.Digest)
 	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Runner, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Identity: id, Config: wcfg, Log: log})
 	rtcfg := router.DefaultConfig()
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders

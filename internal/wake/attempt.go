@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
@@ -227,25 +228,17 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 			}
 		}
 	}
-	// 第 4 步：组装上下文
-	built, err := o.d.Builder.Build(ctx, ctxbuild.BuildSpec{Att: att.ID, Ses: ses.ID, NewSession: newSes, Chat: w.Chat, Kind: w.Kind,
+	// 第 4a 步：取舍（04 §4.7.2）。只读，不调用模型；需要积压概要时估算中已按上限计入
+	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Att: att.ID, Ses: ses.ID, NewSession: newSes, Chat: w.Chat, Kind: w.Kind,
 		FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers})
 	if err != nil {
-		if errors.Is(err, ctxbuild.ErrOverBudget) {
-			_ = o.brain.ReportFault(ctx, BrainConfigError, "CTX_OVER_BUDGET") // 03 §8：延期，不前移处理位置
-		}
 		o.endAttempt(ctx, att, bat, "", "ctx_error", false, false)
 		return outDefer, string(brain.ErrConfig), 0
 	}
-	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
-		_, err := store.Update[store.Attempt](ctx, tx, map[string]any{"ctx_manifest_id": built.ManifestID}, "att_id = ?", att.ID)
-		return err
-	})
-	att.ManifestID = built.ManifestID
-	// 第 5 步：预留
-	est := built.EstTokens + int64(len(sys)/2) + 500
+	// 第 5 步：主运行预留。在积压概要之前，所以概要不会挤掉主回复的额度
+	est := plan.EstTokens + int64(len(sys)/2) + 500
 	if !newSes {
-		est = ses.ContextTokens + o.d.Ledger.OutCap() + built.EstTokens
+		est = ses.ContextTokens + o.d.Ledger.OutCap() + plan.EstTokens
 	}
 	tracker, err := o.d.Ledger.Begin(ctx, att.ID, k.Scope, est, newSes)
 	if err != nil {
@@ -256,6 +249,52 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		}
 		return outDefer, "budget", time.Minute
 	}
+	// release 结束一次还没启动主运行的尝试：没有用量，结算即释放预留
+	release := func(reason string) {
+		o.endAttempt(ctx, att, bat, "", reason, false, false)
+		_ = tracker.Settle(context.WithoutCancel(ctx), false)
+	}
+	// 第 4b 步：积压概要。它有自己的编号和预留，不改这次尝试的交付状态；失败只是没有概要
+	if plan.NeedDigest {
+		invoked, derr := o.d.Builder.Digest(ctx, plan, string(usage.ScopeDigest))
+		var de *ctxbuild.DigestError
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			release("WAKE_SHUTDOWN")
+			return outDefer, "shutdown", 0
+		case errors.As(derr, &de) && de.Shared != "":
+			// 共享故障（认证、限额、代理）：按已有规则报告大脑状态，不再发一个明知会被拒绝的主请求（04 §4.7.6）
+			release("DIGEST_SHARED_FAULT")
+			_, _, delay := o.reportClass(ctx, de.Shared)
+			return outDefer, string(de.Shared), delay
+		case derr != nil:
+			o.d.Log.Error("积压概要出错，按没有概要继续", "att", att.ID, "err", derr)
+		}
+		if invoked { // 概要实际调用过模型：启动主运行之前再看一次闸门
+			gated := o.fixGate(ctx, att.ID) != nil
+			if p, err := o.d.Ledger.Pro(ctx); err == nil && usage.Tier(p.Utilization) >= 0.9 {
+				gated = true
+			}
+			if gated {
+				release("WAKE_GATED_AFTER_DIGEST")
+				return outDefer, string(brain.ErrGated), 0
+			}
+		}
+	}
+	// 第 4c 步：成文，写清单
+	built, err := o.d.Builder.Compose(ctx, plan)
+	if err != nil {
+		if errors.Is(err, ctxbuild.ErrOverBudget) {
+			_ = o.brain.ReportFault(ctx, BrainConfigError, "CTX_OVER_BUDGET") // 03 §8：延期，不前移处理位置
+		}
+		release("ctx_error")
+		return outDefer, string(brain.ErrConfig), 0
+	}
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		_, err := store.Update[store.Attempt](ctx, tx, map[string]any{"ctx_manifest_id": built.ManifestID}, "att_id = ?", att.ID)
+		return err
+	})
+	att.ManifestID = built.ManifestID
 	// 第 6 步：运行。交付登记在启动子进程之前（03 §5 第 6 步）
 	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 		_, err := store.Update[store.Attempt](ctx, tx, map[string]any{"state": "running"}, "att_id = ?", att.ID)
@@ -316,17 +355,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if class == "shutdown" {
 		return outDefer, "shutdown", 0
 	}
-	out, bstate, delay, retryAt := o.classOutcome(class)
-	if bstate == BrainLimited {
-		if o.d.Ledger != nil {
-			if p, err := o.d.Ledger.Pro(ctx); err == nil {
-				retryAt = p.RetryAt
-			}
-		}
-		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportLimited(ctx, tx, string(class), retryAt) })
-	} else if bstate != "" {
-		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.Report(ctx, tx, bstate, string(class), retryAt) })
-	}
+	out, _, delay := o.reportClass(ctx, class)
 	if class == brain.ErrSessionLost {
 		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 			_, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "lost"}, "ses_id = ?", ses.ID)
@@ -559,12 +588,16 @@ func (o *Orchestrator) abandon(ctx context.Context, w store.Wake, class string, 
 
 // recordRuns 写入每段运行的记录（05 §8.2）。
 func (o *Orchestrator) recordRuns(ctx context.Context, att string, res brain.Result) {
+	RecordRuns(ctx, o.d.DB, att, res)
+}
+
+// RecordRuns 写入每段运行的记录（05 §8.2）。不属于聊天尝试的运行（积压概要）也用它。
+func RecordRuns(ctx context.Context, db *store.DB, att string, res brain.Result) {
 	ctx = context.WithoutCancel(ctx)
-	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+	err := db.Write(ctx, func(tx *store.Tx) error {
 		for _, r := range res.Runs {
 			u, _ := json.Marshal(r.Usage)
-			mb, _ := json.Marshal(r.ModelBase)
-			me, _ := json.Marshal(r.ModelEnd)
+			mb, me := jsonObj(r.ModelBase), jsonObj(r.ModelEnd)
 			rj := r.ResultJSON
 			if rj == nil {
 				rj = json.RawMessage(`{}`)
@@ -577,6 +610,9 @@ func (o *Orchestrator) recordRuns(ctx context.Context, att string, res brain.Res
 		}
 		return nil
 	})
+	if err != nil {
+		slog.Error("写入运行记录失败", "att", att, "err", err)
+	}
 }
 
 // fixGate 是校正运行的条件（03 §5.1）：没有全局暂停；大脑仍是 healthy，或者 limited 并且这次尝试持有探测租约。
@@ -604,3 +640,28 @@ func (o *Orchestrator) Paused(ctx context.Context) bool {
 
 // FixGate 是校正运行的条件，给不经过编排器的调用方（回放）用；它们不持有探测租约，只有 healthy 能通过。
 func (o *Orchestrator) FixGate(ctx context.Context) error { return o.fixGate(ctx, "") }
+
+// reportClass 按错误类别更新大脑状态（03 §8、05 §6.3），返回尝试的结果和延期时长。主运行和积压概要的共享故障都走这里。
+func (o *Orchestrator) reportClass(ctx context.Context, class brain.ErrorClass) (outcome, string, time.Duration) {
+	out, bstate, delay, retryAt := o.classOutcome(class)
+	if bstate == BrainLimited {
+		if o.d.Ledger != nil {
+			if p, err := o.d.Ledger.Pro(ctx); err == nil {
+				retryAt = p.RetryAt
+			}
+		}
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportLimited(ctx, tx, string(class), retryAt) })
+	} else if bstate != "" {
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.Report(ctx, tx, bstate, string(class), retryAt) })
+	}
+	return out, bstate, delay
+}
+
+// jsonObj 序列化为 JSON 对象；空值写成 {}（列不允许为空）。
+func jsonObj(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" {
+		return json.RawMessage(`{}`)
+	}
+	return b
+}

@@ -22,7 +22,7 @@ func runOnePoint(t *testing.T, f *fx, id string) string {
 	if _, err := f.s.Point(f.ctx, id, 15, false); err != nil {
 		t.Fatal(err)
 	}
-	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"sonnet"}, nil)
+	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"sonnet"}, nil, RunOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

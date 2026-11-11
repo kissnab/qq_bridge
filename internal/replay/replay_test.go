@@ -44,12 +44,18 @@ type fakeBrain struct {
 	mu      sync.Mutex
 	specs   []brain.RunSpec
 	cfgDirs []string
+	raw     int
+	rawText string
 	results []brain.Result
 }
 
 func (f *fakeBrain) Run(_ context.Context, spec brain.RunSpec) brain.Result {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if spec.Raw { // 积压概要的运行
+		f.raw++
+		return brain.Result{OK: true, Text: f.rawText, Runs: []brain.RunRecord{{Delivered: true, ResultJSON: []byte(`{}`)}}}
+	}
 	f.specs = append(f.specs, spec)
 	r := brain.Result{OK: true, Reply: brain.ChatReply{Messages: []brain.ReplyMessage{{Text: "我也觉得"}}}}
 	if len(f.results) > 0 {
@@ -71,8 +77,15 @@ type fx struct {
 	dir string
 }
 
-func setup(t *testing.T) *fx {
+func setup(t *testing.T) *fx { return setupLimit(t, 0) }
+
+// setupLimit 可以指定“回放”额度范围的上限；0 表示用初始值。
+func setupLimit(t *testing.T, replayLimit int64) *fx {
 	ctx := context.Background()
+	ucfg := usage.DefaultConfig()
+	if replayLimit > 0 {
+		ucfg.Limits[usage.ScopeReplay] = replayLimit
+	}
 	dir := t.TempDir()
 	db, err := store.Open(ctx, filepath.Join(dir, "agent.db"))
 	if err != nil {
@@ -85,10 +98,12 @@ func setup(t *testing.T) *fx {
 	f := &fx{t: t, ctx: ctx, db: db, ch: &fakeCh{forwards: map[string][]map[string]any{}}, br: &fakeBrain{}, dir: dir}
 	f.s = New(db, f.ch, dir, DefaultConfig(), nil, nil)
 	f.s.SetRuntime(Runtime{Identity: core.Identity{SelfQQ: self, MaintainerQQ: maint}, IdentityPath: filepath.Join(dir, "identity", "base.md"),
-		Ledger: usage.New(db, usage.DefaultConfig(), nil, nil), Ctx: ctxbuild.DefaultConfig(), GateEvery: time.Millisecond,
+		Ledger: usage.New(db, ucfg, nil, nil), Ctx: ctxbuild.DefaultConfig(), GateEvery: time.Millisecond,
 		Runner: func(configDir, _, _, _ string, _ time.Duration) Brain {
 			f.br.mu.Lock()
-			f.br.cfgDirs = append(f.br.cfgDirs, configDir)
+			if !strings.HasSuffix(configDir, "_digest") {
+				f.br.cfgDirs = append(f.br.cfgDirs, configDir)
+			}
 			f.br.mu.Unlock()
 			return f.br
 		}})
@@ -188,7 +203,7 @@ func TestAnonymize(t *testing.T) {
 func TestRunRefused(t *testing.T) {
 	f := setup(t)
 	id := f.importForward([]map[string]any{node("甲", 1, "在吗？"), node("乙", 2, "在")})
-	if _, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus"}, nil); err == nil || !strings.Contains(err.Error(), "还没有确认") {
+	if _, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus"}, nil, RunOptions{}); err == nil || !strings.Contains(err.Error(), "还没有确认") {
 		t.Fatal(err)
 	}
 	if n, _ := store.Count[store.Decision](f.ctx, f.db, "reason_code = ?", "REPLAY_NOT_APPROVED"); n != 1 {
@@ -199,7 +214,7 @@ func TestRunRefused(t *testing.T) {
 		_, err := store.Update[store.SampleMessage](f.ctx, tx, map[string]any{"segments_json": `[{"type":"text","data":{"text":"改过"}}]`}, "smp_id = ? AND seq = 1", id)
 		return err
 	})
-	if _, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus"}, nil); err == nil || !strings.Contains(err.Error(), "REPLAY_STATE_MISMATCH") {
+	if _, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus"}, nil, RunOptions{}); err == nil || !strings.Contains(err.Error(), "REPLAY_STATE_MISMATCH") {
 		t.Fatal(err)
 	}
 }
@@ -233,7 +248,7 @@ func TestRun(t *testing.T) {
 	f.s.Point(f.ctx, id, 15, false)
 	beforeMsgs, _ := store.Count[store.Message](f.ctx, f.db, "")
 	actionsBefore := len(f.ch.actions)
-	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus", "opus@base-v2.md"}, nil)
+	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus", "opus@base-v2.md"}, nil, RunOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +305,7 @@ func TestRunFailures(t *testing.T) {
 	f.s.Point(f.ctx, id, 38, false)
 	fixed := brain.Result{OK: true, Reply: brain.ChatReply{Silent: true}, Runs: []brain.RunRecord{{InvalidRule: "R1", Delivered: true, ResultJSON: []byte(`{}`)}, {Delivered: true, ResultJSON: []byte(`{}`)}}}
 	f.br.results = []brain.Result{{ErrorClass: brain.ErrTimeout}, fixed, {ErrorClass: brain.ErrAuth}, {OK: true}}
-	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"sonnet"}, nil)
+	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"sonnet"}, nil, RunOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +328,7 @@ func TestRunFailures(t *testing.T) {
 func TestBlindReview(t *testing.T) {
 	f := setup(t)
 	id := f.approved(30)
-	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus", "sonnet"}, nil)
+	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus", "sonnet"}, nil, RunOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,5 +384,85 @@ func TestDelete(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.dir, "samples", "smp_other")); err != nil {
 		t.Fatal("other sample dir removed")
+	}
+}
+
+// AC-04-59、04 §4.7.8：--backlog 让截止前的消息都算本次范围，积压超过门槛；--digest both 时每个候选各跑两次。
+// 概要只生成一次，带概要的候选用同一份；不带的没有；用量都在回放范围
+func TestRunDigest(t *testing.T) {
+	f := setupLimit(t, 2_000_000)
+	rpl, its := runBacklog(t, f)
+	_ = rpl
+	if len(its) != 4 || f.br.raw != 1 {
+		t.Fatalf("items %d, digest runs %d", len(its), f.br.raw)
+	}
+	hashes := map[string]string{}
+	for _, it := range its {
+		if it.State != "done" {
+			t.Fatalf("%+v", it)
+		}
+		hashes[it.Candidate] = it.DigestHash
+	}
+	if hashes["opus"] == "" || hashes["opus"] != hashes["sonnet"] || hashes["opus-nodigest"] != "" || hashes["sonnet-nodigest"] != "" {
+		t.Fatalf("%v", hashes)
+	}
+	with, without := 0, 0
+	for _, sp := range f.br.specs {
+		if strings.Contains(string(sp.Prompt), "<digest ") && strings.Contains(string(sp.Prompt), "没有结论") {
+			with++
+		} else if strings.Contains(string(sp.Prompt), "省略了") {
+			without++
+		}
+	}
+	if with != 2 || without != 2 {
+		t.Fatalf("with %d without %d", with, without)
+	}
+	if n, _ := store.Count[store.Reservation](f.ctx, f.db, "scope <> ? OR state = ?", "replay", "open"); n != 0 {
+		t.Fatal("non-replay or open reservation")
+	}
+}
+
+// runBacklog 导入 120 条的样例，在最后一条设判断点，用 --digest both --backlog 跑两个候选。
+func runBacklog(t *testing.T, f *fx) (string, []store.ReplayItem) {
+	t.Helper()
+	f.br.rawText = "大家在聊普通消息，人1提了几个问题，没有结论。"
+	var nodes []map[string]any
+	for i := 1; i <= 120; i++ {
+		nodes = append(nodes, node(fmt.Sprint("人", i%4), int64(1000+i*60), fmt.Sprint("这是第", i, "条比较长的普通消息，用来把新消息的预算占满，让较早的被省略掉。", strings.Repeat("内容", 40))))
+	}
+	id := f.importForward(nodes)
+	f.s.Approve(f.ctx, id)
+	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
+		_, err := store.Delete[store.SamplePoint](f.ctx, tx, "smp_id = ?", id)
+		return err
+	})
+	f.s.Point(f.ctx, id, 120, false)
+	out, err := f.s.StartRun(f.ctx, []string{id}, []string{"opus", "sonnet"}, nil, RunOptions{Digest: "both", Backlog: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.Wait()
+	rpl := out[len("回放 "):strings.Index(out, "：")]
+	its, _ := store.List[store.ReplayItem](f.ctx, f.db, "candidate", 0, "rpl_id = ?", rpl)
+	return rpl, its
+}
+
+// AC-04-56 的回放分支（04 §4.7.8）：回放额度够所有候选的主运行、不够再加概要：
+// 候选都运行，统一不带概要，不出现一个有一个没有
+func TestRunDigestBudgetProtectsCandidates(t *testing.T) {
+	f := setup(t) // 初始的回放额度正好只够四个候选的主运行预留
+	_, its := runBacklog(t, f)
+	if len(its) != 4 || f.br.raw != 0 {
+		t.Fatalf("items %d, digest runs %d", len(its), f.br.raw)
+	}
+	for _, it := range its {
+		if it.State != "done" || it.DigestHash != "" {
+			t.Fatalf("%+v", it)
+		}
+	}
+	for _, sp := range f.br.specs {
+		if strings.Contains(string(sp.Prompt), "<digest ") {
+			t.Fatal("digest present")
+		}
 	}
 }

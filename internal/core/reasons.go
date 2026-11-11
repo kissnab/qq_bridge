@@ -175,6 +175,15 @@ func init() {
 		"CTX_OVER_BUDGET", "组装后仍超过总上限",
 		"CTX_NO_IDENTITY", "基础身份文件不存在",
 		"CTX_PEOPLE_BUDGET", "关系网条目放不下 <people> 的剩余空间",
+		"CTX_DIGEST_NEW", "生成了新的积压概要",
+		"CTX_DIGEST_REUSED", "复用了缓存的积压概要",
+		"CTX_DIGEST_TIMEOUT", "积压概要超时，没有概要",
+		"CTX_DIGEST_FAILED", "积压概要运行失败，没有概要",
+		"CTX_DIGEST_EMPTY", "积压概要的输出为空或过短，没有概要",
+		"CTX_DIGEST_BUDGET", "积压概要的额度不足，没有概要",
+		"CTX_DIGEST_PRO_BRAKE", "Pro 使用率较高，不生成积压概要",
+		"CTX_DIGEST_DISABLED", "积压概要已停用",
+		"CTX_DIGEST_SKIPPED", "这次没有执行积压概要",
 	)
 	// 02 §9
 	reg("02",

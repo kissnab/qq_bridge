@@ -17,6 +17,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
+	"github.com/kissnab/claude_bridge/internal/digest"
 	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/relations"
 	"github.com/kissnab/claude_bridge/internal/store"
@@ -65,6 +66,13 @@ type Candidate struct {
 	Name     string
 	Model    string
 	Identity string // 基础身份文件；为空时用运行开始时的快照
+	NoDigest bool   // 不带积压概要（04 §4.7.8 的有无比较）
+}
+
+// RunOptions 是一次回放的选项（04 §4.7.8）。
+type RunOptions struct {
+	Digest  string // on（默认）、off、both：both 时每个候选各跑两次，不带概要的候选名加 -nodigest
+	Backlog bool   // 把截止位置之前的全部样例消息作为本次范围（模拟她一直没看），用来测积压
 }
 
 var modelAlias = map[string]string{"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
@@ -98,7 +106,7 @@ type point struct {
 }
 
 // Start 开始一次回放运行（bridge ctl replay run）。样例必须已确认，内容和确认时相同；在后台按判断点依次执行，返回运行编号。
-func (s *Service) StartRun(ctx context.Context, samples []string, cands []string, only []string) (string, error) {
+func (s *Service) StartRun(ctx context.Context, samples []string, cands []string, only []string, opt RunOptions) (string, error) {
 	if s.run.Runner == nil || s.run.Ledger == nil {
 		return "", errors.New("回放的运行环境没有设置")
 	}
@@ -108,7 +116,19 @@ func (s *Service) StartRun(ctx context.Context, samples []string, cands []string
 		if err != nil {
 			return "", err
 		}
-		cs = append(cs, cd)
+		switch opt.Digest {
+		case "", "on":
+			cs = append(cs, cd)
+		case "off":
+			cd.NoDigest = true
+			cs = append(cs, cd)
+		case "both":
+			nd := cd
+			nd.Name, nd.NoDigest = cd.Name+"-nodigest", true
+			cs = append(cs, cd, nd)
+		default:
+			return "", errors.New("--digest 只能是 on、off 或 both")
+		}
 	}
 	if len(cs) == 0 {
 		return "", errors.New("至少要一个候选")
@@ -193,7 +213,7 @@ func (s *Service) StartRun(ctx context.Context, samples []string, cands []string
 	s.runs.Add(1)
 	go func() {
 		defer s.runs.Done()
-		s.execute(ctx, rpl, dir, pts, cs)
+		s.execute(ctx, rpl, dir, pts, cs, opt)
 	}()
 	return fmt.Sprintf("回放 %s：%d 个判断点 × %d 个候选，在后台依次执行。完成后用 replay export / report 查看", rpl, len(pts), len(cs)), nil
 }
@@ -226,46 +246,118 @@ var infraClasses = map[brain.ErrorClass]bool{brain.ErrGated: true, brain.ErrProx
 
 const infraRetries = 3
 
-func (s *Service) execute(ctx context.Context, rpl, dir string, pts []point, cs []Candidate) {
+func (s *Service) execute(ctx context.Context, rpl, dir string, pts []point, cs []Candidate, opt RunOptions) {
 	for _, p := range pts {
-		base := ""
-		for _, c := range cs {
-			it, stop := s.runPoint(ctx, rpl, dir, p, c, &base)
-			if stop != "" {
-				// 停止或基础设施持续阻断：这个判断点保持 pending，不算候选的失败（11 §5.3，评审 C-10）；需要时重新运行
-				s.setRun(ctx, rpl, "interrupted", stop)
-				return
-			}
-			s.saveItem(ctx, rpl, p, c, it)
-			s.setRun(ctx, rpl, "running", "")
+		items, stop := s.runPoint(ctx, rpl, dir, p, cs, opt)
+		if stop != "" {
+			// 停止或基础设施持续阻断：没完成的候选保持 pending，不算候选的失败（11 §5.3，评审 C-10）；需要时重新运行
+			s.setRun(ctx, rpl, "interrupted", stop)
+			return
 		}
+		for i, it := range items {
+			s.saveItem(ctx, rpl, p, cs[i], it)
+		}
+		s.setRun(ctx, rpl, "running", "")
 	}
 	s.setRun(ctx, rpl, "done", "")
 }
 
-// runPoint 运行一个判断点上的一个候选，包括基础设施阻断后的重试。stop 不为空表示整个回放应该停下（原因写给维护者）。
-func (s *Service) runPoint(ctx context.Context, rpl, dir string, p point, c Candidate, base *string) (store.ReplayItem, string) {
+// pointState 是一个判断点跨重试保留的东西：已经完成的候选不重跑，概要定下来之后不再变。
+type pointState struct {
+	done        map[string]store.ReplayItem
+	base        string
+	seed        *store.ChatDigest // 这个判断点固定的概要；nil 并且 digestTried 表示统一不带
+	digestTried bool
+}
+
+// runPoint 运行一个判断点上的所有候选，包括基础设施阻断后的重试。stop 不为空表示整个回放应该停下（原因写给维护者）。
+func (s *Service) runPoint(ctx context.Context, rpl, dir string, p point, cs []Candidate, opt RunOptions) ([]store.ReplayItem, string) {
+	st := &pointState{done: map[string]store.ReplayItem{}}
 	for try := 0; ; try++ {
 		if !s.waitGate(ctx, rpl) {
-			return store.ReplayItem{}, "shutdown"
+			return nil, "shutdown"
 		}
-		it, infra := s.one(ctx, rpl, dir, p, c, base)
+		infra := s.pointOnce(ctx, rpl, dir, p, cs, opt, st)
 		if infra == "" {
-			return it, ""
+			items := make([]store.ReplayItem, len(cs))
+			for i, c := range cs {
+				items[i] = st.done[c.Name]
+			}
+			return items, ""
 		}
 		if ctx.Err() != nil {
-			return it, "shutdown"
+			return nil, "shutdown"
 		}
 		if try >= infraRetries {
-			return it, infra + "（重试 " + strconv.Itoa(infraRetries) + " 次仍不行）"
+			return nil, infra + "（重试 " + strconv.Itoa(infraRetries) + " 次仍不行）"
 		}
 		s.setRun(ctx, rpl, "paused", infra)
 		select {
 		case <-ctx.Done():
-			return it, "shutdown"
+			return nil, "shutdown"
 		case <-time.After(s.run.GateEvery * 10):
 		}
 	}
+}
+
+// pointOnce 走一遍判断点（04 §4.7.8）：先为所有还没完成的候选建空间、取舍并取得主运行预留，
+// 再用剩余额度定下这个判断点的概要（生成一次，其他候选用同一份；生成不了就统一不带），最后逐个运行。
+// 返回不为空表示基础设施阻断，稍后重试；已经完成的候选留在 st.done 中。
+func (s *Service) pointOnce(ctx context.Context, rpl, dir string, p point, cs []Candidate, opt RunOptions, st *pointState) string {
+	var prs []*prepared
+	defer func() {
+		for _, pr := range prs {
+			pr.release(ctx)
+		}
+	}()
+	for _, c := range cs {
+		if _, ok := st.done[c.Name]; ok {
+			continue
+		}
+		pr, infra := s.prepare(ctx, rpl, dir, p, c, opt, st)
+		if pr != nil {
+			prs = append(prs, pr)
+		}
+		if infra != "" {
+			return infra
+		}
+	}
+	for _, pr := range prs {
+		if pr.final || pr.c.NoDigest || !pr.plan.NeedDigest {
+			continue
+		}
+		if st.seed != nil {
+			if err := pr.b.SeedDigest(ctx, *st.seed); err != nil {
+				return "回放空间写入失败"
+			}
+		} else if st.digestTried {
+			continue // 这个判断点已经定下不带概要
+		}
+		_, err := pr.b.Digest(ctx, pr.plan, string(usage.ScopeReplay))
+		var de *ctxbuild.DigestError
+		if errors.As(err, &de) && de.Shared != "" {
+			return "基础设施：" + string(de.Shared)
+		}
+		if ctx.Err() != nil {
+			return "shutdown"
+		}
+		st.digestTried = true
+		if st.seed == nil {
+			st.seed = pr.plan.DigestRow()
+		}
+	}
+	for _, pr := range prs {
+		if pr.final {
+			st.done[pr.c.Name] = pr.it
+			continue
+		}
+		it, infra := s.finish(ctx, dir, pr)
+		if infra != "" {
+			return infra
+		}
+		st.done[pr.c.Name] = it
+	}
+	return ""
 }
 
 // saveItem 记下一个判断点上一个候选的结果。
@@ -437,59 +529,112 @@ type fixedClock struct{ t time.Time }
 func (c fixedClock) Now() time.Time { return c.t }
 
 // one 运行一个判断点上的一个候选。返回结果；infra 不为空表示基础设施阻断（不算失败，稍后重跑）。
-func (s *Service) one(ctx context.Context, rpl, dir string, p point, c Candidate, base *string) (store.ReplayItem, string) {
-	it := store.ReplayItem{RplID: rpl, SmpID: p.smp.ID, Seq: p.seq, Candidate: c.Name, State: "failed"}
-	cdir := filepath.Join(dir, fmt.Sprintf("%s-%d", p.smp.ID, p.seq), safeName(c.Name))
-	sp, h, err := s.build(ctx, cdir, p)
+// prepared 是一个候选在一个判断点上准备好的状态：空间、取舍和主运行的预留。
+type prepared struct {
+	c       Candidate
+	it      store.ReplayItem
+	final   bool // 准备阶段就有了结论（空间建不起来、基线不一致、组装出错）
+	cdir    string
+	sp      *space
+	b       *ctxbuild.Builder
+	plan    *ctxbuild.Plan
+	sys     []byte
+	tracker *usage.Tracker
+	settled bool
+}
+
+// release 关闭空间；预留还没结算（主运行没有启动）时结算以释放。
+func (pr *prepared) release(ctx context.Context) {
+	if pr.tracker != nil && !pr.settled {
+		_ = pr.tracker.Settle(context.WithoutCancel(ctx), false)
+		pr.settled = true
+	}
+	if pr.sp != nil {
+		pr.sp.db.Close()
+		pr.sp = nil
+	}
+}
+
+// prepare 建回放空间、取舍、取得主运行预留。infra 不为空表示基础设施阻断。
+func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candidate, opt RunOptions, st *pointState) (*prepared, string) {
+	pr := &prepared{c: c, it: store.ReplayItem{RplID: rpl, SmpID: p.smp.ID, Seq: p.seq, Candidate: c.Name, State: "failed"}}
+	pr.cdir = filepath.Join(dir, fmt.Sprintf("%s-%d", p.smp.ID, p.seq), safeName(c.Name))
+	sp, h, err := s.build(ctx, pr.cdir, p)
 	if err != nil {
 		s.log.Error("建立回放空间失败", "rpl", rpl, "err", err)
-		it.ErrorClass = "space"
-		return it, ""
+		pr.it.ErrorClass, pr.final = "space", true
+		return pr, ""
 	}
-	defer sp.db.Close()
-	it.BaseHash = h
-	if *base == "" {
-		*base = h
-	} else if *base != h { // 同一判断点的候选初始状态必须相同（AC-11-07）
-		it.State = "mismatch"
-		return it, ""
+	pr.sp = sp
+	pr.it.BaseHash = h
+	if st.base == "" {
+		st.base = h
+	} else if st.base != h { // 同一判断点的候选初始状态必须相同（AC-11-07）
+		pr.it.State, pr.final = "mismatch", true
+		return pr, ""
 	}
 	ccfg := s.run.Ctx
 	ccfg.IdentityPath = c.Identity
-	b := ctxbuild.New(sp.db, ccfg, spaceIdentity, fixedClock{sp.at.Add(time.Minute)})
-	b.SetRelations(relations.New(filepath.Join(cdir, "relations"), nil, nil))
-	sys, _, parts, err := b.System()
-	if err != nil {
-		it.ErrorClass = "config"
-		return it, "身份文件不可用"
+	pr.b = ctxbuild.New(sp.db, ccfg, spaceIdentity, fixedClock{sp.at.Add(time.Minute)})
+	pr.b.SetRelations(relations.New(filepath.Join(pr.cdir, "relations"), nil, nil))
+	if !c.NoDigest {
+		// 概要用自己的 Claude 配置目录；运行记录写在回放空间里，用量只在“回放”范围
+		dr := s.run.Runner(filepath.Join(dir, "claude", "_digest"), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), "", 0)
+		pr.b.SetDigester(digest.New(sp.db, dr, s.run.Ledger, digest.DefaultConfig(), nil, s.log))
 	}
+	sys, _, parts, err := pr.b.System()
+	if err != nil {
+		pr.it.ErrorClass = "config"
+		return pr, "身份文件不可用"
+	}
+	pr.sys = sys
 	ph, _ := json.Marshal(map[string]any{"model": c.Model, "parts": parts})
 	ch := sha256.Sum256(ph)
-	it.CandHash = hex.EncodeToString(ch[:])
-	att := core.NewID("att")
-	it.AttID = att
-	ses := "ses_replay"
+	pr.it.CandHash = hex.EncodeToString(ch[:])
+	pr.it.AttID = core.NewID("att")
 	var trig []int64
 	if p.kind == "mention" {
 		trig = []int64{sp.cut}
 	}
-	built, err := b.Build(ctx, ctxbuild.BuildSpec{Att: att, Ses: ses, NewSession: true, Chat: spaceChat, Kind: replayKind,
-		FromSeq: max(0, sp.cut-int64(s.cfg.NewMessages)), ToSeq: sp.cut, Triggers: trig})
+	from := max(0, sp.cut-int64(s.cfg.NewMessages))
+	if opt.Backlog {
+		from = 0
+	}
+	pr.plan, err = pr.b.Plan(ctx, ctxbuild.BuildSpec{Att: pr.it.AttID, Ses: "ses_replay", NewSession: true, Chat: spaceChat, Kind: replayKind,
+		FromSeq: from, ToSeq: sp.cut, Triggers: trig})
+	if err != nil {
+		pr.it.ErrorClass, pr.final = "ctx", true
+		return pr, ""
+	}
+	// 用量：正式账本的受限接口，只在“回放”额度范围内（00 §9.1）。在概要之前预留
+	pr.tracker, err = s.run.Ledger.Begin(ctx, pr.it.AttID, usage.ScopeReplay, pr.plan.EstTokens+int64(len(sys)/2)+500, true)
+	if err != nil {
+		pr.tracker = nil
+		return pr, "回放额度不足"
+	}
+	return pr, ""
+}
+
+// finish 成文并运行一个准备好的候选。返回结果；infra 不为空表示基础设施阻断（不算失败，稍后重跑）。
+func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.ReplayItem, string) {
+	it, c, sp, b, tracker := pr.it, pr.c, pr.sp, pr.b, pr.tracker
+	att, ses := it.AttID, "ses_replay"
+	built, err := b.Compose(ctx, pr.plan)
 	if err != nil {
 		it.ErrorClass = "ctx"
 		return it, ""
 	}
-	// 用量：正式账本的受限接口，只在“回放”额度范围内（00 §9.1）
-	tracker, err := s.run.Ledger.Begin(ctx, att, usage.ScopeReplay, built.EstTokens+int64(len(sys)/2)+500, true)
-	if err != nil {
-		return it, "回放额度不足"
+	if row := pr.plan.DigestRow(); row != nil && strings.Contains(string(built.Prompt), "<digest ") {
+		dh := sha256.Sum256([]byte(row.Text))
+		it.DigestHash = hex.EncodeToString(dh[:])
+		bh := sha256.Sum256([]byte(it.BaseHash + it.DigestHash)) // 概要是共同基线的一部分（11 §5.2）
+		it.BaseHash = hex.EncodeToString(bh[:])
 	}
 	// 工具：回放空间自己的网关，只有 history_search，查的是回放空间（截止位置之后的消息不存在）
 	gw := gateway.New(sp.db, nil, s.log)
 	gw.Register(history.Provider{S: b, Kinds: []string{replayKind}})
 	ln, url, err := gw.Listen("127.0.0.1:0")
 	if err != nil {
-		_ = tracker.Settle(context.WithoutCancel(ctx), false)
 		return it, "网关无法监听"
 	}
 	gctx, stop := context.WithCancel(ctx)
@@ -498,8 +643,8 @@ func (s *Service) one(ctx context.Context, rpl, dir string, p point, c Candidate
 	tok, tools := gw.Open(gateway.OpenSpec{Att: att, Wak: "replay", Ses: ses, Manifest: built.ManifestID, Chat: spaceChat, Kind: replayKind,
 		Allowed: []string{"history_search"}, MaxCalls: 4, Usage: tracker})
 	defer gw.Close(att)
-	runner := s.run.Runner(filepath.Join(dir, "claude", safeName(c.Name)), filepath.Join(cdir, "wakes"), filepath.Join(cdir, "ws"), url, gw.MaxTimeout())
-	res := runner.Run(ctx, brain.RunSpec{Wak: "replay", Att: att, Model: c.Model, SystemPrompt: sys, Prompt: built.Prompt,
+	runner := s.run.Runner(filepath.Join(dir, "claude", safeName(c.Name)), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), url, gw.MaxTimeout())
+	res := runner.Run(ctx, brain.RunSpec{Wak: "replay", Att: att, Model: c.Model, SystemPrompt: pr.sys, Prompt: built.Prompt,
 		Deadline: time.Now().Add(120 * time.Second), MaxTurns: 8, Tools: tools, Token: tok, Refs: b.NewResolver(ctx, att, ses, spaceChat, built.ManifestID),
 		ChineseContext: built.Chinese, Usage: tracker, BeforeFix: s.run.FixGate})
 	for _, r := range res.Runs {
@@ -508,6 +653,7 @@ func (s *Service) one(ctx context.Context, rpl, dir string, p point, c Candidate
 		it.OutputTokens += u.Output
 	}
 	_ = tracker.Settle(context.WithoutCancel(ctx), res.UsageUnknown())
+	pr.settled = true
 	if len(res.Runs) > 0 && res.Runs[0].InvalidRule != "" {
 		it.MainInvalid = true
 	}

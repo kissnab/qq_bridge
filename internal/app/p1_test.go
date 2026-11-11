@@ -422,3 +422,44 @@ func TestP1SaveImage(t *testing.T) {
 		t.Fatalf("med_id %v files %v", medID, files)
 	}
 }
+
+// 积压概要端到端（04 §4.7）：积压很多消息后来了一条新消息。先用 haiku 跑一次概要（输出上限 800、不保留会话），
+// 再跑正式回复（4,000），概要出现在正式回复的提示词中；两次运行各自结算
+func TestP1Digest(t *testing.T) {
+	e := startP1(t, reply("前面一直在聊周末去哪里爬山的事情，有人提议去香山，还没有人回应。"), reply("来了"))
+	chat := core.PrivateChat(maintQQ)
+	_ = e.a.DB.Write(e.ctx, func(tx *store.Tx) error {
+		for i := 0; i < 120; i++ {
+			text := fmt.Sprintf("第%d条积压的消息，内容比较长，用来把新消息的预算占满。%s", i, strings.Repeat("补充", 30))
+			if _, _, err := tx.InsertMessage(e.ctx, store.Message{Chat: chat, PlatformID: fmt.Sprint("old", i), Sender: core.QQPerson(maintQQ), SenderName: "维护者", Origin: "realtime",
+				Kind: core.KindChat, Segments: []core.Segment{{Type: "text", Data: map[string]any{"text": text}}}, Text: text,
+				PlatformTime: time.Now().Add(-time.Hour), ReceivedAt: time.Now().Add(-time.Hour)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("在吗")))
+	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 1 })
+	read := func(name string) string { b, _ := os.ReadFile(filepath.Join(e.state, name)); return string(b) }
+	if a := read("0.args"); !strings.Contains(a, "claude-haiku-5-5") || !strings.Contains(a, "--no-session-persistence") || strings.Contains(a, "--mcp-config") {
+		t.Fatalf("digest args: %s", a)
+	}
+	if read("0.maxout") != "800" || read("1.maxout") != "4000" {
+		t.Fatalf("maxout %q %q", read("0.maxout"), read("1.maxout"))
+	}
+	if in := read("0.stdin"); !strings.Contains(in, "维护者：第0条积压的消息") || strings.Contains(in, "<msg") {
+		t.Fatalf("digest input: %s", in[:min(len(in), 300)])
+	}
+	if p := read("1.stdin"); !strings.Contains(p, "<digest ") || !strings.Contains(p, "有人提议去香山") || !strings.Contains(p, "在吗") {
+		t.Fatalf("main prompt: %s", p[:min(len(p), 800)])
+	}
+	rs, _ := store.List[store.Reservation](e.ctx, e.a.DB, "created_at", 0, "")
+	if len(rs) != 2 || rs[0].Scope != "private" || rs[1].Scope != "digest" || rs[1].OutCap != 800 || !strings.HasPrefix(rs[1].AttID, "dig_") {
+		t.Fatalf("reservations %+v", rs)
+	}
+	e.waitLong(func() bool { n, _ := store.Count[store.Reservation](e.ctx, e.a.DB, "state = ?", "open"); return n == 0 })
+	if n, _ := store.Count[store.ChatDigest](e.ctx, e.a.DB, "chat = ?", string(chat)); n != 1 {
+		t.Fatal("digest not cached")
+	}
+}

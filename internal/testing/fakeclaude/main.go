@@ -4,7 +4,7 @@
 // 环境变量：
 //
 //	FAKE_CLAUDE_SCRIPT  脚本文件（JSON），runs 按调用顺序依次使用
-//	FAKE_CLAUDE_STATE   状态目录：调用计数，以及每次调用的参数（N.args）和 stdin（N.stdin）
+//	FAKE_CLAUDE_STATE   状态目录：调用计数，以及每次调用的参数（N.args）、stdin（N.stdin）和输出上限（N.maxout）
 //
 // 带 --mcp-config 并且脚本没有指定 tools 时，真的连接网关：工具列表来自网关，calls 中的工具调用真的发出，
 // 工具列表写到 N.tools，结果写到 N.toolK。
@@ -170,6 +170,7 @@ func main() {
 		env = append(env, k)
 	}
 	_ = os.WriteFile(filepath.Join(state, fmt.Sprintf("%d.env", n)), []byte(strings.Join(env, "\n")), 0o600)
+	_ = os.WriteFile(filepath.Join(state, fmt.Sprintf("%d.maxout", n)), []byte(os.Getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS")), 0o600)
 	stdin, _ := io.ReadAll(os.Stdin)
 	_ = os.WriteFile(filepath.Join(state, fmt.Sprintf("%d.stdin", n)), stdin, 0o600)
 	if n >= len(sc.Runs) {

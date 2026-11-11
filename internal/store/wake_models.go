@@ -307,3 +307,23 @@ type RelationSnapshot struct {
 }
 
 func (RelationSnapshot) TableName() string { return "relation_snapshots" }
+
+// ChatDigest 是一份积压概要（04 §9.9）。
+type ChatDigest struct {
+	ID           string          `gorm:"column:dig_id;primaryKey"`
+	Chat         core.ChatKey    `gorm:"column:chat"`
+	Fingerprint  string          `gorm:"column:fingerprint"`
+	InputHash    string          `gorm:"column:input_hash"`
+	Sources      json.RawMessage `gorm:"column:sources_json"`
+	OmittedTotal int             `gorm:"column:omitted_total"`
+	Covered      int             `gorm:"column:covered"`
+	FromTime     time.Time       `gorm:"column:from_time;serializer:millis"`
+	ToTime       time.Time       `gorm:"column:to_time;serializer:millis"`
+	RuleVer      string          `gorm:"column:rule_ver"`
+	Model        string          `gorm:"column:model"`
+	Text         string          `gorm:"column:text"`
+	ForAttID     string          `gorm:"column:for_att_id"`
+	CreatedAt    time.Time       `gorm:"column:created_at;serializer:millis"`
+}
+
+func (ChatDigest) TableName() string { return "chat_digests" }
