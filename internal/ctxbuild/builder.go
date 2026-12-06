@@ -118,14 +118,16 @@ func (b *Builder) System() ([]byte, string, map[string]string, error) {
 
 // BuildSpec 是一次组装的输入（04 §2）。
 type BuildSpec struct {
-	Att        string
-	Ses        string
-	NewSession bool
-	Chat       core.ChatKey
-	Kind       string
-	FromSeq    int64 // 处理位置（不含）
-	ToSeq      int64 // 范围末尾（含）
-	Triggers   []int64
+	Att            string
+	Ses            string
+	NewSession     bool
+	Chat           core.ChatKey
+	Kind           string
+	Provider       string // 概要使用的驱动；为空时按 claude
+	DigestModel    string // 概要使用的模型；为空时用 Config.DigestModel
+	FromSeq        int64  // 处理位置（不含）
+	ToSeq          int64  // 范围末尾（含）
+	Triggers       []int64
 }
 
 // BuildResult 是组装的结果。

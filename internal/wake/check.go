@@ -15,7 +15,6 @@ import (
 // 认证检查（05 §6.4）[初始值]。
 const (
 	CheckPerDay   = 10
-	checkModel    = "claude-haiku-5-5"
 	checkTimeout  = 60 * time.Second
 	checkPrompt   = "只回复 OK"
 	checkSystem   = "这是一次连通检查。"
@@ -29,11 +28,14 @@ func (e CheckRefused) Error() string { return e.Msg }
 
 // CheckStart 是准入的结果：Run 执行检查并收尾。
 type CheckStart struct {
-	o       *Orchestrator
-	att     string
-	ver     int64
-	from    string
-	tracker *usage.Tracker
+	o        *Orchestrator
+	att      string
+	provider string
+	gen      int64
+	model    string
+	ver      int64
+	from     string
+	tracker  *usage.Tracker
 }
 
 // StartCheck 是 /check 的准入（05 §6.4）：四个条件在同一个写事务中检查并生效，任何一项不满足整个事务回滚。
@@ -44,19 +46,25 @@ func (o *Orchestrator) StartCheck(ctx context.Context) (*CheckStart, error) {
 	}
 	c := &CheckStart{o: o, att: core.NewID("att")}
 	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
-		bs, err := o.brain.get(ctx, tx)
+		snap, err := o.rt.SnapshotTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		bs, err := o.brain.effectiveIn(ctx, tx, snap.Provider)
 		if err != nil {
 			return err
 		}
 		if bs.State != BrainHealthy && bs.State != BrainAuthFailed {
 			return CheckRefused{fmt.Sprintf("大脑状态是 %s（%s），不调用模型。%s", bs.State, bs.Reason, refuseHint(bs.State))}
 		}
-		pro, err := o.d.Ledger.ProIn(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if pro.Rejected || usage.Tier(pro.Utilization) >= 0.9 {
-			return CheckRefused{fmt.Sprintf("Pro 使用率 %.0f%%%s，不调用模型", pro.Utilization*100, map[bool]string{true: "，有窗口被拒绝", false: ""}[pro.Rejected])}
+		if o.rt.Capabilities(snap.Provider).SupportsRateLimitWindow {
+			pro, err := o.d.Ledger.ProIn(ctx, tx, snap.Provider)
+			if err != nil {
+				return err
+			}
+			if pro.Rejected || usage.Tier(pro.Utilization) >= 0.9 {
+				return CheckRefused{fmt.Sprintf("Pro 使用率 %.0f%%%s，不调用模型", pro.Utilization*100, map[bool]string{true: "，有窗口被拒绝", false: ""}[pro.Rejected])}
+			}
 		}
 		if bs.ProbeAtt != "" || bs.CheckAtt != "" {
 			return CheckRefused{"已有检查或探测在进行"}
@@ -68,7 +76,7 @@ func (o *Orchestrator) StartCheck(ctx context.Context) (*CheckStart, error) {
 		if n >= CheckPerDay {
 			return CheckRefused{fmt.Sprintf("今天已经检查了 %d 次，上限 %d 次", n, CheckPerDay)}
 		}
-		c.tracker, err = o.d.Ledger.BeginTx(ctx, tx, c.att, usage.ScopeMaintenance, checkEstInput, true)
+		c.tracker, err = o.d.Ledger.BeginTxFor(ctx, tx, snap.Provider, c.att, usage.ScopeMaintenance, checkEstInput, true)
 		var ins *usage.ErrInsufficient
 		if errors.As(err, &ins) {
 			return CheckRefused{"维护额度不足，不调用模型"}
@@ -76,22 +84,27 @@ func (o *Orchestrator) StartCheck(ctx context.Context) (*CheckStart, error) {
 		if err != nil {
 			return err
 		}
-		if _, found, err := store.Get[store.BrainState](ctx, tx, "id = 1"); err != nil {
+		if _, found, err := store.Get[store.BrainProviderState](ctx, tx, "provider = ?", snap.Provider); err != nil {
 			return err
 		} else if !found { // 从未出过故障，还没有这一行
-			if err := store.Insert(ctx, tx, &store.BrainState{ID: 1, State: BrainHealthy, Since: o.d.Clock.Now()}); err != nil {
+			if err := store.Insert(ctx, tx, &store.BrainProviderState{Provider: snap.Provider, State: BrainHealthy, Since: o.d.Clock.Now()}); err != nil {
 				return err
 			}
 		}
-		if _, err := store.Update[store.BrainState](ctx, tx, map[string]any{"check_att": c.att}, "id = 1"); err != nil {
+		if _, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{"check_att": c.att}, "provider = ?", snap.Provider); err != nil {
 			return err
 		}
+		model := snap.ModelCheck
+		if model == "" {
+			model = snap.ModelChat
+		}
+		c.provider, c.gen, c.model = snap.Provider, snap.Gen, model
 		c.ver, c.from = bs.Ver, bs.State
 		now := o.d.Clock.Now()
-		if err := store.Insert(ctx, tx, &store.Attempt{ID: c.att, State: "running", Delivery: "none", Model: checkModel, SessionDecision: "check", StartedAt: now}); err != nil {
+		if err := store.Insert(ctx, tx, &store.Attempt{ID: c.att, Provider: c.provider, State: "running", Delivery: "none", Model: c.model, SessionDecision: "check", StartedAt: now}); err != nil {
 			return err
 		}
-		return o.decide(ctx, tx, "attempt", c.att, "check", "AUTH_CHECK_STARTED", map[string]any{"state": bs.State})
+		return o.decide(ctx, tx, "attempt", c.att, "check", "AUTH_CHECK_STARTED", map[string]any{"provider": c.provider, "gen": c.gen, "state": bs.State})
 	})
 	if err != nil {
 		return nil, err
@@ -123,7 +136,7 @@ func (c *CheckStart) Run(ctx context.Context) string {
 			c.finish(ctx, brain.Result{ErrorClass: brain.ErrCrash})
 		}
 	}()
-	res = o.d.Brain.Run(ctx, brain.RunSpec{Wak: "check", Att: c.att, Model: checkModel, SystemPrompt: []byte(checkSystem), Prompt: []byte(checkPrompt),
+	res = o.d.Brain.Run(ctx, brain.RunSpec{Wak: "check", Att: c.att, Provider: c.provider, Model: c.model, SystemPrompt: []byte(checkSystem), Prompt: []byte(checkPrompt),
 		Deadline: o.d.Clock.Now().Add(checkTimeout), MaxTurns: 1, Usage: c.tracker, Raw: true, NoPersist: true,
 		BeforeDeliver: func(ctx context.Context, run int) error {
 			return o.d.DB.Write(ctx, func(tx *store.Tx) error {
@@ -142,11 +155,12 @@ func (c *CheckStart) finish(ctx context.Context, res brain.Result) string {
 	o := c.o
 	ctx = context.WithoutCancel(ctx)
 	o.recordRuns(ctx, c.att, res)
-	_ = c.tracker.Settle(ctx, res.UsageUnknown())
+	_ = c.tracker.Settle(ctx)
 	now := o.d.Clock.Now()
 	class := res.ErrorClass
 	var msg string
 	recovered := false
+	recoveredTo := ""
 	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
 		state, reason := "succeeded", core.ReasonCode("AUTH_CHECK_OK")
 		if !res.OK {
@@ -155,39 +169,55 @@ func (c *CheckStart) finish(ctx context.Context, res brain.Result) string {
 		if _, err := store.Update[store.Attempt](ctx, tx, map[string]any{"state": state, "error_class": string(class), "ended_at": store.Ms(now)}, "att_id = ?", c.att); err != nil {
 			return err
 		}
-		if _, err := store.Update[store.BrainState](ctx, tx, map[string]any{"check_att": ""}, "id = 1 AND check_att = ?", c.att); err != nil {
+		if _, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{"check_att": ""}, "provider = ? AND check_att = ?", c.provider, c.att); err != nil {
 			return err
 		}
 		if res.OK {
 			if c.from == BrainAuthFailed {
-				ok, err := o.brain.Recover(ctx, tx, BrainAuthFailed, c.ver)
+				ok, err := o.brain.RecoverProvider(ctx, tx, c.provider, BrainAuthFailed, c.ver)
 				if err != nil {
 					return err
 				}
 				recovered = ok
+				if ok {
+					if ps, err := o.brain.getProvider(ctx, tx, c.provider); err == nil {
+						recoveredTo = ps.State
+					}
+				}
 			}
 		} else if class != "shutdown" {
+			curSnap, _ := o.rt.SnapshotTx(ctx, tx)
+			fenced := c.gen > 0 && curSnap.Provider == c.provider && curSnap.Gen != c.gen
 			_, bstate, _, retryAt := o.classOutcome(class)
 			switch {
-			case bstate == BrainLimited:
-				if p, err := o.d.Ledger.ProIn(ctx, tx); err == nil {
-					retryAt = p.RetryAt
+			case bstate == BrainGatewayDown:
+				if err := o.brain.ReportShared(ctx, tx, bstate, string(class)); err != nil {
+					return err
 				}
-				if err := o.brain.ReportLimited(ctx, tx, string(class), retryAt); err != nil {
+			case fenced:
+			case bstate == BrainLimited:
+				if o.rt.Capabilities(c.provider).SupportsRateLimitWindow {
+					if p, err := o.d.Ledger.ProIn(ctx, tx, c.provider); err == nil {
+						retryAt = p.RetryAt
+					}
+				}
+				if err := o.brain.ReportLimitedProvider(ctx, tx, c.provider, string(class), retryAt); err != nil {
 					return err
 				}
 			case bstate != "":
-				if err := o.brain.Report(ctx, tx, bstate, string(class), retryAt); err != nil {
+				if err := o.brain.ReportProvider(ctx, tx, c.provider, bstate, string(class), retryAt); err != nil {
 					return err
 				}
 			}
 		}
-		return o.decide(ctx, tx, "attempt", c.att, state, reason, map[string]any{"class": string(class), "recovered": recovered})
+		return o.decide(ctx, tx, "attempt", c.att, state, reason, map[string]any{"provider": c.provider, "class": string(class), "recovered": recovered})
 	})
 	if err != nil {
 		o.d.Log.Error("认证检查收尾失败", "att", c.att, "err", err)
 	}
 	switch {
+	case res.OK && recovered && recoveredTo == BrainLimited:
+		msg = "检查通过，令牌可用。大脑已从 auth_failed 恢复为 limited（存在限额窗口）"
 	case res.OK && recovered:
 		msg = "检查通过，令牌可用。大脑已从 auth_failed 恢复为 healthy"
 	case res.OK && c.from == BrainAuthFailed:
@@ -197,14 +227,17 @@ func (c *CheckStart) finish(ctx context.Context, res brain.Result) string {
 	case class == "shutdown":
 		msg = "检查被中断（bridge 正在停止），没有结论"
 	default:
-		msg = "检查失败：" + string(class) + checkHint(class)
+		msg = "检查失败：" + string(class) + checkHint(c.provider, class)
 	}
 	return msg + "（" + c.att + "）"
 }
 
-func checkHint(c brain.ErrorClass) string {
+func checkHint(provider string, c brain.ErrorClass) string {
 	switch c {
 	case brain.ErrAuth:
+		if provider == "antigravity" {
+			return "。认证失效，请重新登录 Antigravity CLI"
+		}
 		return "。令牌失效，在 WSL 中运行 claude setup-token，再用 deploy/install.sh --update-token 更新"
 	case brain.ErrRateLimited:
 		return "。Pro 额度被拒绝，到重置时间后会自动探测"

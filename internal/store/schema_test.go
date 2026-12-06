@@ -12,7 +12,7 @@ var allModels = []any{
 	&Decision{}, &Chat{}, &ChatAdmission{}, &SyncState{}, &Gap{}, &ChannelStateRow{}, &Person{}, &RawEvent{}, &RejectedRow{},
 	&Message{}, &ForwardNode{}, &PendingRecall{}, &Outbox{}, &Alert{},
 	&UsageRequest{}, &Reservation{}, &Settlement{}, &ProWindow{},
-	&Wake{}, &Attempt{}, &Session{}, &ChatState{}, &Pause{}, &BrainState{}, &AttemptRun{}, &Batch{}, &OutboxDep{},
+	&Wake{}, &Attempt{}, &Session{}, &ChatState{}, &Pause{}, &BrainState{}, &BrainRuntime{}, &BrainProviderState{}, &AttemptRun{}, &ReservationRun{}, &Batch{}, &OutboxDep{},
 	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &Media{}, &MediaRef{}, &ChatDigest{},
 }
 

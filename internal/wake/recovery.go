@@ -22,7 +22,7 @@ func (o *Orchestrator) Recover(ctx context.Context) error {
 		bat := store.Batch{ID: a.BatID}
 		o.endAttempt(ctx, a, bat, class, "WAKE_RECOVERED", delivered, delivered)
 		if o.d.Ledger != nil {
-			_ = o.d.Ledger.SettleAttempt(ctx, a.ID, delivered) // 用量缺失按预留计入（00 §6.6）
+			_ = o.d.Ledger.SettleAttempt(ctx, a.ID) // 单一账本口径：由 reservation_runs 裁定已知/未知（00 §6.6）
 		}
 		if delivered {
 			_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
@@ -55,8 +55,10 @@ func (o *Orchestrator) Recover(ctx context.Context) error {
 	}
 	// 探测租约一律清空（03 §4.3 第 5 步）
 	return o.d.DB.Write(ctx, func(tx *store.Tx) error {
-		_, err := store.Update[store.BrainState](ctx, tx, map[string]any{"probe_att": "", "check_att": ""}, "id = 1")
-		if err != nil {
+		if _, err := store.Update[store.BrainState](ctx, tx, map[string]any{"probe_att": "", "check_att": ""}, "id = 1"); err != nil {
+			return err
+		}
+		if _, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{"probe_att": "", "check_att": ""}, "provider <> ?", ""); err != nil {
 			return err
 		}
 		_, err = store.Update[store.Batch](ctx, tx, map[string]any{"state": "discarded"}, "state = ?", "open")
@@ -66,7 +68,7 @@ func (o *Orchestrator) Recover(ctx context.Context) error {
 
 // settleOrphans 结算启动时仍未结算的预留（评审 C-07）：发布之后、结算之前停止的尝试，失败收尾之后、结算之前停止的尝试，
 // /check 和回放（回放的尝试不在 attempts 中，只有正式账本的预留）。业务结果不变，只补计账；按尝试 ID 只结算一次。
-// 有运行记录并且最后一段有 result 时按已知用量结算；否则按用量缺失（预留计入，00 §6.6）。
+// 单一账本口径：完全由 reservation_runs 中的登记与实绩决定已知与否，不再回看 attempt_runs.result。
 func (o *Orchestrator) settleOrphans(ctx context.Context) error {
 	if o.d.Ledger == nil {
 		return nil
@@ -76,15 +78,10 @@ func (o *Orchestrator) settleOrphans(ctx context.Context) error {
 		return err
 	}
 	for _, r := range rs {
-		runs, err := store.List[store.AttemptRun](ctx, o.d.DB, "run_no", 0, "att_id = ?", r.AttID)
-		if err != nil {
+		if err := o.d.Ledger.SettleAttempt(ctx, r.AttID); err != nil {
 			return err
 		}
-		unknown := len(runs) == 0 || len(runs[len(runs)-1].Result) <= 2 // recordRuns 把缺失的 result 记为 {}
-		if err := o.d.Ledger.SettleAttempt(ctx, r.AttID, unknown); err != nil {
-			return err
-		}
-		o.d.Log.Info("启动时结算遗留的预留", "att", r.AttID, "scope", r.Scope, "unknown", unknown)
+		o.d.Log.Info("启动时结算遗留的预留", "att", r.AttID, "scope", r.Scope)
 	}
 	return nil
 }

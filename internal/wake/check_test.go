@@ -49,7 +49,7 @@ func TestCheckRecoversAuth(t *testing.T) {
 		t.Fatalf("%+v %s", bs, out)
 	}
 	s := f.brain.specs[0]
-	if s.Model != checkModel || !s.Raw || !s.NoPersist || len(s.Tools) != 0 || s.ResumeID != "" || s.MaxTurns != 1 {
+	if s.Model != f.o.rt.Snapshot().ModelCheck || !s.Raw || !s.NoPersist || len(s.Tools) != 0 || s.ResumeID != "" || s.MaxTurns != 1 {
 		t.Fatalf("spec %+v", s)
 	}
 	a, _, _ := store.Get[store.Attempt](f.ctx, f.db, "att_id = ?", c.att)
@@ -80,14 +80,14 @@ func TestCheckRefusedStates(t *testing.T) {
 func TestCheckAdmission(t *testing.T) {
 	f := setup(t)
 	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
-		if err := store.Insert(f.ctx, tx, &store.BrainState{ID: 1, State: BrainHealthy, Since: time.Now(), ProbeAtt: "att_x"}); err != nil {
+		if err := store.Insert(f.ctx, tx, &store.BrainProviderState{Provider: "claude", State: BrainHealthy, Since: time.Now(), ProbeAtt: "att_x"}); err != nil {
 			return err
 		}
 		return nil
 	})
 	f.refused("已有检查或探测在进行")
 	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
-		_, err := store.Update[store.BrainState](f.ctx, tx, map[string]any{"probe_att": ""}, "id = 1")
+		_, err := store.Update[store.BrainProviderState](f.ctx, tx, map[string]any{"probe_att": ""}, "provider = ?", "claude")
 		return err
 	})
 	u := 0.92
@@ -183,23 +183,23 @@ func TestRelationsRevokedNewSession(t *testing.T) {
 // 03 §5.1：校正之前暂停了：fixGate 不通过；gated 的尝试不计次数，唤醒回到 deferred
 func TestFixGate(t *testing.T) {
 	f := setup(t, brain.Result{ErrorClass: brain.ErrGated, Runs: []brain.RunRecord{{Delivered: true, ResultJSON: []byte(`{}`)}}})
-	if err := f.o.fixGate(f.ctx, "att_x"); err != nil {
+	if err := f.o.fixGateFor(f.ctx, "claude", "att_x"); err != nil {
 		t.Fatal(err)
 	}
 	f.o.Pause(f.ctx, time.Now().Add(time.Hour), "t")
-	if err := f.o.fixGate(f.ctx, "att_x"); err == nil {
+	if err := f.o.fixGateFor(f.ctx, "claude", "att_x"); err == nil {
 		t.Fatal("paused but passed")
 	}
 	f.o.Resume(f.ctx, "t")
 	f.report(BrainLimited)
-	if err := f.o.fixGate(f.ctx, "att_x"); err == nil {
+	if err := f.o.fixGateFor(f.ctx, "claude", "att_x"); err == nil {
 		t.Fatal("limited without lease passed")
 	}
 	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
-		_, err := store.Update[store.BrainState](f.ctx, tx, map[string]any{"probe_att": "att_x"}, "id = 1")
+		_, err := store.Update[store.BrainProviderState](f.ctx, tx, map[string]any{"probe_att": "att_x"}, "provider = ?", "claude")
 		return err
 	})
-	if err := f.o.fixGate(f.ctx, "att_x"); err != nil {
+	if err := f.o.fixGateFor(f.ctx, "claude", "att_x"); err != nil {
 		t.Fatal("lease holder blocked")
 	}
 	// gated 的结果：不计次数，deferred
@@ -246,16 +246,16 @@ func TestFixGateLease(t *testing.T) {
 		t.Fatal("limited + empty lease passed for replay")
 	}
 	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
-		_, err := store.Update[store.BrainState](f.ctx, tx, map[string]any{"probe_att": "att_other"}, "id = 1")
+		_, err := store.Update[store.BrainProviderState](f.ctx, tx, map[string]any{"probe_att": "att_other"}, "provider = ?", "claude")
 		return err
 	})
-	if err := f.o.fixGate(f.ctx, "att_me"); err == nil {
+	if err := f.o.fixGateFor(f.ctx, "claude", "att_me"); err == nil {
 		t.Fatal("someone else's lease passed")
 	}
 	if err := f.o.FixGate(f.ctx); err == nil {
 		t.Fatal("replay passed while another attempt probes")
 	}
-	if err := f.o.fixGate(f.ctx, "att_other"); err != nil {
+	if err := f.o.fixGateFor(f.ctx, "claude", "att_other"); err != nil {
 		t.Fatal("lease holder blocked")
 	}
 }

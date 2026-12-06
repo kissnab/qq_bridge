@@ -46,6 +46,12 @@ type Status struct {
 		Open  int      `json:"open"`
 		Types []string `json:"types,omitempty"`
 	} `json:"alerts"`
+	Brain struct {
+		Provider  string `json:"provider,omitempty"`
+		Gen       int64  `json:"gen,omitempty"`
+		State     string `json:"state,omitempty"`
+		ModelChat string `json:"model_chat,omitempty"`
+	} `json:"brain,omitempty"`
 }
 
 // StatusWriter 汇总运行状态并定期写入状态文件。
@@ -54,6 +60,12 @@ type StatusWriter struct {
 	path  string
 	clock core.Clock
 	log   *slog.Logger
+	brain func(context.Context) (provider string, gen int64, state string, modelChat string)
+}
+
+// SetBrain 设置读取当前活动大脑状态与模型的回调。
+func (w *StatusWriter) SetBrain(f func(context.Context) (provider string, gen int64, state string, modelChat string)) {
+	w.brain = f
 }
 
 // NewStatusWriter 创建 StatusWriter；path 为 data/status.json。
@@ -102,6 +114,9 @@ func (w *StatusWriter) Snapshot(ctx context.Context) Status {
 			}
 		}
 		sort.Strings(s.Alerts.Types)
+	}
+	if w.brain != nil {
+		s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat = w.brain(ctx)
 	}
 	return s
 }

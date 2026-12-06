@@ -30,7 +30,7 @@ func TestRunnerErrorBeforeSpawn(t *testing.T) {
 			t.Errorf("运行器启动前配置错误导致 panic：%v", p)
 		}
 	}()
-	f.o.attempt(f.ctx, w, 1, "att_early")
+	f.o.attempt(f.ctx, w, 1, "att_early", f.o.rt.Snapshot())
 }
 
 func TestRecoverSettlesOrphanReservation(t *testing.T) {
@@ -72,7 +72,7 @@ func TestRelationsCallbackOutsideWriteLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = f.db.Write(f.ctx, func(tx *store.Tx) error {
-		if err := store.Insert(f.ctx, tx, &store.Session{ID: "ses_rel", Chat: f.chat, State: "active", Model: f.o.model(), SystemHash: sysHash, SystemParts: []byte(`{}`), ModelUsage: []byte(`{}`), ClaudeSessionID: "cs", OpenedAt: time.Now(), LastUsedAt: time.Now()}); err != nil {
+		if err := store.Insert(f.ctx, tx, &store.Session{ID: "ses_rel", Chat: f.chat, Provider: "claude", State: "active", Model: f.o.model(f.ctx, f.o.rt.Snapshot()), SystemHash: sysHash, SystemParts: []byte(`{}`), ModelUsage: []byte(`{}`), ClaudeSessionID: "cs", OpenedAt: time.Now(), LastUsedAt: time.Now()}); err != nil {
 			return err
 		}
 		return store.Insert(f.ctx, tx, &store.Injection{SesID: "ses_rel", Kind: relations.KindPerson, Key: "qq:20001", Ref: "ver_old", Outcome: "included", At: time.Now()})
@@ -81,7 +81,8 @@ func TestRelationsCallbackOutsideWriteLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = f.db.Write(f.ctx, func(tx *store.Tx) error {
-		_, _, _, err := f.o.chooseSession(f.ctx, tx, f.chat, sysHash, parts)
+		snap := f.o.rt.Snapshot()
+		_, _, _, err := f.o.chooseSession(f.ctx, tx, f.chat, snap.Provider, f.o.model(f.ctx, snap), sysHash, parts)
 		return err
 	})
 	if err != nil {

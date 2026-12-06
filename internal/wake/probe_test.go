@@ -15,7 +15,7 @@ func (f *fx) limited(retryAt time.Time) {
 		if err := f.o.brain.Report(f.ctx, tx, BrainLimited, "rate_limited", retryAt); err != nil {
 			return err
 		}
-		_, err := store.Update[store.BrainState](f.ctx, tx, map[string]any{"retry_at": store.Ms(retryAt)}, "id = 1")
+		_, err := store.Update[store.BrainProviderState](f.ctx, tx, map[string]any{"retry_at": store.Ms(retryAt)}, "provider = ?", "claude")
 		return err
 	}); err != nil {
 		f.t.Fatal(err)

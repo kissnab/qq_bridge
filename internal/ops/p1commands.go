@@ -290,3 +290,124 @@ func (o *Ops) RegisterReplay(rp Replay) {
 			return "不认识的子命令 " + sub, nil
 		}})
 }
+
+// BrainAdmin 是 03/05 提供给 /brain 命令的操作。
+type BrainAdmin interface {
+	BrainStatus(ctx context.Context) (wake.BrainStatusView, error)
+	SwitchBrain(ctx context.Context, target string, overrides wake.ModelOverrides, force bool, by string) (wake.RuntimeSnapshot, error)
+	SetBrainModels(ctx context.Context, overrides wake.ModelOverrides, by string) (wake.RuntimeSnapshot, error)
+	ReloadBrain(ctx context.Context, force bool) (wake.RuntimeSnapshot, error)
+}
+
+// RegisterBrain 注册热切换大脑驱动与模型的 /brain 命令。
+func (o *Ops) RegisterBrain(b BrainAdmin) {
+	by := func(r Request) string {
+		if r.Entry == EntryLocal {
+			return "ctl"
+		}
+		return "qq"
+	}
+	o.Register(&Command{
+		Name:  "brain",
+		Usage: "[status|use <claude|antigravity> [--force] [chat_model] [low_model]|model <chat|low|digest|check> <model>|reload [--force]]",
+		Desc:  "查看或热切换大脑驱动与模型",
+		QQ:    true,
+		Local: true,
+		Confirm: func(r Request) bool {
+			return r.Entry == EntryQQ && len(r.Args) > 0 && (r.Args[0] == "use" || r.Args[0] == "reload")
+		},
+		Run: func(ctx context.Context, r Request) (string, error) {
+			if len(r.Args) == 0 || r.Args[0] == "status" {
+				v, err := b.BrainStatus(ctx)
+				if err != nil {
+					return "", err
+				}
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "当前大脑：%s（gen=%d，状态=%s", v.Runtime.Provider, v.Runtime.Gen, v.Effective.State)
+				if v.Effective.Reason != "" {
+					fmt.Fprintf(&sb, ":%s", v.Effective.Reason)
+				}
+				fmt.Fprintf(&sb, "）\n模型：chat=%s low=%s digest=%s check=%s",
+					v.Runtime.ModelChat, v.Runtime.ModelChatLow, v.Runtime.ModelDigest, v.Runtime.ModelCheck)
+				if v.Shared.State != wake.BrainHealthy {
+					fmt.Fprintf(&sb, "\n共享阻断：%s（%s）", v.Shared.State, v.Shared.Reason)
+				}
+				for _, p := range v.Providers {
+					reg := "未注册"
+					if p.Registered {
+						reg = "已注册"
+						if p.ReadyErr != "" {
+							reg = "未就绪:" + p.ReadyErr
+						}
+					}
+					fmt.Fprintf(&sb, "\n- %s：%s，状态=%s", p.Provider, reg, p.State)
+					if p.Reason != "" {
+						fmt.Fprintf(&sb, "（%s）", p.Reason)
+					}
+				}
+				return sb.String(), nil
+			}
+			sub, rest := r.Args[0], r.Args[1:]
+			switch sub {
+			case "use":
+				force := false
+				var pos []string
+				for _, arg := range rest {
+					if arg == "--force" {
+						force = true
+					} else {
+						pos = append(pos, arg)
+					}
+				}
+				if len(pos) == 0 {
+					return "用法：/brain use <claude|antigravity> [--force] [chat_model] [low_model]", nil
+				}
+				var ov wake.ModelOverrides
+				if len(pos) >= 2 {
+					ov.Chat = pos[1]
+				}
+				if len(pos) >= 3 {
+					ov.ChatLow = pos[2]
+				}
+				snap, err := b.SwitchBrain(ctx, pos[0], ov, force, by(r))
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("已切换大脑：%s（gen=%d），模型 chat=%s low=%s digest=%s check=%s",
+					snap.Provider, snap.Gen, snap.ModelChat, snap.ModelChatLow, snap.ModelDigest, snap.ModelCheck), nil
+			case "model":
+				if len(rest) != 2 {
+					return "用法：/brain model <chat|low|digest|check> <model>", nil
+				}
+				var ov wake.ModelOverrides
+				switch rest[0] {
+				case "chat":
+					ov.Chat = rest[1]
+				case "low":
+					ov.ChatLow = rest[1]
+				case "digest":
+					ov.Digest = rest[1]
+				case "check":
+					ov.Check = rest[1]
+				default:
+					return "模型槽位只能是 chat、low、digest 或 check", nil
+				}
+				snap, err := b.SetBrainModels(ctx, ov, by(r))
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("已更新 %s 模型（gen=%d）：chat=%s low=%s digest=%s check=%s",
+					snap.Provider, snap.Gen, snap.ModelChat, snap.ModelChatLow, snap.ModelDigest, snap.ModelCheck), nil
+			case "reload":
+				force := len(rest) > 0 && rest[0] == "--force"
+				snap, err := b.ReloadBrain(ctx, force)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("已按 config.toml 重载大脑：%s（gen=%d），chat=%s", snap.Provider, snap.Gen, snap.ModelChat), nil
+			default:
+				return "用法：/brain [status|use|model|reload]", nil
+			}
+		},
+	})
+}

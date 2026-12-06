@@ -110,3 +110,69 @@ func (o *Orchestrator) SweepSessions(ctx context.Context) error {
 		return nil
 	})
 }
+
+// BrainProviderView 描述某个已配置/已注册大脑驱动的当前状态。
+type BrainProviderView struct {
+	Provider   string
+	Registered bool
+	ReadyErr   string
+	State      string
+	Reason     string
+}
+
+// BrainStatusView 描述当前运行时大脑与共享/各驱动健康状态的完整视图。
+type BrainStatusView struct {
+	Runtime   RuntimeSnapshot
+	Effective store.BrainState
+	Shared    store.BrainState
+	Providers []BrainProviderView
+}
+
+// BrainStatus 读取当前运行中的大脑驱动、模型与各驱动健康状态。
+func (o *Orchestrator) BrainStatus(ctx context.Context) (BrainStatusView, error) {
+	snap := o.rt.Snapshot()
+	sh, err := o.brain.getShared(ctx, o.d.DB)
+	if err != nil {
+		return BrainStatusView{}, err
+	}
+	eff, err := o.brain.effectiveIn(ctx, o.d.DB, snap.Provider)
+	if err != nil {
+		return BrainStatusView{}, err
+	}
+	var views []BrainProviderView
+	for _, p := range []string{"claude", "antigravity"} {
+		ps, err := o.brain.getProvider(ctx, o.d.DB, p)
+		if err != nil {
+			return BrainStatusView{}, err
+		}
+		v := BrainProviderView{
+			Provider: p,
+			State:    ps.State,
+			Reason:   ps.Reason,
+		}
+		if d, ok := o.rt.Driver(p); ok {
+			v.Registered = true
+			if rerr := d.ReadyCheck(); rerr != nil {
+				v.ReadyErr = rerr.Error()
+			}
+		}
+		views = append(views, v)
+	}
+	return BrainStatusView{Runtime: snap, Effective: eff, Shared: sh, Providers: views}, nil
+}
+
+// SwitchBrain 热切换活动大脑驱动（及可选覆盖模型）。
+func (o *Orchestrator) SwitchBrain(ctx context.Context, target string, overrides ModelOverrides, force bool, by string) (RuntimeSnapshot, error) {
+	return o.rt.Switch(ctx, target, overrides, force, by)
+}
+
+// SetBrainModels 在当前活动驱动上热更新模型配置。
+func (o *Orchestrator) SetBrainModels(ctx context.Context, overrides ModelOverrides, by string) (RuntimeSnapshot, error) {
+	cur := o.rt.Snapshot()
+	return o.rt.Switch(ctx, cur.Provider, overrides, true, by)
+}
+
+// ReloadBrain 按 config.toml 重新加载活动大脑配置。
+func (o *Orchestrator) ReloadBrain(ctx context.Context, force bool) (RuntimeSnapshot, error) {
+	return o.rt.Reload(ctx, force)
+}

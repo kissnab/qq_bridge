@@ -84,18 +84,19 @@ func TestRunEndCorrectsAndAddsHiddenModel(t *testing.T) {
 	l, db, _ := setup(t, nil)
 	ctx := context.Background()
 	tr, _ := l.Begin(ctx, "att_1", ScopeMention, 1000, true)
+	_ = tr.MarkDelivering(ctx, 0)
 	_ = tr.Request(ctx, 0, "opus", "a", brain.Tokens{Input: 100})
 	_ = tr.Request(ctx, 0, "opus", "b", brain.Tokens{Input: 200})
-	tr.RunEnd(ctx, 0, brain.Tokens{Input: 300, Output: 50}, brain.ModelUsage{"opus": {Input: 300, Output: 50}, "haiku": {Input: 1200, Output: 20}})
+	_ = tr.RunEnd(ctx, 0, brain.Tokens{Input: 300, Output: 50}, brain.ModelUsage{"opus": {Input: 300, Output: 50}, "haiku": {Input: 1200, Output: 20}}, true)
 	var used int64
 	_ = db.Write(ctx, func(tx *store.Tx) error { used, _ = tx.AttemptUsed(ctx, "att_1"); return nil })
 	if used != 300+50+1200+20 {
 		t.Fatalf("used %d", used)
 	}
-	if err := tr.Settle(ctx, false); err != nil {
+	if err := tr.Settle(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := tr.Settle(ctx, false); err != nil { // 只结算一次
+	if err := tr.Settle(ctx); err != nil { // 只结算一次
 		t.Fatal(err)
 	}
 	s, ok, _ := db.GetSettlement(ctx, "att_1")
@@ -108,11 +109,37 @@ func TestSettleUnknownUsesReservation(t *testing.T) {
 	l, db, _ := setup(t, nil)
 	ctx := context.Background()
 	tr, _ := l.Begin(ctx, "att_1", ScopeMention, 1000, false)
+	_ = tr.MarkDelivering(ctx, 0)
 	_ = tr.Request(ctx, 0, "opus", "a", brain.Tokens{Input: 100})
-	_ = tr.Settle(ctx, true)
+	_ = tr.Settle(ctx)
 	s, _, _ := db.GetSettlement(ctx, "att_1")
 	if s.Weighted != 10000 || !s.Unknown {
 		t.Fatalf("%+v", s)
+	}
+}
+
+func TestRunEndTotalAndProviderWindows(t *testing.T) {
+	l, db, c := setup(t, nil)
+	ctx := context.Background()
+	tr, _ := l.BeginFor(ctx, "antigravity", "att_ag", ScopeMention, 1000, true)
+	_ = tr.MarkDelivering(ctx, 0)
+	if err := tr.RunEndTotal(ctx, 0, "gemini-2.5-pro", brain.Tokens{Input: 200, Output: 40}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Settle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s, ok, _ := db.GetSettlement(ctx, "att_ag")
+	if !ok || s.Unknown || s.Weighted != 240 {
+		t.Fatalf("settled=%+v ok=%v", s, ok)
+	}
+
+	// Claude 窗口拒绝不影响 antigravity
+	l.SaveRateLimitReport(ctx, "claude", "att_c", brain.RateLimitReport{WindowName: "five_hour", Status: "rejected", ResetsAt: c.t.Add(time.Hour)})
+	pc, _ := l.Pro(ctx, "claude")
+	pa, _ := l.Pro(ctx, "antigravity")
+	if !pc.Rejected || pa.Rejected {
+		t.Fatalf("pc=%+v pa=%+v", pc, pa)
 	}
 }
 

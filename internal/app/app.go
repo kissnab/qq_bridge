@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/brain/driver/claude"
 	"github.com/kissnab/claude_bridge/internal/channel/onebot"
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
@@ -59,7 +60,9 @@ func ClientOptions(cfg config.Config, sec config.Secrets) onebot.Options {
 type App struct {
 	Ledger  *usage.Ledger
 	Builder *ctxbuild.Builder
-	Runner  *brain.Runner
+	Reg     *brain.Registry
+	Engine  *brain.Engine
+	Runtime *wake.RuntimeStore
 	Wake    *wake.Orchestrator
 	Router  *router.Router
 	Sched   *scheduler.Scheduler
@@ -93,12 +96,19 @@ type App struct {
 type Option func(*options)
 
 type options struct {
-	claudeEnv []string
-	clock     core.Clock
+	claudeEnv     []string
+	clock         core.Clock
+	proxyCheck    func(context.Context) error
+	hasProxyCheck bool
 }
 
 // WithClaudeEnv 给 claude 子进程加上额外的环境变量（测试中给假 claude 传脚本路径）。
 func WithClaudeEnv(env ...string) Option { return func(o *options) { o.claudeEnv = env } }
+
+// WithProxyCheck 覆盖默认的代理可达性检查（测试中屏蔽宿主 HTTPS_PROXY）。
+func WithProxyCheck(f func(context.Context) error) Option {
+	return func(o *options) { o.proxyCheck, o.hasProxyCheck = f, true }
+}
 
 // Build 打开数据库并组装各模块。调用方负责单实例锁。
 func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog.Logger, opts ...Option) (*App, error) {
@@ -161,14 +171,32 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}, func(path string) { a.Alerter.Resolve(context.Background(), "relations_invalid:"+path) })
 	a.Builder.SetRelations(a.Relations)
 	httpsProxy, noProxy := os.Getenv("HTTPS_PROXY"), os.Getenv("NO_PROXY")
-	rcfg := brain.Config{ClaudeBin: cfg.Brain.ClaudeBin, WorkDir: filepath.Join(cfg.Paths.Data, "ws"), AttemptRoot: filepath.Join(cfg.Paths.Data, "wakes"),
-		ConfigDir: filepath.Join(cfg.Paths.Data, "claude"), OAuthToken: sec.ClaudeToken.Value(), HTTPSProxy: httpsProxy, NoProxy: noProxy,
-		ExtraEnv: op.claudeEnv, Log: log}
-	if httpsProxy != "" {
-		rcfg.ProxyCheck = proxyCheck(httpsProxy)
-		a.proxyCheck = rcfg.ProxyCheck
+	claudeProf, _ := cfg.BrainProfileFor("claude")
+	workDir := filepath.Join(cfg.Paths.Data, "ws")
+	attemptRoot := filepath.Join(cfg.Paths.Data, "wakes")
+	configDir := filepath.Join(cfg.Paths.Data, "claude")
+	cdrvCfg := claude.Config{
+		ClaudeBin:  claudeProf.Bin,
+		WorkDir:    workDir,
+		ConfigDir:  configDir,
+		OAuthToken: sec.ClaudeToken.Value(),
+		HTTPSProxy: httpsProxy,
+		NoProxy:    noProxy,
+		ExtraEnv:   op.claudeEnv,
+		Log:        log,
 	}
-	for _, d := range []string{rcfg.WorkDir, rcfg.AttemptRoot, rcfg.ConfigDir} {
+	if op.hasProxyCheck {
+		if op.proxyCheck != nil {
+			cdrvCfg.ProxyCheck = op.proxyCheck
+		} else {
+			cdrvCfg.ProxyCheck = func(context.Context) error { return nil }
+		}
+		a.proxyCheck = cdrvCfg.ProxyCheck
+	} else if httpsProxy != "" {
+		cdrvCfg.ProxyCheck = proxyCheck(httpsProxy)
+		a.proxyCheck = cdrvCfg.ProxyCheck
+	}
+	for _, d := range []string{workDir, attemptRoot, configDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			db.Close()
 			return nil, err
@@ -177,21 +205,31 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
 	a.Gateway = gateway.New(db, nil, log)
 	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: wake.ChatKinds(), Web: searcher(cfg, db, a.Alerter)})...)
-	if a.gwLn, rcfg.GatewayURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
+	var gwURL string
+	if a.gwLn, gwURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
 		db.Close()
 		return nil, err
 	}
-	rcfg.ToolTimeout = a.Gateway.MaxTimeout()
-	a.Runner = brain.NewRunner(rcfg)
+	toolTimeout := a.Gateway.MaxTimeout()
+	claudeDrv := claude.New(cdrvCfg)
+	a.Reg = brain.NewRegistry(claudeDrv)
+	a.Engine = brain.NewEngine(brain.EngineConfig{AttemptRoot: attemptRoot, GatewayURL: gwURL, ToolTimeout: toolTimeout, Log: log}, a.Reg)
+	a.Runtime = wake.NewRuntimeStore(db, cfg, a.Reg, a.Ledger, nil, log)
+	if err := a.Runtime.Init(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	initSnap := a.Runtime.Snapshot()
 	wcfg := wake.DefaultConfig()
-	wcfg.ModelChat, wcfg.ModelChatLow, wcfg.Slots = cfg.Brain.ModelChat, cfg.Brain.ModelChatLow, cfg.Brain.Slots
-	// 04 §4.7：积压概要。用同一个运行器；自己的配置错误时停用并告警，聊天不受影响
-	a.Digest = digest.New(db, a.Runner, a.Ledger, digest.DefaultConfig(), nil, log)
+	wcfg.ModelChat, wcfg.ModelChatLow, wcfg.Slots = initSnap.ModelChat, initSnap.ModelChatLow, cfg.Brain.Slots
+	// 04 §4.7：积压概要。用同一个引擎；自己的配置错误时停用并告警，聊天不受影响
+	a.Digest = digest.New(db, a.Engine, a.Ledger, digest.DefaultConfig(), nil, log)
 	a.Digest.OnDisabled = func(class string) {
 		a.Alerter.Open(context.Background(), "digest_disabled", "digest_disabled", "normal", map[string]any{"reason": class})
 	}
 	a.Builder.SetDigester(a.Digest)
-	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Runner, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Identity: id, Config: wcfg, Log: log})
+	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Identity: id, Config: wcfg, Log: log})
+	a.Runtime.SetHooks(func(_, _ wake.RuntimeSnapshot) { a.Wake.Poke() }, a.Digest.ClearDisabled)
 	rtcfg := router.DefaultConfig()
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
 	a.Router = router.New(db, a.Wake, id, rtcfg, nil, log)
@@ -202,26 +240,54 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Sched.Register(a.Router.DelayedHandler())
 	a.Sched.Register(a.sessionSweep())
 	a.Sched.Register(a.retention())
-	a.Sched.Register(ops.TokenReminder(a.Alerter, sec.ClaudeIssuedAt, nil))
+	if initSnap.Provider == "claude" || sec.ClaudeToken.Present() {
+		a.Sched.Register(ops.TokenReminder(a.Alerter, sec.ClaudeIssuedAt, nil))
+	}
 	a.Wake.SetNotifier(a.Router)
 	a.Sender.SetNotifier(a.Router)
 	a.Ingest.SetRouter(a.Router)
 	a.Ops.RegisterWake(a.Wake)
 	a.Ops.RegisterCheck(a.Wake.StartCheck)
+	a.Ops.RegisterBrain(a.Wake)
+	a.Status.SetBrain(func(ctx context.Context) (string, int64, string, string) {
+		snap := a.Runtime.Snapshot()
+		st := ""
+		if bs, err := a.Wake.BrainStates().Get(ctx); err == nil {
+			st = bs.State
+		}
+		return snap.Provider, snap.Gen, st, snap.ModelChat
+	})
 	a.Ops.RegisterRelations(a.Relations.CheckAll)
 	// 11：回放评估。回放空间是单独的数据库；用量只在“回放”额度范围内；闸门只读正式空间的状态
 	a.Replay = replay.New(db, a.Client, cfg.Paths.Data, replay.DefaultConfig(), nil, log)
 	a.Ingest.SetSamples(a.Replay)
-	a.Replay.SetRuntime(replay.Runtime{Identity: id, IdentityPath: cfg.Paths.Identity, Ledger: a.Ledger, Ctx: ccfg,
+	a.Replay.SetRuntime(replay.Runtime{
+		Identity:       id,
+		IdentityPath:   cfg.Paths.Identity,
+		Ledger:         a.Ledger,
+		Reg:            a.Reg,
+		ActiveProvider: func() string { return a.Runtime.Snapshot().Provider },
+		DigestProvider: initSnap.Provider,
+		DigestModel:    initSnap.ModelDigest,
+		Ctx:            ccfg,
 		Runner: func(configDir, attemptRoot, workDir, gatewayURL string, toolTimeout time.Duration) replay.Brain {
-			c := rcfg
-			c.ConfigDir, c.AttemptRoot, c.WorkDir, c.GatewayURL, c.ToolTimeout = configDir, attemptRoot, workDir, gatewayURL, toolTimeout
 			for _, d := range []string{configDir, attemptRoot, workDir} {
 				_ = os.MkdirAll(d, 0o700)
 			}
-			return brain.NewRunner(c)
+			c := cdrvCfg
+			c.ConfigDir, c.WorkDir = configDir, workDir
+			var drvs []brain.Driver
+			drvs = append(drvs, claude.New(c))
+			if d, ok := a.Reg.Get("antigravity"); ok {
+				drvs = append(drvs, d)
+			}
+			return brain.NewEngine(brain.EngineConfig{AttemptRoot: attemptRoot, GatewayURL: gatewayURL, ToolTimeout: toolTimeout, Log: log}, brain.NewRegistry(drvs...))
 		},
-		Gate: func(ctx context.Context) string { return replayGate(ctx, a) }, FixGate: a.Wake.FixGate})
+		Gate:          func(ctx context.Context) string { return replayGate(ctx, a) },
+		CandidateGate: func(ctx context.Context, prov string) string { return replayCandidateGate(ctx, a, prov) },
+		FixGate:       a.Wake.FixGate,
+		FixGateFor:    a.Wake.FixGateFor,
+	})
 	a.Ops.RegisterReplay(a.Replay)
 	if err := a.Replay.Recover(ctx); err != nil {
 		db.Close()
@@ -377,7 +443,16 @@ func (a *App) Run(ctx context.Context) {
 
 // recoveryChecks 是大脑状态的恢复检查（05 §6.3）。
 func (a *App) recoveryChecks() wake.RecoveryChecks {
-	return wake.RecoveryChecks{Proxy: a.proxyCheck, Gateway: a.Gateway.SelfCheck}
+	return wake.RecoveryChecks{
+		Gateway:        a.Gateway.SelfCheck,
+		ActiveProvider: func() string { return a.Runtime.Snapshot().Provider },
+		ProxyFor: func(ctx context.Context, p string) error {
+			if d, ok := a.Reg.Get(p); ok {
+				return d.CheckHealth(ctx)
+			}
+			return nil
+		},
+	}
 }
 
 // waitTimeout 等 wg 和 extra 都结束，最多 d。超时返回 false。

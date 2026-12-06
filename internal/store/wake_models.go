@@ -53,6 +53,7 @@ type Attempt struct {
 	SesID           string    `gorm:"column:ses_id"`
 	SessionDecision string    `gorm:"column:session_decision"`
 	Model           string    `gorm:"column:model"`
+	Provider        string    `gorm:"column:provider"`
 	BatID           string    `gorm:"column:bat_id"`
 	ManifestID      string    `gorm:"column:ctx_manifest_id"`
 	State           string    `gorm:"column:state"`
@@ -69,7 +70,8 @@ func (Attempt) TableName() string { return "attempts" }
 type Session struct {
 	ID                      string          `gorm:"column:ses_id;primaryKey"`
 	Chat                    core.ChatKey    `gorm:"column:chat"`
-	ClaudeSessionID         string          `gorm:"column:claude_session_id"`
+	Provider                string          `gorm:"column:provider"`
+	ClaudeSessionID         string          `gorm:"column:claude_session_id"` // 外部会话 ID（不限 Claude）
 	Model                   string          `gorm:"column:model"`
 	SystemHash              string          `gorm:"column:system_hash"`
 	SystemParts             json.RawMessage `gorm:"column:system_parts_json;serializer:json"`
@@ -107,7 +109,7 @@ type Pause struct {
 
 func (Pause) TableName() string { return "pauses" }
 
-// BrainState 是大脑状态（05 §6.3），只有一行。
+// BrainState 是全局共享大脑阻断状态（05 §6.3），只有一行。
 type BrainState struct {
 	ID       int       `gorm:"column:id;primaryKey"`
 	State    string    `gorm:"column:state"`
@@ -122,13 +124,46 @@ type BrainState struct {
 
 func (BrainState) TableName() string { return "brain_state" }
 
+// BrainRuntime 是持久化的大脑热切换运行时状态（只有一行）。
+type BrainRuntime struct {
+	ID           int       `gorm:"column:id;primaryKey"`
+	Provider     string    `gorm:"column:provider"`
+	Gen          int64     `gorm:"column:gen"`
+	ModelChat    string    `gorm:"column:model_chat"`
+	ModelChatLow string    `gorm:"column:model_chat_low"`
+	ModelDigest  string    `gorm:"column:model_digest"`
+	ModelCheck   string    `gorm:"column:model_check"`
+	UpdatedBy    string    `gorm:"column:updated_by"`
+	UpdatedAt    time.Time `gorm:"column:updated_at;serializer:millis"`
+}
+
+func (BrainRuntime) TableName() string { return "brain_runtime" }
+
+// BrainProviderState 是各驱动自己的私有故障与租约状态。
+type BrainProviderState struct {
+	Provider string    `gorm:"column:provider;primaryKey"`
+	State    string    `gorm:"column:state"`
+	Ver      int64     `gorm:"column:ver"`
+	Since    time.Time `gorm:"column:since;serializer:millis"`
+	Reason   string    `gorm:"column:reason"`
+	RetryAt  time.Time `gorm:"column:retry_at;serializer:millis"`
+	ProbeAtt string    `gorm:"column:probe_att"`
+	CheckAtt string    `gorm:"column:check_att"`
+	Backoff  int64     `gorm:"column:probe_backoff_ms"`
+}
+
+func (BrainProviderState) TableName() string { return "brain_provider_states" }
+
 // AttemptRun 是一段运行的记录（05 §8.2）。
 type AttemptRun struct {
 	AttID           string          `gorm:"column:att_id;primaryKey"`
 	RunNo           int             `gorm:"column:run_no;primaryKey"`
 	Kind            string          `gorm:"column:kind"`
+	Provider        string          `gorm:"column:provider"`
 	ClaudeSessionID string          `gorm:"column:claude_session_id"`
 	Resumed         bool            `gorm:"column:resumed"`
+	Delivered       bool            `gorm:"column:delivered"`
+	UsageKnown      bool            `gorm:"column:usage_known"`
 	StartedAt       time.Time       `gorm:"column:started_at;serializer:millis"`
 	EndedAt         time.Time       `gorm:"column:ended_at;serializer:millis"`
 	ExitStatus      string          `gorm:"column:exit_status"`

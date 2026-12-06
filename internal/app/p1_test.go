@@ -68,7 +68,8 @@ func startP1With(t *testing.T, mod func(*config.Config), runs ...map[string]any)
 		mod(&cfg)
 	}
 	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("tok"), ClaudeToken: config.NewSecret("x"), ClaudeIssuedAt: time.Now().Format("2006-01-02")}, nil,
-		WithClaudeEnv("FAKE_CLAUDE_SCRIPT="+filepath.Join(dir, "script.json"), "FAKE_CLAUDE_STATE="+state))
+		WithClaudeEnv("FAKE_CLAUDE_SCRIPT="+filepath.Join(dir, "script.json"), "FAKE_CLAUDE_STATE="+state),
+		WithProxyCheck(nil))
 	if err != nil {
 		t.Fatal(err)
 	}

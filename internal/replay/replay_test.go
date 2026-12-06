@@ -49,12 +49,17 @@ type fakeBrain struct {
 	results []brain.Result
 }
 
-func (f *fakeBrain) Run(_ context.Context, spec brain.RunSpec) brain.Result {
+func (f *fakeBrain) Run(ctx context.Context, spec brain.RunSpec) brain.Result {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if spec.Raw { // 积压概要的运行
 		f.raw++
-		return brain.Result{OK: true, Text: f.rawText, Runs: []brain.RunRecord{{Delivered: true, ResultJSON: []byte(`{}`)}}}
+		r := brain.Result{OK: true, Text: f.rawText, Runs: []brain.RunRecord{{Provider: spec.Provider, Delivered: true, UsageKnown: true, ResultJSON: []byte(`{}`)}}}
+		if spec.Usage != nil {
+			_ = spec.Usage.MarkDelivering(ctx, 0)
+			_ = spec.Usage.RunEnd(ctx, 0, brain.Tokens{}, nil, true)
+		}
+		return r
 	}
 	f.specs = append(f.specs, spec)
 	r := brain.Result{OK: true, Reply: brain.ChatReply{Messages: []brain.ReplyMessage{{Text: "我也觉得"}}}}
@@ -62,7 +67,15 @@ func (f *fakeBrain) Run(_ context.Context, spec brain.RunSpec) brain.Result {
 		r, f.results = f.results[0], f.results[1:]
 	}
 	if len(r.Runs) == 0 {
-		r.Runs = []brain.RunRecord{{Delivered: true, ResultJSON: []byte(`{}`), Usage: brain.Tokens{Input: 100, Output: 10}}}
+		r.Runs = []brain.RunRecord{{Provider: spec.Provider, Delivered: true, UsageKnown: r.OK, ResultJSON: []byte(`{}`), Usage: brain.Tokens{Input: 100, Output: 10}}}
+	}
+	if spec.Usage != nil {
+		for _, run := range r.Runs {
+			if run.Delivered {
+				_ = spec.Usage.MarkDelivering(ctx, run.RunNo)
+			}
+			_ = spec.Usage.RunEnd(ctx, run.RunNo, run.Usage, run.ModelEnd, run.UsageKnown || r.OK)
+		}
 	}
 	return r
 }
@@ -464,5 +477,46 @@ func TestRunDigestBudgetProtectsCandidates(t *testing.T) {
 		if strings.Contains(string(sp.Prompt), "<digest ") {
 			t.Fatal("digest present")
 		}
+	}
+}
+
+func TestParseCandidateMultiProviderAndGate(t *testing.T) {
+	f := setup(t)
+	c1, err := f.s.ParseCandidate("sonnet")
+	if err != nil || c1.Provider != "claude" || c1.Model != "claude-sonnet-5-5" {
+		t.Fatalf("c1=%+v err=%v", c1, err)
+	}
+	c2, err := f.s.ParseCandidate("agy:gemini-2.5-pro@base-v2.md")
+	if err != nil || c2.Provider != "antigravity" || c2.Model != "gemini-2.5-pro" || !strings.HasSuffix(c2.Identity, "base-v2.md") {
+		t.Fatalf("c2=%+v err=%v", c2, err)
+	}
+	if _, err := f.s.ParseCandidate("unknown:foo"); err == nil {
+		t.Fatal("expected unsupported provider error")
+	}
+
+	// 验证候选级闸门触发中断/暂停保护
+	smp := f.importForward([]map[string]any{
+		node("A", 1000, "你们觉得呢"),
+		node("her", 2000, "我觉得不错"),
+	})
+	f.s.Approve(f.ctx, smp)
+	if _, err := f.s.Point(f.ctx, smp, 2, false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.s.run
+	r.CandidateGate = func(_ context.Context, provider string) string {
+		if provider == "antigravity" {
+			return "驱动 antigravity 状态 auth_failed"
+		}
+		return ""
+	}
+	f.s.SetRuntime(r)
+	if _, err := f.s.StartRun(f.ctx, []string{smp}, []string{"sonnet", "antigravity:gemini-2.5-pro"}, nil, RunOptions{Digest: "off"}); err != nil {
+		t.Fatal(err)
+	}
+	f.s.Wait()
+	runs, _ := store.List[store.ReplayRun](f.ctx, f.db, "", 0, "")
+	if len(runs) != 1 || runs[0].State != "interrupted" || !strings.Contains(runs[0].Reason, "antigravity") {
+		t.Fatalf("expected interrupted due to antigravity candidate gate, got %+v", runs)
 	}
 }

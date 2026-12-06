@@ -48,7 +48,7 @@ func start(t *testing.T) *env {
 	cfg.OneBot.ReconnectMin.Duration = 20 * time.Millisecond
 	cfg.OneBot.ReconnectMax.Duration = 50 * time.Millisecond
 	cfg.Ops.StatusInterval.Duration = 100 * time.Millisecond
-	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("tok"), ClaudeIssuedAt: time.Now().Format("2006-01-02")}, nil)
+	a, err := Build(ctx, cfg, config.Secrets{OneBotToken: config.NewSecret("tok"), ClaudeIssuedAt: time.Now().Format("2006-01-02")}, nil, WithProxyCheck(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,6 +160,55 @@ func TestCtlAndStatusFile(t *testing.T) {
 	s, err := ops.ReadStatusFile(filepath.Join(e.a.Paths.Data, "status.json"))
 	if err != nil || s.Channel.State != "online" || s.Chats.Active != 1 {
 		t.Fatalf("status file %+v %v", s, err)
+	}
+	if s.Brain.Provider != "claude" || s.Brain.Gen != 1 || s.Brain.State != "healthy" {
+		t.Fatalf("expected brain status in status.json, got %+v", s.Brain)
+	}
+}
+
+func TestCtlBrainHotSwitch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	f := fk.New("tok", selfQQ)
+	t.Cleanup(f.Close)
+	dir, err := os.MkdirTemp("", "cb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	bin := filepath.Join(dir, "fakeclaude.sh")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	cfg.Identity.SelfQQ, cfg.Identity.MaintainerQQ = selfQQ, maintQQ
+	cfg.Paths.Data = dir
+	cfg.OneBot.URL = f.URL()
+	cfg.Brain.ClaudeBin = bin
+	cfg.OneBot.ReconnectMin.Duration = 20 * time.Millisecond
+	cfg.OneBot.ReconnectMax.Duration = 50 * time.Millisecond
+	cfg.Ops.StatusInterval.Duration = 100 * time.Millisecond
+	a, err := Build(ctx, cfg, config.Secrets{
+		OneBotToken:    config.NewSecret("tok"),
+		ClaudeToken:    config.NewSecret("oauth-tok"),
+		ClaudeIssuedAt: time.Now().Format("2006-01-02"),
+	}, nil, WithProxyCheck(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); time.Sleep(100 * time.Millisecond); a.Close() })
+	go a.Run(ctx)
+	e := &env{t: t, ctx: ctx, fake: f, a: a}
+	e.wait(func() bool { st, _, _, _ := a.DB.ChannelState(ctx); return st == "online" })
+
+	if resp, err := ops.CallCtl(e.a.Paths.Sock, []string{"brain", "model", "chat", "claude-sonnet-5-5"}, 2*time.Second); err != nil || !strings.Contains(resp.Text, "claude-sonnet-5-5") {
+		t.Fatalf("brain model ctl %+v %v", resp, err)
+	}
+	if snap := e.a.Runtime.Snapshot(); snap.Gen != 2 || snap.ModelChat != "claude-sonnet-5-5" {
+		t.Fatalf("expected runtime updated, got %+v", snap)
+	}
+	if resp, err := ops.CallCtl(e.a.Paths.Sock, []string{"brain", "reload", "--force"}, 2*time.Second); err != nil || !strings.Contains(resp.Text, "gen=3") {
+		t.Fatalf("brain reload ctl %+v %v", resp, err)
 	}
 }
 

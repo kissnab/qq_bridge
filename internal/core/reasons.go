@@ -172,6 +172,8 @@ func init() {
 		"AUTH_CHECK_STARTED", "认证检查开始（05 §6.4）",
 		"AUTH_CHECK_OK", "认证检查通过",
 		"AUTH_CHECK_FAILED", "认证检查失败",
+		"BRAIN_SWITCHED", "切换大脑驱动或模型",
+		"BRAIN_RELOADED", "从配置文件重载大脑设置",
 		"CTX_OVER_BUDGET", "组装后仍超过总上限",
 		"CTX_NO_IDENTITY", "基础身份文件不存在",
 		"CTX_PEOPLE_BUDGET", "关系网条目放不下 <people> 的剩余空间",

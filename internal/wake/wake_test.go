@@ -41,7 +41,15 @@ func (f *fakeBrain) Run(ctx context.Context, spec brain.RunSpec) brain.Result {
 		}
 	}
 	if len(r.Runs) == 0 {
-		r.Runs = []brain.RunRecord{{Delivered: true, ResultJSON: []byte(`{}`)}}
+		r.Runs = []brain.RunRecord{{Provider: spec.Provider, Delivered: true, UsageKnown: r.OK, ResultJSON: []byte(`{}`)}}
+	}
+	if spec.Usage != nil {
+		for _, run := range r.Runs {
+			if run.Delivered {
+				_ = spec.Usage.MarkDelivering(ctx, run.RunNo)
+			}
+			_ = spec.Usage.RunEnd(ctx, run.RunNo, run.Usage, run.ModelEnd, run.UsageKnown || r.OK)
+		}
 	}
 	return r
 }

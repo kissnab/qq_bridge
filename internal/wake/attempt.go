@@ -27,7 +27,7 @@ const (
 )
 
 // execute 执行一次唤醒：同一个范围上的若干次尝试（03 §5）。
-func (o *Orchestrator) execute(ctx context.Context, w store.Wake, firstAtt string) {
+func (o *Orchestrator) execute(ctx context.Context, w store.Wake, firstAtt string, firstSnap RuntimeSnapshot) {
 	k := Kinds[w.Kind]
 	max := k.MaxAttempts
 	if max == 0 {
@@ -36,24 +36,29 @@ func (o *Orchestrator) execute(ctx context.Context, w store.Wake, firstAtt strin
 	counted := w.AttemptsCounted
 	for seq := 1; ; seq++ {
 		attID := firstAtt
+		snap := firstSnap
 		if seq > 1 {
 			attID = core.NewID("att") // 探测唤醒自己的重试也要重新取得租约（03 §4.3 第 6 步）
+			snap = o.rt.Snapshot()
 		}
 		if ctx.Err() != nil {
-			o.brain.endProbe(ctx, attID, probeNone)
+			o.brain.endProbe(ctx, snap.Provider, attID, probeNone)
 			o.requeue(context.WithoutCancel(ctx), w, "WAKE_SHUTDOWN", counted)
 			return
 		}
 		// 每一次尝试开始之前都过闸门（03 §4.2）
 		var g string
-		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { g = o.gate(ctx, tx, w, attID); return nil })
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+			snap, g = o.gate(ctx, tx, w, attID)
+			return nil
+		})
 		if g != "" {
-			o.brain.endProbe(ctx, attID, probeNone)
+			o.brain.endProbe(ctx, snap.Provider, attID, probeNone)
 			o.deferWake(ctx, w, g, counted, time.Time{})
 			return
 		}
-		out, class, delay := o.attempt(ctx, w, seq, attID)
-		o.brain.endProbe(ctx, attID, probeResult(out, class))
+		out, class, delay := o.attempt(ctx, w, seq, attID, snap)
+		o.brain.endProbe(ctx, snap.Provider, attID, probeResult(out, class))
 		switch out {
 		case outSucceeded:
 			return
@@ -113,30 +118,38 @@ func (o *Orchestrator) classOutcome(c brain.ErrorClass) (outcome, string, time.D
 	return outAbandon, "", 0, time.Time{} // invalid_output、max_turns、over_budget
 }
 
-func (o *Orchestrator) model() string {
-	if o.d.Ledger != nil {
-		if p, err := o.d.Ledger.Pro(context.Background()); err == nil && usage.Tier(p.Utilization) >= 0.6 {
-			return o.d.Config.ModelChatLow // P-25
+func (o *Orchestrator) model(ctx context.Context, snap RuntimeSnapshot) string {
+	if o.d.Ledger != nil && o.rt.Capabilities(snap.Provider).SupportsRateLimitWindow {
+		if p, err := o.d.Ledger.Pro(ctx, snap.Provider); err == nil && usage.Tier(p.Utilization) >= 0.6 {
+			return snap.ModelChatLow // P-25
 		}
 	}
-	return o.d.Config.ModelChat
+	return snap.ModelChat
 }
 
 // chooseSession 选择恢复还是新建（03 §6.2）。返回会话和关闭原因（新建时）。
-func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat core.ChatKey, sysHash string, parts map[string]string) (store.Session, bool, string, error) {
+func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat core.ChatKey, provider, model, sysHash string, parts map[string]string) (store.Session, bool, string, error) {
 	now := o.d.Clock.Now()
 	cur, ok, err := store.Get[store.Session](ctx, tx, "chat = ? AND state = ?", string(chat), "active")
 	if err != nil {
 		return store.Session{}, false, "", err
 	}
 	reason := ""
-	model := o.model()
+	caps := o.rt.Capabilities(provider)
 	if ok {
 		idle := now.Sub(cur.LastUsedAt)
 		if cur.LastUsedAt.IsZero() {
 			idle = now.Sub(cur.OpenedAt)
 		}
+		curProv := cur.Provider
+		if curProv == "" {
+			curProv = "claude"
+		}
 		switch {
+		case curProv != provider:
+			reason = "provider_changed"
+		case !caps.SupportsResume:
+			reason = "no_resume"
 		case cur.Model != model:
 			reason = "model_change"
 		case cur.SystemHash != sysHash:
@@ -173,18 +186,18 @@ func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat cor
 		}
 	}
 	pj, _ := json.Marshal(parts)
-	s := store.Session{ID: core.NewID("ses"), Chat: chat, Model: model, SystemHash: sysHash, SystemParts: pj, State: "active", OpenedAt: now, ModelUsage: json.RawMessage(`{}`)}
+	s := store.Session{ID: core.NewID("ses"), Chat: chat, Provider: provider, Model: model, SystemHash: sysHash, SystemParts: pj, State: "active", OpenedAt: now, ModelUsage: json.RawMessage(`{}`)}
 	if err := store.Insert(ctx, tx, &s); err != nil {
 		return store.Session{}, false, "", err
 	}
 	if reason == "" {
 		reason = "none"
 	}
-	return s, true, reason, o.decide(ctx, tx, "session", s.ID, "new", "SESSION_NEW", map[string]any{"reason": reason})
+	return s, true, reason, o.decide(ctx, tx, "session", s.ID, "new", "SESSION_NEW", map[string]any{"reason": reason, "provider": provider})
 }
 
 // attempt 执行一次尝试（03 §5 第 2–10 步）。返回结果、错误类别和延期或退避的时长。
-func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID string) (outcome, string, time.Duration) {
+func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID string, snap RuntimeSnapshot) (outcome, string, time.Duration) {
 	now := o.d.Clock.Now()
 	k := Kinds[w.Kind]
 	sys, sysHash, parts, err := o.d.Builder.System()
@@ -193,18 +206,19 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		if !errors.Is(err, ctxbuild.ErrNoIdentity) {
 			reason = err.Error()
 		}
-		_ = o.brain.ReportFault(ctx, BrainConfigError, reason)
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportShared(ctx, tx, BrainConfigError, reason) })
 		return outDefer, string(brain.ErrConfig), 0
 	}
-	att := store.Attempt{ID: attID, WakID: w.ID, Seq: seq, RangeFromSeq: w.RangeFromSeq, RangeToSeq: w.RangeToSeq, State: "preparing", Delivery: "none", StartedAt: now}
+	att := store.Attempt{ID: attID, WakID: w.ID, Seq: seq, Provider: snap.Provider, RangeFromSeq: w.RangeFromSeq, RangeToSeq: w.RangeToSeq, State: "preparing", Delivery: "none", StartedAt: now}
 	bat := store.Batch{ID: core.NewID("bat"), AttID: att.ID, State: "open", CreatedAt: now}
 	att.BatID = bat.ID
 	var ses store.Session
 	var newSes bool
+	model := o.model(ctx, snap)
 	err = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 		var reason string
 		var err error
-		ses, newSes, reason, err = o.chooseSession(ctx, tx, w.Chat, sysHash, parts)
+		ses, newSes, reason, err = o.chooseSession(ctx, tx, w.Chat, snap.Provider, model, sysHash, parts)
 		if err != nil {
 			return err
 		}
@@ -229,8 +243,8 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		}
 	}
 	// 第 4a 步：取舍（04 §4.7.2）。只读，不调用模型；需要积压概要时估算中已按上限计入
-	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Att: att.ID, Ses: ses.ID, NewSession: newSes, Chat: w.Chat, Kind: w.Kind,
-		FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers})
+	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider, DigestModel: snap.ModelDigest,
+		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers})
 	if err != nil {
 		o.endAttempt(ctx, att, bat, "", "ctx_error", false, false)
 		return outDefer, string(brain.ErrConfig), 0
@@ -240,7 +254,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if !newSes {
 		est = ses.ContextTokens + o.d.Ledger.OutCap() + plan.EstTokens
 	}
-	tracker, err := o.d.Ledger.Begin(ctx, att.ID, k.Scope, est, newSes)
+	tracker, err := o.d.Ledger.BeginFor(ctx, snap.Provider, att.ID, k.Scope, est, newSes)
 	if err != nil {
 		o.endAttempt(ctx, att, bat, "", "BUDGET_DEFERRED", false, false)
 		var ins *usage.ErrInsufficient
@@ -252,7 +266,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	// release 结束一次还没启动主运行的尝试：没有用量，结算即释放预留
 	release := func(reason string) {
 		o.endAttempt(ctx, att, bat, "", reason, false, false)
-		_ = tracker.Settle(context.WithoutCancel(ctx), false)
+		_ = tracker.Settle(context.WithoutCancel(ctx))
 	}
 	// 第 4b 步：积压概要。它有自己的编号和预留，不改这次尝试的交付状态；失败只是没有概要
 	if plan.NeedDigest {
@@ -265,15 +279,17 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		case errors.As(derr, &de) && de.Shared != "":
 			// 共享故障（认证、限额、代理）：按已有规则报告大脑状态，不再发一个明知会被拒绝的主请求（04 §4.7.6）
 			release("DIGEST_SHARED_FAULT")
-			_, _, delay := o.reportClass(ctx, de.Shared)
+			_, _, delay := o.reportClass(ctx, snap.Provider, snap.Gen, de.Shared)
 			return outDefer, string(de.Shared), delay
 		case derr != nil:
 			o.d.Log.Error("积压概要出错，按没有概要继续", "att", att.ID, "err", derr)
 		}
 		if invoked { // 概要实际调用过模型：启动主运行之前再看一次闸门
-			gated := o.fixGate(ctx, att.ID) != nil
-			if p, err := o.d.Ledger.Pro(ctx); err == nil && usage.Tier(p.Utilization) >= 0.9 {
-				gated = true
+			gated := o.fixGateFor(ctx, snap.Provider, att.ID) != nil
+			if o.rt.Capabilities(snap.Provider).SupportsRateLimitWindow {
+				if p, err := o.d.Ledger.Pro(ctx, snap.Provider); err == nil && (p.Rejected || usage.Tier(p.Utilization) >= 0.9) {
+					gated = true
+				}
 			}
 			if gated {
 				release("WAKE_GATED_AFTER_DIGEST")
@@ -285,7 +301,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	built, err := o.d.Builder.Compose(ctx, plan)
 	if err != nil {
 		if errors.Is(err, ctxbuild.ErrOverBudget) {
-			_ = o.brain.ReportFault(ctx, BrainConfigError, "CTX_OVER_BUDGET") // 03 §8：延期，不前移处理位置
+			_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportShared(ctx, tx, BrainConfigError, "CTX_OVER_BUDGET") }) // 03 §8：延期，不前移处理位置
 		}
 		release("ctx_error")
 		return outDefer, string(brain.ErrConfig), 0
@@ -314,10 +330,10 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 			Allowed: k.Tools, MaxCalls: o.d.Config.MaxToolCalls, Usage: tracker})
 		defer o.d.Gateway.Close(att.ID)
 	}
-	res := o.d.Brain.Run(ctx, brain.RunSpec{Wak: w.ID, Att: att.ID, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
+	res := o.d.Brain.Run(ctx, brain.RunSpec{Wak: w.ID, Att: att.ID, Provider: snap.Provider, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
 		Prompt: built.Prompt, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: tools, Token: token,
 		Refs: o.d.Builder.NewResolver(ctx, att.ID, ses.ID, w.Chat, built.ManifestID), ChineseContext: built.Chinese, Usage: tracker,
-		BeforeFix: func(ctx context.Context) error { return o.fixGate(ctx, att.ID) },
+		BeforeFix: func(ctx context.Context) error { return o.fixGateFor(ctx, snap.Provider, att.ID) },
 		BeforeDeliver: func(ctx context.Context, run int) error {
 			return o.d.DB.Write(ctx, func(tx *store.Tx) error {
 				if run == 0 {
@@ -340,7 +356,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 			// P1：发布只做本地操作，失败多半是数据库问题；按 publish_failed 挡住这个会话，等维护者处理（03 §9.2）
 			o.publishFailed(ctx, w, att, bat)
 		}
-		_ = tracker.Settle(context.WithoutCancel(ctx), false)
+		_ = tracker.Settle(context.WithoutCancel(ctx))
 		return outSucceeded, "", 0
 	}
 	// 失败（03 §8）
@@ -351,11 +367,11 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	delivered := res.Delivered()
 	keepSession := !delivered || (res.FailedRun == 0 && class == brain.ErrSpawnFailed)
 	o.endAttempt(ctx, att, bat, string(class), "ATTEMPT_FAILED", !keepSession, delivered)
-	_ = tracker.Settle(context.WithoutCancel(ctx), res.UsageUnknown())
+	_ = tracker.Settle(context.WithoutCancel(ctx))
 	if class == "shutdown" {
 		return outDefer, "shutdown", 0
 	}
-	out, _, delay := o.reportClass(ctx, class)
+	out, _, delay := o.reportClass(ctx, snap.Provider, snap.Gen, class)
 	if class == brain.ErrSessionLost {
 		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 			_, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "lost"}, "ses_id = ?", ses.ID)
@@ -596,15 +612,22 @@ func RecordRuns(ctx context.Context, db *store.DB, att string, res brain.Result)
 	ctx = context.WithoutCancel(ctx)
 	err := db.Write(ctx, func(tx *store.Tx) error {
 		for _, r := range res.Runs {
+			prov := r.Provider
+			if prov == "" {
+				prov = res.Provider
+			}
+			if prov == "" {
+				prov = "claude"
+			}
 			u, _ := json.Marshal(r.Usage)
 			mb, me := jsonObj(r.ModelBase), jsonObj(r.ModelEnd)
 			rj := r.ResultJSON
 			if rj == nil {
 				rj = json.RawMessage(`{}`)
 			}
-			if _, err := store.InsertIgnore(ctx, tx, &store.AttemptRun{AttID: att, RunNo: r.RunNo, Kind: r.Kind, ClaudeSessionID: r.SessionID, Resumed: r.Resumed,
-				StartedAt: r.StartedAt, EndedAt: r.EndedAt, ExitStatus: r.Exit, LocalStop: r.LocalStop, InitOK: r.InitOK, Result: rj, Usage: u,
-				ModelUsageBase: mb, ModelUsageEnd: me, ErrorClass: string(r.ErrorClass), InvalidRule: r.InvalidRule, LogPath: r.LogPath}); err != nil {
+			if _, err := store.InsertIgnore(ctx, tx, &store.AttemptRun{AttID: att, RunNo: r.RunNo, Provider: prov, Kind: r.Kind, ClaudeSessionID: r.SessionID, Resumed: r.Resumed,
+				StartedAt: r.StartedAt, EndedAt: r.EndedAt, ExitStatus: r.Exit, LocalStop: r.LocalStop, InitOK: r.InitOK, Delivered: r.Delivered, UsageKnown: r.UsageKnown,
+				Result: rj, Usage: u, ModelUsageBase: mb, ModelUsageEnd: me, ErrorClass: string(r.ErrorClass), InvalidRule: r.InvalidRule, LogPath: r.LogPath}); err != nil {
 				return err
 			}
 		}
@@ -615,13 +638,13 @@ func RecordRuns(ctx context.Context, db *store.DB, att string, res brain.Result)
 	}
 }
 
-// fixGate 是校正运行的条件（03 §5.1）：没有全局暂停；大脑仍是 healthy，或者 limited 并且这次尝试持有探测租约。
+// fixGateFor 是校正运行的条件（03 §5.1）：没有全局暂停；对应驱动仍是 healthy，或者 limited 并且这次尝试持有探测租约。
 // 剩余时间、轮数和预留由 05 和账本检查。
-func (o *Orchestrator) fixGate(ctx context.Context, att string) error {
+func (o *Orchestrator) fixGateFor(ctx context.Context, provider, att string) error {
 	if o.Paused(ctx) {
 		return errors.New("WAKE_PAUSED")
 	}
-	bs, err := o.brain.Get(ctx)
+	bs, err := o.brain.effectiveIn(ctx, o.d.DB, provider)
 	if err != nil {
 		return err
 	}
@@ -639,21 +662,41 @@ func (o *Orchestrator) Paused(ctx context.Context) bool {
 }
 
 // FixGate 是校正运行的条件，给不经过编排器的调用方（回放）用；它们不持有探测租约，只有 healthy 能通过。
-func (o *Orchestrator) FixGate(ctx context.Context) error { return o.fixGate(ctx, "") }
+func (o *Orchestrator) FixGate(ctx context.Context) error {
+	return o.fixGateFor(ctx, o.rt.Snapshot().Provider, "")
+}
+
+// FixGateFor 按指定驱动检查校正运行条件（供跨驱动回放使用）。
+func (o *Orchestrator) FixGateFor(ctx context.Context, provider string) error {
+	return o.fixGateFor(ctx, provider, "")
+}
 
 // reportClass 按错误类别更新大脑状态（03 §8、05 §6.3），返回尝试的结果和延期时长。主运行和积压概要的共享故障都走这里。
-func (o *Orchestrator) reportClass(ctx context.Context, class brain.ErrorClass) (outcome, string, time.Duration) {
+func (o *Orchestrator) reportClass(ctx context.Context, provider string, gen int64, class brain.ErrorClass) (outcome, string, time.Duration) {
 	out, bstate, delay, retryAt := o.classOutcome(class)
+	if bstate == "" {
+		return out, bstate, delay
+	}
+	if bstate == BrainGatewayDown {
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportShared(ctx, tx, bstate, string(class)) })
+		return out, bstate, delay
+	}
+	// 代际屏障：切走再切回同一驱动（gen 已递增）时，旧代际的晚到失败不能污染新代际状态。
+	if gen > 0 && o.rt != nil {
+		if cur := o.rt.Snapshot(); cur.Provider == provider && cur.Gen != gen {
+			return out, bstate, delay
+		}
+	}
 	if bstate == BrainLimited {
 		if o.d.Ledger != nil {
-			if p, err := o.d.Ledger.Pro(ctx); err == nil {
+			if p, err := o.d.Ledger.Pro(ctx, provider); err == nil {
 				retryAt = p.RetryAt
 			}
 		}
-		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportLimited(ctx, tx, string(class), retryAt) })
-	} else if bstate != "" {
-		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.Report(ctx, tx, bstate, string(class), retryAt) })
+		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportLimitedProvider(ctx, tx, provider, string(class), retryAt) })
+		return out, bstate, delay
 	}
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportProvider(ctx, tx, provider, bstate, string(class), retryAt) })
 	return out, bstate, delay
 }
 

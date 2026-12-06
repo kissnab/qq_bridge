@@ -32,17 +32,23 @@ type Brain interface {
 
 // Runtime 是回放需要的正式空间的接口：都是只读的，或者只能在“回放”额度范围内写（00 §9.1）。
 type Runtime struct {
-	Identity     core.Identity // 正式的身份：只用于 from-chat 判断哪个是她
-	IdentityPath string        // 基础身份；候选没指定版本时用它在运行开始时的快照
-	Ledger       *usage.Ledger
-	// Runner 为一个候选创建运行器：独立的 Claude 配置目录（T-35）、尝试目录和网关地址。
+	Identity       core.Identity // 正式的身份：只用于 from-chat 判断哪个是她
+	IdentityPath   string        // 基础身份；候选没指定版本时用它在运行开始时的快照
+	Ledger         *usage.Ledger
+	Reg            *brain.Registry
+	ActiveProvider func() string
+	DigestProvider string
+	DigestModel    string
+	// Runner 为一个候选创建运行器：独立的配置目录（T-35）、尝试目录和网关地址。
 	Runner func(configDir, attemptRoot, workDir, gatewayURL string, toolTimeout time.Duration) Brain
 	// Gate 是闸门（03 §4.2）：读取正式空间的大脑状态和 Pro 窗口，只读。不能运行时返回原因。
-	Gate      func(ctx context.Context) string
-	GateEvery time.Duration // 闸门不通过时多久再看一次
-	// FixGate 是格式校正之前的检查（03 §5.1）：全局暂停或大脑不健康时不校正，这一次按基础设施阻断处理。
-	FixGate func(ctx context.Context) error
-	Ctx     ctxbuild.Config
+	Gate          func(ctx context.Context) string
+	CandidateGate func(ctx context.Context, provider string) string // 按候选驱动检查状态与限额窗口
+	GateEvery     time.Duration                                    // 闸门不通过时多久再看一次
+	// FixGate / FixGateFor 是格式校正之前的检查（03 §5.1）：全局暂停或大脑不健康时不校正，这一次按基础设施阻断处理。
+	FixGate    func(ctx context.Context) error
+	FixGateFor func(ctx context.Context, provider string) error
+	Ctx        ctxbuild.Config
 }
 
 // SetRuntime 设置回放的运行环境。
@@ -61,9 +67,10 @@ var (
 
 const replayKind = "replay_chat"
 
-// Candidate 是一组候选配置（11 §5.1）：模型和基础身份的版本。
+// Candidate 是一组候选配置（11 §5.1）：驱动、模型和基础身份的版本。
 type Candidate struct {
 	Name     string
+	Provider string
 	Model    string
 	Identity string // 基础身份文件；为空时用运行开始时的快照
 	NoDigest bool   // 不带积压概要（04 §4.7.8 的有无比较）
@@ -77,15 +84,46 @@ type RunOptions struct {
 
 var modelAlias = map[string]string{"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
 
-// ParseCandidate 解析 <模型>[@<身份文件>]：模型可以是 opus、sonnet、haiku 或完整的模型名；身份文件在基础身份所在的目录中。
-func (s *Service) ParseCandidate(spec string) (Candidate, error) {
-	m, ident, _ := strings.Cut(spec, "@")
-	c := Candidate{Name: spec, Model: m}
-	if full, ok := modelAlias[m]; ok {
-		c.Model = full
+func normalizeProvider(p string) string {
+	switch p {
+	case "", "claude":
+		return "claude"
+	case "agy", "antigravity":
+		return "antigravity"
+	default:
+		return p
 	}
-	if !strings.HasPrefix(c.Model, "claude-") {
-		return c, fmt.Errorf("不认识的模型 %q", m)
+}
+
+// ParseCandidate 解析 [<provider>:]<模型>[@<身份文件>]：claude 的模型可以是 opus、sonnet、haiku 或完整模型名；身份文件在基础身份所在的目录中。
+func (s *Service) ParseCandidate(spec string) (Candidate, error) {
+	left, ident, _ := strings.Cut(spec, "@")
+	prov, modelSpec, hasProv := strings.Cut(left, ":")
+	if !hasProv {
+		prov, modelSpec = "claude", left
+	} else {
+		prov = normalizeProvider(prov)
+	}
+	c := Candidate{Name: spec, Provider: prov, Model: modelSpec}
+	if prov == "claude" {
+		if full, ok := modelAlias[modelSpec]; ok {
+			c.Model = full
+		}
+		if !strings.HasPrefix(c.Model, "claude-") {
+			return c, fmt.Errorf("不认识的模型 %q", modelSpec)
+		}
+	} else {
+		if prov != "antigravity" && (s.run.Reg == nil || func() bool { _, ok := s.run.Reg.Get(prov); return !ok }()) {
+			return c, fmt.Errorf("不支持的驱动 %q", prov)
+		}
+		if c.Model == "" {
+			return c, fmt.Errorf("模型不能为空 %q", spec)
+		}
+	}
+	if s.run.Reg != nil {
+		if _, ok := s.run.Reg.Get(prov); !ok {
+			return c, fmt.Errorf("驱动 %s 未注册", prov)
+		}
 	}
 	if ident != "" {
 		if strings.Contains(ident, "/") || strings.Contains(ident, "..") {
@@ -210,12 +248,28 @@ func (s *Service) StartRun(ctx context.Context, samples []string, cands []string
 	if err != nil {
 		return "", err
 	}
+	digestProv, digestModel := s.digestSpec()
 	s.runs.Add(1)
 	go func() {
 		defer s.runs.Done()
-		s.execute(ctx, rpl, dir, pts, cs, opt)
+		s.execute(ctx, rpl, dir, pts, cs, opt, digestProv, digestModel)
 	}()
 	return fmt.Sprintf("回放 %s：%d 个判断点 × %d 个候选，在后台依次执行。完成后用 replay export / report 查看", rpl, len(pts), len(cs)), nil
+}
+
+func (s *Service) digestSpec() (string, string) {
+	p := s.run.DigestProvider
+	if p == "" && s.run.ActiveProvider != nil {
+		p = normalizeProvider(s.run.ActiveProvider())
+	}
+	if p == "" {
+		p = "claude"
+	}
+	m := s.run.DigestModel
+	if m == "" {
+		m = "claude-haiku-5-5"
+	}
+	return p, m
 }
 
 // Wait 等待后台的回放结束（测试用）。
@@ -246,9 +300,9 @@ var infraClasses = map[brain.ErrorClass]bool{brain.ErrGated: true, brain.ErrProx
 
 const infraRetries = 3
 
-func (s *Service) execute(ctx context.Context, rpl, dir string, pts []point, cs []Candidate, opt RunOptions) {
+func (s *Service) execute(ctx context.Context, rpl, dir string, pts []point, cs []Candidate, opt RunOptions, digestProv, digestModel string) {
 	for _, p := range pts {
-		items, stop := s.runPoint(ctx, rpl, dir, p, cs, opt)
+		items, stop := s.runPoint(ctx, rpl, dir, p, cs, opt, digestProv, digestModel)
 		if stop != "" {
 			// 停止或基础设施持续阻断：没完成的候选保持 pending，不算候选的失败（11 §5.3，评审 C-10）；需要时重新运行
 			s.setRun(ctx, rpl, "interrupted", stop)
@@ -271,13 +325,13 @@ type pointState struct {
 }
 
 // runPoint 运行一个判断点上的所有候选，包括基础设施阻断后的重试。stop 不为空表示整个回放应该停下（原因写给维护者）。
-func (s *Service) runPoint(ctx context.Context, rpl, dir string, p point, cs []Candidate, opt RunOptions) ([]store.ReplayItem, string) {
+func (s *Service) runPoint(ctx context.Context, rpl, dir string, p point, cs []Candidate, opt RunOptions, digestProv, digestModel string) ([]store.ReplayItem, string) {
 	st := &pointState{done: map[string]store.ReplayItem{}}
 	for try := 0; ; try++ {
 		if !s.waitGate(ctx, rpl) {
 			return nil, "shutdown"
 		}
-		infra := s.pointOnce(ctx, rpl, dir, p, cs, opt, st)
+		infra := s.pointOnce(ctx, rpl, dir, p, cs, opt, digestProv, digestModel, st)
 		if infra == "" {
 			items := make([]store.ReplayItem, len(cs))
 			for i, c := range cs {
@@ -303,7 +357,7 @@ func (s *Service) runPoint(ctx context.Context, rpl, dir string, p point, cs []C
 // pointOnce 走一遍判断点（04 §4.7.8）：先为所有还没完成的候选建空间、取舍并取得主运行预留，
 // 再用剩余额度定下这个判断点的概要（生成一次，其他候选用同一份；生成不了就统一不带），最后逐个运行。
 // 返回不为空表示基础设施阻断，稍后重试；已经完成的候选留在 st.done 中。
-func (s *Service) pointOnce(ctx context.Context, rpl, dir string, p point, cs []Candidate, opt RunOptions, st *pointState) string {
+func (s *Service) pointOnce(ctx context.Context, rpl, dir string, p point, cs []Candidate, opt RunOptions, digestProv, digestModel string, st *pointState) string {
 	var prs []*prepared
 	defer func() {
 		for _, pr := range prs {
@@ -314,7 +368,7 @@ func (s *Service) pointOnce(ctx context.Context, rpl, dir string, p point, cs []
 		if _, ok := st.done[c.Name]; ok {
 			continue
 		}
-		pr, infra := s.prepare(ctx, rpl, dir, p, c, opt, st)
+		pr, infra := s.prepare(ctx, rpl, dir, p, c, opt, digestProv, digestModel, st)
 		if pr != nil {
 			prs = append(prs, pr)
 		}
@@ -546,7 +600,7 @@ type prepared struct {
 // release 关闭空间；预留还没结算（主运行没有启动）时结算以释放。
 func (pr *prepared) release(ctx context.Context) {
 	if pr.tracker != nil && !pr.settled {
-		_ = pr.tracker.Settle(context.WithoutCancel(ctx), false)
+		_ = pr.tracker.Settle(context.WithoutCancel(ctx))
 		pr.settled = true
 	}
 	if pr.sp != nil {
@@ -556,8 +610,13 @@ func (pr *prepared) release(ctx context.Context) {
 }
 
 // prepare 建回放空间、取舍、取得主运行预留。infra 不为空表示基础设施阻断。
-func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candidate, opt RunOptions, st *pointState) (*prepared, string) {
+func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candidate, opt RunOptions, digestProv, digestModel string, st *pointState) (*prepared, string) {
 	pr := &prepared{c: c, it: store.ReplayItem{RplID: rpl, SmpID: p.smp.ID, Seq: p.seq, Candidate: c.Name, State: "failed"}}
+	if s.run.CandidateGate != nil {
+		if why := s.run.CandidateGate(ctx, c.Provider); why != "" {
+			return pr, why
+		}
+	}
 	pr.cdir = filepath.Join(dir, fmt.Sprintf("%s-%d", p.smp.ID, p.seq), safeName(c.Name))
 	sp, h, err := s.build(ctx, pr.cdir, p)
 	if err != nil {
@@ -578,8 +637,8 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 	pr.b = ctxbuild.New(sp.db, ccfg, spaceIdentity, fixedClock{sp.at.Add(time.Minute)})
 	pr.b.SetRelations(relations.New(filepath.Join(pr.cdir, "relations"), nil, nil))
 	if !c.NoDigest {
-		// 概要用自己的 Claude 配置目录；运行记录写在回放空间里，用量只在“回放”范围
-		dr := s.run.Runner(filepath.Join(dir, "claude", "_digest"), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), "", 0)
+		// 概要用冻结驱动的配置目录；运行记录写在回放空间里，用量只在“回放”范围
+		dr := s.run.Runner(filepath.Join(dir, safeName(digestProv), "_digest"), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), "", 0)
 		pr.b.SetDigester(digest.New(sp.db, dr, s.run.Ledger, digest.DefaultConfig(), nil, s.log))
 	}
 	sys, _, parts, err := pr.b.System()
@@ -588,7 +647,7 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 		return pr, "身份文件不可用"
 	}
 	pr.sys = sys
-	ph, _ := json.Marshal(map[string]any{"model": c.Model, "parts": parts})
+	ph, _ := json.Marshal(map[string]any{"provider": c.Provider, "model": c.Model, "parts": parts})
 	ch := sha256.Sum256(ph)
 	pr.it.CandHash = hex.EncodeToString(ch[:])
 	pr.it.AttID = core.NewID("att")
@@ -600,14 +659,14 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 	if opt.Backlog {
 		from = 0
 	}
-	pr.plan, err = pr.b.Plan(ctx, ctxbuild.BuildSpec{Att: pr.it.AttID, Ses: "ses_replay", NewSession: true, Chat: spaceChat, Kind: replayKind,
+	pr.plan, err = pr.b.Plan(ctx, ctxbuild.BuildSpec{Att: pr.it.AttID, Ses: "ses_replay", NewSession: true, Provider: digestProv, DigestModel: digestModel, Chat: spaceChat, Kind: replayKind,
 		FromSeq: from, ToSeq: sp.cut, Triggers: trig})
 	if err != nil {
 		pr.it.ErrorClass, pr.final = "ctx", true
 		return pr, ""
 	}
 	// 用量：正式账本的受限接口，只在“回放”额度范围内（00 §9.1）。在概要之前预留
-	pr.tracker, err = s.run.Ledger.Begin(ctx, pr.it.AttID, usage.ScopeReplay, pr.plan.EstTokens+int64(len(sys)/2)+500, true)
+	pr.tracker, err = s.run.Ledger.BeginFor(ctx, c.Provider, pr.it.AttID, usage.ScopeReplay, pr.plan.EstTokens+int64(len(sys)/2)+500, true)
 	if err != nil {
 		pr.tracker = nil
 		return pr, "回放额度不足"
@@ -643,16 +702,21 @@ func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.R
 	tok, tools := gw.Open(gateway.OpenSpec{Att: att, Wak: "replay", Ses: ses, Manifest: built.ManifestID, Chat: spaceChat, Kind: replayKind,
 		Allowed: []string{"history_search"}, MaxCalls: 4, Usage: tracker})
 	defer gw.Close(att)
-	runner := s.run.Runner(filepath.Join(dir, "claude", safeName(c.Name)), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), url, gw.MaxTimeout())
-	res := runner.Run(ctx, brain.RunSpec{Wak: "replay", Att: att, Model: c.Model, SystemPrompt: pr.sys, Prompt: built.Prompt,
+	beforeFix := s.run.FixGate
+	if s.run.FixGateFor != nil {
+		prov := c.Provider
+		beforeFix = func(ctx context.Context) error { return s.run.FixGateFor(ctx, prov) }
+	}
+	runner := s.run.Runner(filepath.Join(dir, safeName(c.Provider), safeName(c.Name)), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), url, gw.MaxTimeout())
+	res := runner.Run(ctx, brain.RunSpec{Provider: c.Provider, Wak: "replay", Att: att, Model: c.Model, SystemPrompt: pr.sys, Prompt: built.Prompt,
 		Deadline: time.Now().Add(120 * time.Second), MaxTurns: 8, Tools: tools, Token: tok, Refs: b.NewResolver(ctx, att, ses, spaceChat, built.ManifestID),
-		ChineseContext: built.Chinese, Usage: tracker, BeforeFix: s.run.FixGate})
+		ChineseContext: built.Chinese, Usage: tracker, BeforeFix: beforeFix})
 	for _, r := range res.Runs {
 		u := r.Usage
 		it.InputTokens += u.Input + u.CacheWrite + u.CacheRead
 		it.OutputTokens += u.Output
 	}
-	_ = tracker.Settle(context.WithoutCancel(ctx), res.UsageUnknown())
+	_ = tracker.Settle(context.WithoutCancel(ctx))
 	pr.settled = true
 	if len(res.Runs) > 0 && res.Runs[0].InvalidRule != "" {
 		it.MainInvalid = true

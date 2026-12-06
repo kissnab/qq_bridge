@@ -55,6 +55,7 @@ func (Settlement) TableName() string { return "settlements" }
 
 // ProWindow 是一个 Pro 使用率窗口（00 §6.2）。Utilization 为 nil 表示没有使用率。
 type ProWindow struct {
+	Provider    string    `gorm:"column:provider;primaryKey"`
 	Name        string    `gorm:"column:name;primaryKey"`
 	Utilization *float64  `gorm:"column:utilization"`
 	Status      string    `gorm:"column:status"`
@@ -64,6 +65,17 @@ type ProWindow struct {
 }
 
 func (ProWindow) TableName() string { return "pro_windows" }
+
+// ReservationRun 是正式账本内的运行段交付与用量完整标记。
+type ReservationRun struct {
+	AttID      string    `gorm:"column:att_id;primaryKey"`
+	RunNo      int       `gorm:"column:run_no;primaryKey"`
+	Delivered  bool      `gorm:"column:delivered"`
+	UsageKnown bool      `gorm:"column:usage_known"`
+	UpdatedAt  time.Time `gorm:"column:updated_at;serializer:millis"`
+}
+
+func (ReservationRun) TableName() string { return "reservation_runs" }
 
 // InsertUsageRequest 写入一次请求；同一次尝试中 message.id 重复时不写入，返回 false。
 func (t *Tx) InsertUsageRequest(ctx context.Context, u *UsageRequest) (bool, error) {
@@ -145,8 +157,11 @@ func (db *DB) GetSettlement(ctx context.Context, att string) (Settlement, bool, 
 
 // UpsertProWindow 保存一个 Pro 窗口。
 func (t *Tx) UpsertProWindow(ctx context.Context, w ProWindow) error {
+	if w.Provider == "" {
+		w.Provider = "claude"
+	}
 	g := t.q(ctx)
-	_, ok, err := get[ProWindow](g, "name = ?", w.Name)
+	_, ok, err := get[ProWindow](g, "provider = ? AND name = ?", w.Provider, w.Name)
 	if err != nil {
 		return err
 	}
@@ -157,11 +172,38 @@ func (t *Tx) UpsertProWindow(ctx context.Context, w ProWindow) error {
 	if w.Utilization != nil { // 没有使用率就不更新这个窗口的使用率，不当作 0（00 §6.2）
 		set["utilization"] = *w.Utilization
 	}
-	_, err = updateWhere[ProWindow](g, set, "name = ?", w.Name)
+	_, err = updateWhere[ProWindow](g, set, "provider = ? AND name = ?", w.Provider, w.Name)
 	return err
 }
 
 // ProWindows 返回所有 Pro 窗口。
 func (db *DB) ProWindows(ctx context.Context) ([]ProWindow, error) {
-	return list[ProWindow](db.read(ctx), "name", 0, "")
+	return list[ProWindow](db.read(ctx), "provider, name", 0, "")
+}
+
+// UpsertReservationRun 记录或刷新运行段的交付与用量状态。
+func (t *Tx) UpsertReservationRun(ctx context.Context, rr ReservationRun) error {
+	g := t.q(ctx)
+	_, ok, err := get[ReservationRun](g, "att_id = ? AND run_no = ?", rr.AttID, rr.RunNo)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return insert(g, &rr)
+	}
+	_, err = updateWhere[ReservationRun](g, map[string]any{"delivered": rr.Delivered, "usage_known": rr.UsageKnown, "updated_at": ms(rr.UpdatedAt)},
+		"att_id = ? AND run_no = ?", rr.AttID, rr.RunNo)
+	return err
+}
+
+// MarkReservationRunKnown 仅在运行段已存在且已交付时标记用量为已知。
+func (t *Tx) MarkReservationRunKnown(ctx context.Context, attID string, runNo int, at time.Time) error {
+	_, err := updateWhere[ReservationRun](t.q(ctx), map[string]any{"usage_known": true, "updated_at": ms(at)},
+		"att_id = ? AND run_no = ? AND delivered = ?", attID, runNo, true)
+	return err
+}
+
+// ReservationRuns 返回一次尝试的全部交付运行段记录。
+func (t *Tx) ReservationRuns(ctx context.Context, attID string) ([]ReservationRun, error) {
+	return list[ReservationRun](t.q(ctx), "run_no", 0, "att_id = ?", attID)
 }

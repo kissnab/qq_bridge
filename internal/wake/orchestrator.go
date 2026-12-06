@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
 	"github.com/kissnab/claude_bridge/internal/gateway"
@@ -76,6 +77,7 @@ func DefaultConfig() Config {
 type Deps struct {
 	DB       *store.DB
 	Brain    Brain
+	Runtime  *RuntimeStore
 	Builder  *ctxbuild.Builder
 	Ledger   *usage.Ledger
 	Stager   Stager
@@ -90,6 +92,7 @@ type Deps struct {
 // Orchestrator 是唤醒编排器。
 type Orchestrator struct {
 	d      Deps
+	rt     *RuntimeStore
 	brain  *BrainStates
 	kick   chan struct{}
 	mu     sync.Mutex
@@ -109,11 +112,37 @@ func New(d Deps) *Orchestrator {
 	if d.Config.Slots == 0 {
 		d.Config = DefaultConfig()
 	}
-	return &Orchestrator{d: d, brain: &BrainStates{db: d.DB, clock: d.Clock}, kick: make(chan struct{}, 1), active: map[core.ChatKey]bool{}}
+	rt := d.Runtime
+	if rt == nil {
+		cfg := config.Defaults()
+		if d.Config.ModelChat != "" {
+			cfg.Brain.Claude.ModelChat = d.Config.ModelChat
+		}
+		if d.Config.ModelChatLow != "" {
+			cfg.Brain.Claude.ModelChatLow = d.Config.ModelChatLow
+		}
+		rt = NewRuntimeStore(d.DB, cfg, nil, d.Ledger, d.Clock, d.Log)
+		if d.DB != nil {
+			_ = rt.Init(context.Background())
+		}
+	}
+	return &Orchestrator{
+		d:      d,
+		rt:     rt,
+		brain:  &BrainStates{db: d.DB, clock: d.Clock, rt: rt, ledger: d.Ledger},
+		kick:   make(chan struct{}, 1),
+		active: map[core.ChatKey]bool{},
+	}
 }
 
 // BrainStates 返回大脑状态的读写入口。
 func (o *Orchestrator) BrainStates() *BrainStates { return o.brain }
+
+// Runtime 返回大脑运行时配置管理器。
+func (o *Orchestrator) Runtime() *RuntimeStore { return o.rt }
+
+// Poke 唤醒调度循环（例如热切换后立即重评估 deferred 唤醒）。
+func (o *Orchestrator) Poke() { o.wakeUp() }
 
 func (o *Orchestrator) wakeUp() {
 	select {
@@ -300,6 +329,7 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 	now := o.d.Clock.Now()
 	started := false
 	var run store.Wake
+	var firstSnap RuntimeSnapshot
 	firstAtt := core.NewID("att") // 第一次尝试的编号先定下来：探测租约在开始的事务中就记在它名下（03 §4.3 第 2 步）
 	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
 		cur, ok, err := store.Get[store.Wake](ctx, tx, "wak_id = ?", w.ID)
@@ -340,7 +370,8 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 			cur.Triggers = keep
 			recompute(&cur, time.Time{})
 		}
-		if g := o.gate(ctx, tx, cur, firstAtt); g != "" {
+		snap, g := o.gate(ctx, tx, cur, firstAtt)
+		if g != "" {
 			if g == "WAKE_CHAT_INACTIVE" {
 				_, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateCancelled, "end_reason": g, "ended_at": store.Ms(now)}, "wak_id = ?", cur.ID)
 				return err
@@ -370,8 +401,8 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 			return err
 		}
 		cur.State, cur.RangeFromSeq, cur.RangeToSeq, cur.StartedAt = StateRunning, ps, to, now
-		run, started = cur, true
-		return o.decide(ctx, tx, "wake", cur.ID, "running", "WAKE_STARTED", map[string]any{"from": ps, "to": to})
+		run, firstSnap, started = cur, snap, true
+		return o.decide(ctx, tx, "wake", cur.ID, "running", "WAKE_STARTED", map[string]any{"from": ps, "to": to, "provider": snap.Provider, "gen": snap.Gen})
 	})
 	if err != nil {
 		o.d.Log.Error("开始唤醒失败", "wake", w.ID, "err", err)
@@ -392,31 +423,38 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 			o.mu.Unlock()
 			o.wakeUp()
 		}()
-		o.execute(ctx, run, firstAtt)
+		o.execute(ctx, run, firstAtt, firstSnap)
 	}()
 	return true
 }
 
-// gate 是每次尝试之前的闸门（03 §4.2）。返回不通过的原因码，通过时为空。
+// gate 是每次尝试之前的闸门（03 §4.2）。返回本次准入锁定的运行时快照和不通过的原因码（通过时原因码为空）。
 // att 是将要开始的尝试：大脑是 limited 时，它可以在同一个事务中取得探测租约（03 §4.3）。
-func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att string) string {
+func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att string) (RuntimeSnapshot, string) {
 	now := o.d.Clock.Now()
+	snap, err := o.rt.SnapshotTx(ctx, tx)
+	if err != nil {
+		return snap, "WAKE_BRAIN_DOWN"
+	}
 	if !o.d.Identity.IsMaintainerChat(w.Chat) {
 		if c, ok, _ := tx.GetChat(ctx, w.Chat); !ok || c.Status != store.ChatActive {
-			return "WAKE_CHAT_INACTIVE"
+			return snap, "WAKE_CHAT_INACTIVE"
 		}
 	}
 	if p, ok, _ := store.Get[store.Pause](ctx, tx, "id = 1"); ok && now.Before(p.Until) {
-		return "WAKE_PAUSED"
+		return snap, "WAKE_PAUSED"
 	}
 	if cs, ok, _ := store.Get[store.ChatState](ctx, tx, "chat = ?", string(w.Chat)); ok && now.Before(cs.MutedUntil) {
-		return "WAKE_MUTED"
+		return snap, "WAKE_MUTED"
 	}
 	if n, _ := store.Count[store.Batch](ctx, tx, "state IN ? AND att_id IN (SELECT att_id FROM attempts WHERE wak_id IN (SELECT wak_id FROM wakes WHERE chat = ?))",
 		[]string{"committed", "publish_failed"}, string(w.Chat)); n > 0 {
-		return "WAKE_PUBLISH_PENDING"
+		return snap, "WAKE_PUBLISH_PENDING"
 	}
-	bs, _ := o.brain.get(ctx, tx)
+	bs, err := o.brain.effectiveIn(ctx, tx, snap.Provider)
+	if err != nil {
+		return snap, "WAKE_BRAIN_DOWN"
+	}
 	probe, acquire := false, false
 	switch {
 	case bs.State == BrainHealthy:
@@ -425,29 +463,30 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	case bs.State == BrainLimited && att != "" && bs.ProbeAtt == "" && bs.CheckAtt == "" && (bs.RetryAt.IsZero() || !now.Before(bs.RetryAt)):
 		probe, acquire = true, true
 	default:
-		return "WAKE_BRAIN_DOWN"
+		return snap, "WAKE_BRAIN_DOWN"
 	}
 	// Pro 刹车：探测按 0.9 以下的档位判断（03 §4.3 第 2 步）。P1 的范围只在 0.9 起暂停，所以探测不受刹车影响
-	if !probe && o.d.Ledger != nil {
-		if pro, err := o.d.Ledger.Pro(ctx); err == nil {
+	if !probe && o.d.Ledger != nil && o.rt.Capabilities(snap.Provider).SupportsRateLimitWindow {
+		if pro, err := o.d.Ledger.ProIn(ctx, tx, snap.Provider); err == nil {
 			tier := usage.Tier(pro.Utilization)
 			if pro.Rejected || tier >= 0.9 {
-				return "PRO_BRAKE" // P1 的范围都是“有人找她和正在聊的会话”，只在 0.9 起暂停（03 §4.2）
+				return snap, "PRO_BRAKE" // P1 的范围都是“有人找她和正在聊的会话”，只在 0.9 起暂停（03 §4.2）
 			}
 		}
 	}
 	if acquire {
 		// 其余闸门都通过之后才取租约，所以不会“拿了租约却被后面的闸门挡住”（03 §4.3 第 2 步）
-		n, err := store.Update[store.BrainState](ctx, tx, map[string]any{"probe_att": att}, "id = 1 AND state = ? AND probe_att = ? AND check_att = ?", BrainLimited, "", "")
+		n, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{"probe_att": att},
+			"provider = ? AND state = ? AND probe_att = ? AND check_att = ?", snap.Provider, BrainLimited, "", "")
 		if err != nil || n == 0 {
-			return "WAKE_BRAIN_DOWN"
+			return snap, "WAKE_BRAIN_DOWN"
 		}
 		if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"probe": true}, "wak_id = ?", w.ID); err != nil {
-			return "WAKE_BRAIN_DOWN"
+			return snap, "WAKE_BRAIN_DOWN"
 		}
-		_ = o.decide(ctx, tx, "wake", w.ID, "probe", "PROBE_ACQUIRED", map[string]any{"att": att})
+		_ = o.decide(ctx, tx, "wake", w.ID, "probe", "PROBE_ACQUIRED", map[string]any{"att": att, "provider": snap.Provider})
 	}
-	return ""
+	return snap, ""
 }
 
 func jsonOf(v any) any {

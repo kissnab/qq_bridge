@@ -38,6 +38,7 @@ type Digester interface {
 type DigestInput struct {
 	ForAttempt string // 所属的主尝试，只用于关联和日志
 	Scope      string // 额度范围：积压概要，或回放
+	Provider   string
 	Model      string
 	System     []byte
 	Prompt     []byte
@@ -88,6 +89,8 @@ type digestPlan struct {
 	input       []byte // 实际交给模型的整理输入：指纹和调用用同一份字节
 	inputHash   string
 	fingerprint string
+	provider    string
+	model       string
 	sources     [][2]int64 // [msg_seq, content_ver]
 	total       int        // 省略集合的条数
 	covered     int
@@ -157,7 +160,16 @@ func (b *Builder) planDigest(pl *Plan, r *renderer, omitted []store.Message, inj
 	if start == len(omitted) {
 		return
 	}
-	d := &digestPlan{total: len(omitted), covered: len(omitted) - start, from: omitted[start].PlatformTime, to: omitted[len(omitted)-1].PlatformTime}
+	dp := pl.spec.Provider
+	if dp == "" {
+		dp = "claude"
+	}
+	dm := pl.spec.DigestModel
+	if dm == "" {
+		dm = b.cfg.DigestModel
+	}
+	d := &digestPlan{total: len(omitted), covered: len(omitted) - start, from: omitted[start].PlatformTime, to: omitted[len(omitted)-1].PlatformTime,
+		provider: dp, model: dm}
 	for _, m := range omitted[start:] {
 		d.sources = append(d.sources, [2]int64{m.Seq, int64(m.ContentVer)})
 	}
@@ -165,7 +177,7 @@ func (b *Builder) planDigest(pl *Plan, r *renderer, omitted []store.Message, inj
 	d.inputHash = hash(d.input)
 	src, _ := json.Marshal(d.sources)
 	// 指纹对应实际交给模型的输入：同一内容版本渲染出来也可能不同（说话人、昵称），所以含 input_hash（复核 R1）
-	d.fingerprint = hash([]byte(d.inputHash + "|" + string(src) + "|" + DigestRuleV1 + "|" + b.cfg.DigestModel))
+	d.fingerprint = hash([]byte(d.inputHash + "|" + string(src) + "|" + DigestRuleV1 + "|" + dp + "|" + dm))
 	pl.dg = d
 	if _, ok := injected["digest:"+d.fingerprint]; ok {
 		d.dedup = true
@@ -188,7 +200,7 @@ func (b *Builder) Digest(ctx context.Context, pl *Plan, scope string) (invoked b
 		d.row, d.reason = &row, "CTX_DIGEST_REUSED"
 		return false, nil
 	}
-	out, err := b.dig.Digest(ctx, DigestInput{ForAttempt: pl.spec.Att, Scope: scope, Model: b.cfg.DigestModel, System: []byte(DigestPromptV1), Prompt: d.input})
+	out, err := b.dig.Digest(ctx, DigestInput{ForAttempt: pl.spec.Att, Scope: scope, Provider: d.provider, Model: d.model, System: []byte(DigestPromptV1), Prompt: d.input})
 	var de *DigestError
 	if errors.As(err, &de) {
 		d.reason = de.Reason
@@ -208,7 +220,7 @@ func (b *Builder) Digest(ctx context.Context, pl *Plan, scope string) (invoked b
 	}
 	src, _ := json.Marshal(d.sources)
 	row := store.ChatDigest{ID: out.RunID, Chat: pl.spec.Chat, Fingerprint: d.fingerprint, InputHash: d.inputHash, Sources: src, OmittedTotal: d.total,
-		Covered: d.covered, FromTime: d.from, ToTime: d.to, RuleVer: DigestRuleV1, Model: b.cfg.DigestModel, Text: text, ForAttID: pl.spec.Att, CreatedAt: b.clock.Now()}
+		Covered: d.covered, FromTime: d.from, ToTime: d.to, RuleVer: DigestRuleV1, Model: d.model, Text: text, ForAttID: pl.spec.Att, CreatedAt: b.clock.Now()}
 	if row.ID == "" {
 		row.ID = core.NewID("dig")
 	}

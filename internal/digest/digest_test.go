@@ -20,11 +20,13 @@ type fakeRunner struct {
 func (f *fakeRunner) Run(ctx context.Context, spec brain.RunSpec) brain.Result {
 	f.specs = append(f.specs, spec)
 	if spec.Usage != nil {
+		_ = spec.Usage.MarkDelivering(ctx, 0)
 		_ = spec.Usage.Request(ctx, 0, spec.Model, "m1", brain.Tokens{Input: 1000, Output: 50})
+		_ = spec.Usage.RunEnd(ctx, 0, brain.Tokens{Input: 1000, Output: 50}, nil, f.res.OK)
 	}
 	r := f.res
 	if len(r.Runs) == 0 {
-		r.Runs = []brain.RunRecord{{Delivered: true, ResultJSON: []byte(`{"x":1}`), Usage: brain.Tokens{Input: 1000, Output: 50}}}
+		r.Runs = []brain.RunRecord{{Delivered: true, UsageKnown: f.res.OK, ResultJSON: []byte(`{"x":1}`), Usage: brain.Tokens{Input: 1000, Output: 50}}}
 	}
 	return r
 }

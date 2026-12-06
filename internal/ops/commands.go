@@ -282,6 +282,9 @@ func (o *Ops) statusCmd(ctx context.Context, _ Request) (string, error) {
 	s := o.status.Snapshot(ctx)
 	var b strings.Builder
 	fmt.Fprintf(&b, "通道：%s（自 %s）\n", s.Channel.State, fmtTime(s.Channel.Since))
+	if s.Brain.Provider != "" {
+		fmt.Fprintf(&b, "大脑：%s（gen=%d，状态=%s，模型=%s）\n", s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat)
+	}
 	fmt.Fprintf(&b, "今天：收到 %d 条，她发出 %d 条\n", s.Today.Received, s.Today.SentBySelf)
 	fmt.Fprintf(&b, "待发消息：%d\n", s.Queue.Outbox)
 	fmt.Fprintf(&b, "会话：%d 个准入，%d 个待审核\n", s.Chats.Active, s.Chats.Pending)

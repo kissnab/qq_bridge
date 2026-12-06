@@ -66,17 +66,26 @@ func doctor(cfgPath, envPath string) int {
 	}
 	add("凭证文件（只检查有没有，不显示值）", err, false)
 	if err == nil {
-		var terr error
-		if !sec.ClaudeToken.Present() {
-			terr = errors.New("缺少 CLAUDE_CODE_OAUTH_TOKEN（P1 需要）")
-		} else if sec.ClaudeIssuedAt == "" {
-			terr = errors.New("没有 CLAUDE_TOKEN_ISSUED_AT，无法提醒续期")
-		} else if t, perr := time.Parse("2006-01-02", sec.ClaudeIssuedAt); perr != nil {
-			terr = fmt.Errorf("CLAUDE_TOKEN_ISSUED_AT 格式不对，应为 YYYY-MM-DD")
-		} else if left := time.Until(t.AddDate(1, 0, 0)); left < 30*24*time.Hour {
-			terr = fmt.Errorf("订阅令牌约 %d 天后到期", int(left.Hours()/24))
+		prof, ok := cfg.BrainProfileFor(cfg.Brain.Provider)
+		if !ok || prof.Provider == "claude" {
+			var terr error
+			if !sec.ClaudeToken.Present() {
+				terr = errors.New("缺少 CLAUDE_CODE_OAUTH_TOKEN（Claude 驱动需要）")
+			} else if sec.ClaudeIssuedAt == "" {
+				terr = errors.New("没有 CLAUDE_TOKEN_ISSUED_AT，无法提醒续期")
+			} else if t, perr := time.Parse("2006-01-02", sec.ClaudeIssuedAt); perr != nil {
+				terr = fmt.Errorf("CLAUDE_TOKEN_ISSUED_AT 格式不对，应为 YYYY-MM-DD")
+			} else if left := time.Until(t.AddDate(1, 0, 0)); left < 30*24*time.Hour {
+				terr = fmt.Errorf("订阅令牌约 %d 天后到期", int(left.Hours()/24))
+			}
+			add("Claude 订阅令牌", terr, true)
+		} else {
+			var berr error
+			if !prof.AllowProd {
+				berr = errors.New("allow_prod=false")
+			}
+			add("当前大脑驱动："+prof.Provider, berr, true)
 		}
-		add("订阅令牌", terr, true)
 	}
 	data, runDir, dbPath, sock, lockPath, _ := paths(cfg)
 	add("数据目录可写", writable(data), false)
@@ -96,6 +105,9 @@ func doctor(cfgPath, envPath string) int {
 			aerr = fmt.Errorf("%d 条未解决的告警：%v", s.Alerts.Open, s.Alerts.Types)
 		}
 		add("告警", aerr, true)
+		if s.Brain.Provider != "" {
+			add(fmt.Sprintf("大脑：%s（gen=%d 状态=%s 模型=%s）", s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat), nil, false)
+		}
 		add(fmt.Sprintf("数据库版本 %d，程序 %d", s.Versions.Schema, store.LatestVersion()), nil, false)
 		return 0
 	}

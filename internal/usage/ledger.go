@@ -170,10 +170,15 @@ func (l *Ledger) Available(ctx context.Context, scope Scope) (int64, error) {
 // Begin 在主运行开始前预留：第一次请求的上界 + 收尾余量 + 超限余量（00 §6.4）。
 // firstInput 是 04 估算的完整提示词；恢复会话时由调用方加上上一次请求的输入侧和输出。余额不足返回 *ErrInsufficient。
 func (l *Ledger) Begin(ctx context.Context, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
+	return l.BeginFor(ctx, "claude", att, scope, firstInput, newSession)
+}
+
+// BeginFor 为指定驱动预留主运行额度。
+func (l *Ledger) BeginFor(ctx context.Context, provider, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
 	var t *Tracker
 	err := l.db.Write(ctx, func(tx *store.Tx) error {
 		var err error
-		t, err = l.BeginTx(ctx, tx, att, scope, firstInput, newSession)
+		t, err = l.BeginTxFor(ctx, tx, provider, att, scope, firstInput, newSession)
 		return err
 	})
 	if err != nil {
@@ -184,16 +189,26 @@ func (l *Ledger) Begin(ctx context.Context, att string, scope Scope, firstInput 
 
 // BeginTx 和 Begin 相同，在调用方的事务中预留：调用方需要把预留和其他准入条件放在同一个事务中（05 §6.4）。
 func (l *Ledger) BeginTx(ctx context.Context, tx *store.Tx, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
-	return l.beginTx(ctx, tx, att, scope, firstInput, newSession, 0)
+	return l.BeginTxFor(ctx, tx, "claude", att, scope, firstInput, newSession)
+}
+
+// BeginTxFor 和 BeginTx 相同，显式绑定驱动名。
+func (l *Ledger) BeginTxFor(ctx context.Context, tx *store.Tx, provider, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
+	return l.beginTx(ctx, tx, provider, att, scope, firstInput, newSession, 0)
 }
 
 // BeginCapped 和 Begin 相同，但这次运行有自己的输出上限（例如积压概要的 800）：
 // 首次预留、之后的追加和过程中的暂记都按它计算，不影响其他预留（05 §6.5）。
 func (l *Ledger) BeginCapped(ctx context.Context, att string, scope Scope, firstInput, outCap int64) (*Tracker, error) {
+	return l.BeginCappedFor(ctx, "claude", att, scope, firstInput, outCap)
+}
+
+// BeginCappedFor 和 BeginCapped 相同，显式绑定驱动名。
+func (l *Ledger) BeginCappedFor(ctx context.Context, provider, att string, scope Scope, firstInput, outCap int64) (*Tracker, error) {
 	var t *Tracker
 	err := l.db.Write(ctx, func(tx *store.Tx) error {
 		var err error
-		t, err = l.beginTx(ctx, tx, att, scope, firstInput, true, outCap)
+		t, err = l.beginTx(ctx, tx, provider, att, scope, firstInput, true, outCap)
 		return err
 	})
 	if err != nil {
@@ -202,7 +217,10 @@ func (l *Ledger) BeginCapped(ctx context.Context, att string, scope Scope, first
 	return t, nil
 }
 
-func (l *Ledger) beginTx(ctx context.Context, tx *store.Tx, att string, scope Scope, firstInput int64, newSession bool, outCap int64) (*Tracker, error) {
+func (l *Ledger) beginTx(ctx context.Context, tx *store.Tx, provider, att string, scope Scope, firstInput int64, newSession bool, outCap int64) (*Tracker, error) {
+	if provider == "" {
+		provider = "claude"
+	}
 	now := l.clock.Now()
 	window := l.windowKey(now)
 	c := outCap
@@ -218,7 +236,7 @@ func (l *Ledger) beginTx(ctx context.Context, tx *store.Tx, att string, scope Sc
 		Total: total, Closing: bound, LastInput: firstInput, State: "open", CreatedAt: now, OutCap: outCap}); err != nil {
 		return nil, err
 	}
-	return &Tracker{l: l, att: att, scope: scope, window: window}, nil
+	return &Tracker{l: l, provider: provider, att: att, scope: scope, window: window}, nil
 }
 
 // CountToday 统计当前窗口中这个范围的预留次数（每次尝试一次）。用于按次数限制的范围，例如 /check 每天 10 次；重启后保留。
@@ -228,14 +246,37 @@ func (l *Ledger) CountToday(ctx context.Context, q store.Querier, scope Scope) (
 
 // Tracker 是一次尝试的计账。实现 brain.UsageSink。
 type Tracker struct {
-	l      *Ledger
-	att    string
-	scope  Scope
-	window string
-	mu     sync.Mutex
+	l        *Ledger
+	provider string
+	att      string
+	scope    Scope
+	window   string
+	mu       sync.Mutex
 }
 
 var _ brain.UsageSink = (*Tracker)(nil)
+
+// MarkDelivering 在子进程启动前记录这一段的交付意图。
+func (t *Tracker) MarkDelivering(ctx context.Context, run int) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.l.db.Write(ctx, func(tx *store.Tx) error {
+		return tx.UpsertReservationRun(ctx, store.ReservationRun{
+			AttID: t.att, RunNo: run, Delivered: true, UsageKnown: false, UpdatedAt: t.l.clock.Now(),
+		})
+	})
+}
+
+// CancelDelivering 在确认子进程未启动时关闭这一段的交付意图。
+func (t *Tracker) CancelDelivering(ctx context.Context, run int) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.l.db.Write(ctx, func(tx *store.Tx) error {
+		return tx.UpsertReservationRun(ctx, store.ReservationRun{
+			AttID: t.att, RunNo: run, Delivered: false, UsageKnown: false, UpdatedAt: t.l.clock.Now(),
+		})
+	})
+}
 
 // Request 计入一次请求：输入侧三项直接计入，输出先按上限计入（00 §6.5）。已用量超过预留总额时返回 ErrOverBudgetSignal。
 func (t *Tracker) Request(ctx context.Context, run int, model, msgID string, u brain.Tokens) error {
@@ -333,8 +374,8 @@ func (t *Tracker) Correction(ctx context.Context, promptTokens int64) error {
 	})
 }
 
-// RunEnd 用这一段的 result.usage 校正输出数，并按 modelUsage 差值补记流中没有出现的请求（如后台 Haiku 请求，00 §6.5）。
-func (t *Tracker) RunEnd(ctx context.Context, run int, result brain.Tokens, modelDelta brain.ModelUsage) {
+// RunEnd 用这一段的 result.usage 和 modelUsage 差值校正，并在 known=true 且落库成功时标记段用量已知（00 §6.5）。
+func (t *Tracker) RunEnd(ctx context.Context, run int, result brain.Tokens, modelDelta brain.ModelUsage, known bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	err := t.l.db.Write(ctx, func(tx *store.Tx) error {
@@ -384,26 +425,69 @@ func (t *Tracker) RunEnd(ctx context.Context, run int, result brain.Tokens, mode
 				return err
 			}
 		}
+		if known {
+			if err := tx.MarkReservationRunKnown(ctx, t.att, run, t.l.clock.Now()); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		t.l.log.Error("校正用量失败", "att", t.att, "run", run, "err", err)
 	}
+	return err
 }
 
-// Settle 结算一次尝试（00 §6.6）。unknown=true 表示有运行段用量缺失：按已知用量和预留中较大的一个计入。
-func (t *Tracker) Settle(ctx context.Context, unknown bool) error {
+// RunEndTotal 用于不逐请求上报用量的驱动：幂等写入本段增量，known=true 且入账成功时标记用量已知。
+func (t *Tracker) RunEndTotal(ctx context.Context, run int, model string, delta brain.Tokens, known bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.l.SettleAttempt(ctx, t.att, unknown)
+	err := t.l.db.Write(ctx, func(tx *store.Tx) error {
+		if known || delta != (brain.Tokens{}) {
+			if _, err := tx.InsertUsageRequest(ctx, &store.UsageRequest{
+				AttID: t.att, RunNo: run, MsgID: "seg:" + strconv.Itoa(run), Model: model,
+				Scope: string(t.scope), WindowKey: t.window,
+				Input: delta.Input, CacheWrite: delta.CacheWrite, CacheRead: delta.CacheRead, Output: delta.Output,
+				Weighted: t.l.Weighted(delta), Provisional: false, At: t.l.clock.Now(),
+			}); err != nil {
+				return err
+			}
+		}
+		if known {
+			return tx.MarkReservationRunKnown(ctx, t.att, run, t.l.clock.Now())
+		}
+		return nil
+	})
+	if err != nil {
+		t.l.log.Error("写入运行段总量失败", "att", t.att, "run", run, "err", err)
+	}
+	return err
 }
 
-// SettleAttempt 结算一次尝试（重启恢复时也用它）。重复调用不会重复结算。
-func (l *Ledger) SettleAttempt(ctx context.Context, att string, unknown bool) error {
+// Settle 结算一次尝试（00 §6.6）：统一以正式账本中的 reservation_runs 裁定用量是否完整。
+func (t *Tracker) Settle(ctx context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.l.SettleAttempt(ctx, t.att)
+}
+
+// SettleAttempt 结算一次尝试（正常结束和启动恢复统一调用）。重复调用不会重复结算。
+func (l *Ledger) SettleAttempt(ctx context.Context, att string) error {
 	return l.db.Write(ctx, func(tx *store.Tx) error {
 		r, ok, err := tx.GetReservation(ctx, att)
 		if err != nil || !ok {
 			return err
+		}
+		rrs, err := tx.ReservationRuns(ctx, att)
+		if err != nil {
+			return err
+		}
+		unknown := false
+		for _, rr := range rrs {
+			if rr.Delivered && !rr.UsageKnown {
+				unknown = true
+				break
+			}
 		}
 		used, err := tx.AttemptUsed(ctx, att)
 		if err != nil {
@@ -423,12 +507,12 @@ func (l *Ledger) SettleAttempt(ctx context.Context, att string, unknown bool) er
 	})
 }
 
-// RateLimit 保存 Pro 使用率事件（00 §6.2）：每个窗口一行；没有使用率就不更新使用率，不当作 0。
-func (t *Tracker) RateLimit(ctx context.Context, run int, raw json.RawMessage) {
-	t.l.SaveRateLimit(ctx, t.att, raw)
+// RateLimit 保存限流使用率事件（00 §6.2）：每个驱动和窗口一行；没有使用率就不更新使用率，不当作 0。
+func (t *Tracker) RateLimit(ctx context.Context, _ int, rep brain.RateLimitReport) {
+	t.l.SaveRateLimitReport(ctx, t.provider, t.att, rep)
 }
 
-// SaveRateLimit 解析并保存一个 rate_limit_event。
+// SaveRateLimit 解析并保存一个 Claude rate_limit_event（兼容保留）。
 func (l *Ledger) SaveRateLimit(ctx context.Context, att string, raw json.RawMessage) {
 	var ev struct {
 		Info struct {
@@ -445,36 +529,65 @@ func (l *Ledger) SaveRateLimit(ctx context.Context, att string, raw json.RawMess
 	if json.Unmarshal(raw, &ev) != nil {
 		return
 	}
+	rep := brain.RateLimitReport{
+		WindowName:  ev.Info.Type,
+		Status:      ev.Info.Status,
+		Utilization: ev.Info.Util,
+		Raw:         raw,
+	}
+	if ev.Info.ResetsAt > 0 {
+		rep.ResetsAt = time.Unix(ev.Info.ResetsAt, 0)
+	}
+	if w, ok := ev.Info.Windows[ev.Info.Type]; ok && rep.Utilization == nil {
+		rep.Utilization = w.Util
+	}
+	for name, w := range ev.Info.Windows {
+		if name == ev.Info.Type {
+			continue
+		}
+		var rt time.Time
+		if w.ResetsAt > 0 {
+			rt = time.Unix(w.ResetsAt, 0)
+		}
+		rep.SubWindows = append(rep.SubWindows, brain.RateLimitSubWindow{
+			WindowName:  name,
+			Utilization: w.Util,
+			ResetsAt:    rt,
+		})
+	}
+	l.SaveRateLimitReport(ctx, "claude", att, rep)
+}
+
+// SaveRateLimitReport 保存一个归一化后的限流窗口报告。
+func (l *Ledger) SaveRateLimitReport(ctx context.Context, provider, att string, rep brain.RateLimitReport) {
+	if provider == "" {
+		provider = "claude"
+	}
 	now := l.clock.Now()
-	status := ev.Info.Status
+	status := rep.Status
 	switch status {
 	case "allowed", "allowed_warning", "rejected":
 	default:
-		l.log.Warn("未知的 Pro 状态，按 allowed_warning 处理", "status", status) // 00 §6.2
+		l.log.Warn("未知的限流状态，按 allowed_warning 处理", "provider", provider, "status", status)
 		status = "allowed_warning"
 	}
-	sec := func(s int64) time.Time {
-		if s == 0 {
-			return time.Time{}
-		}
-		return time.Unix(s, 0)
-	}
 	_ = l.db.Write(ctx, func(tx *store.Tx) error {
-		if ev.Info.Type != "" {
-			w := store.ProWindow{Name: ev.Info.Type, Utilization: ev.Info.Util, Status: status, ObservedAt: now, ResetsAt: sec(ev.Info.ResetsAt), AttID: att}
-			if u, ok := ev.Info.Windows[ev.Info.Type]; ok && w.Utilization == nil {
-				w.Utilization = u.Util
-			}
-			if err := tx.UpsertProWindow(ctx, w); err != nil {
+		if rep.WindowName != "" {
+			if err := tx.UpsertProWindow(ctx, store.ProWindow{
+				Provider: provider, Name: rep.WindowName, Utilization: rep.Utilization,
+				Status: status, ObservedAt: now, ResetsAt: rep.ResetsAt, AttID: att,
+			}); err != nil {
 				return err
 			}
 		}
-		for name, w := range ev.Info.Windows {
-			if name == ev.Info.Type {
+		for _, sw := range rep.SubWindows {
+			if sw.WindowName == "" || sw.WindowName == rep.WindowName {
 				continue
 			}
-			if err := tx.UpsertProWindow(ctx, store.ProWindow{Name: name, Utilization: w.Util, Status: "observed", ObservedAt: now,
-				ResetsAt: sec(w.ResetsAt), AttID: att}); err != nil {
+			if err := tx.UpsertProWindow(ctx, store.ProWindow{
+				Provider: provider, Name: sw.WindowName, Utilization: sw.Utilization,
+				Status: "observed", ObservedAt: now, ResetsAt: sw.ResetsAt, AttID: att,
+			}); err != nil {
 				return err
 			}
 		}
@@ -489,12 +602,21 @@ type ProState struct {
 	RetryAt     time.Time // 所有被拒绝的窗口都到达各自 resetsAt 的时间
 }
 
-// Pro 返回当前的 Pro 状态。每个窗口单独过期：到了自己的 resetsAt 就作废；没有 resetsAt 的，观测 6 小时后作废。
-func (l *Ledger) Pro(ctx context.Context) (ProState, error) { return l.ProIn(ctx, l.db) }
+// Pro 返回指定驱动当前的限流状态。provider 为空时按 claude。
+func (l *Ledger) Pro(ctx context.Context, provider ...string) (ProState, error) {
+	p := "claude"
+	if len(provider) > 0 && provider[0] != "" {
+		p = provider[0]
+	}
+	return l.ProIn(ctx, l.db, p)
+}
 
 // ProIn 和 Pro 相同，在调用方的事务中读取。
-func (l *Ledger) ProIn(ctx context.Context, q store.Querier) (ProState, error) {
-	ws, err := store.List[store.ProWindow](ctx, q, "name", 0, "")
+func (l *Ledger) ProIn(ctx context.Context, q store.Querier, provider string) (ProState, error) {
+	if provider == "" {
+		provider = "claude"
+	}
+	ws, err := store.List[store.ProWindow](ctx, q, "name", 0, "provider = ?", provider)
 	if err != nil {
 		return ProState{}, err
 	}

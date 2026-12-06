@@ -15,6 +15,90 @@ import (
 	"github.com/kissnab/claude_bridge/internal/core"
 )
 
+// ClaudeBrainConfig 是 Claude Code 驱动的配置。
+type ClaudeBrainConfig struct {
+	Bin          string `toml:"bin"`
+	AllowProd    *bool  `toml:"allow_prod"`
+	ModelChat    string `toml:"model_chat"`
+	ModelChatLow string `toml:"model_chat_low"`
+	ModelDigest  string `toml:"model_digest"`
+	ModelCheck   string `toml:"model_check"`
+}
+
+// AntigravityBrainConfig 是 Antigravity 驱动的配置。
+type AntigravityBrainConfig struct {
+	Bin          string `toml:"bin"`
+	AllowProd    *bool  `toml:"allow_prod"`
+	AuthMode     string `toml:"auth_mode"`
+	ModelChat    string `toml:"model_chat"`
+	ModelChatLow string `toml:"model_chat_low"`
+	ModelDigest  string `toml:"model_digest"`
+	ModelCheck   string `toml:"model_check"`
+	ProbeURL     string `toml:"probe_url"`
+}
+
+// BrainProfile 是一个驱动解析后的默认模型与启用配置。
+type BrainProfile struct {
+	Provider     string
+	Bin          string
+	AllowProd    bool
+	ModelChat    string
+	ModelChatLow string
+	ModelDigest  string
+	ModelCheck   string
+}
+
+// BrainProfileFor 返回某个驱动解析后的生效配置（兼容顶层旧字段）。
+func (c Config) BrainProfileFor(provider string) (BrainProfile, bool) {
+	switch provider {
+	case "", "claude":
+		p := BrainProfile{
+			Provider:     "claude",
+			Bin:          c.Brain.Claude.Bin,
+			AllowProd:    true,
+			ModelChat:    c.Brain.Claude.ModelChat,
+			ModelChatLow: c.Brain.Claude.ModelChatLow,
+			ModelDigest:  c.Brain.Claude.ModelDigest,
+			ModelCheck:   c.Brain.Claude.ModelCheck,
+		}
+		if c.Brain.Claude.AllowProd != nil {
+			p.AllowProd = *c.Brain.Claude.AllowProd
+		}
+		if p.Bin == "" {
+			p.Bin = c.Brain.ClaudeBin
+		}
+		if p.ModelChat == "" {
+			p.ModelChat = c.Brain.ModelChat
+		}
+		if p.ModelChatLow == "" {
+			p.ModelChatLow = c.Brain.ModelChatLow
+		}
+		if p.ModelDigest == "" {
+			p.ModelDigest = "claude-haiku-5-5"
+		}
+		if p.ModelCheck == "" {
+			p.ModelCheck = "claude-haiku-5-5"
+		}
+		return p, true
+	case "antigravity", "agy":
+		p := BrainProfile{
+			Provider:     "antigravity",
+			Bin:          c.Brain.Antigravity.Bin,
+			AllowProd:    false,
+			ModelChat:    c.Brain.Antigravity.ModelChat,
+			ModelChatLow: c.Brain.Antigravity.ModelChatLow,
+			ModelDigest:  c.Brain.Antigravity.ModelDigest,
+			ModelCheck:   c.Brain.Antigravity.ModelCheck,
+		}
+		if c.Brain.Antigravity.AllowProd != nil {
+			p.AllowProd = *c.Brain.Antigravity.AllowProd
+		}
+		return p, true
+	default:
+		return BrainProfile{}, false
+	}
+}
+
 // Duration 让 TOML 中可以写 "10s"、"5m"。
 type Duration struct{ time.Duration }
 
@@ -47,10 +131,14 @@ type Config struct {
 	} `toml:"paths"`
 
 	Brain struct {
+		Provider     string `toml:"provider"` // "claude" | "antigravity"
 		ClaudeBin    string `toml:"claude_bin"`
 		ModelChat    string `toml:"model_chat"`     // P-25
 		ModelChatLow string `toml:"model_chat_low"` // Pro 使用率 0.6 起
 		Slots        int    `toml:"slots"`
+
+		Claude      ClaudeBrainConfig      `toml:"claude"`
+		Antigravity AntigravityBrainConfig `toml:"antigravity"`
 	} `toml:"brain"`
 
 	Router struct {
@@ -118,10 +206,19 @@ func Defaults() Config {
 	c.Paths.Data = "data"
 	c.Paths.Identity = "identity/base.md"
 	c.Paths.Relations = "relations"
+	c.Brain.Provider = "claude"
 	c.Brain.ClaudeBin = "claude"
 	c.Brain.ModelChat = "claude-opus-5-5"
 	c.Brain.ModelChatLow = "claude-sonnet-5-5"
 	c.Brain.Slots = 2
+	c.Brain.Claude.ModelDigest = "claude-haiku-5-5"
+	c.Brain.Claude.ModelCheck = "claude-haiku-5-5"
+	c.Brain.Antigravity.Bin = "agy"
+	c.Brain.Antigravity.AuthMode = "oauth"
+	c.Brain.Antigravity.ModelChat = "gemini-2.5-pro"
+	c.Brain.Antigravity.ModelChatLow = "gemini-2.5-flash"
+	c.Brain.Antigravity.ModelDigest = "gemini-2.5-flash"
+	c.Brain.Antigravity.ModelCheck = "gemini-2.5-flash"
 	c.OneBot.URL = "ws://napcat:3001"
 	c.OneBot.ActionTimeout = dur(10 * time.Second)
 	c.OneBot.HeartbeatMisses = 3
@@ -214,6 +311,11 @@ func (c Config) Validate() error {
 	}
 	if c.OneBot.ActionTimeout.Duration <= 0 {
 		bad("onebot.action_timeout 必须大于 0")
+	}
+	switch c.Brain.Provider {
+	case "", "claude", "antigravity", "agy":
+	default:
+		bad("brain.provider 不支持 %q", c.Brain.Provider)
 	}
 	return errors.Join(errs...)
 }
