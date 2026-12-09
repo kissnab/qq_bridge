@@ -3,7 +3,11 @@
 # 自检：./ctl doctor（bridge 运行时为在线方式，不另开连接）
 set -euo pipefail
 cd "$(dirname "$0")"
-dc() { docker compose --env-file deploy/versions.env --env-file runtime/compose.env "$@"; }
+DOCKER=(docker)
+if ! docker info >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
+  DOCKER=(sudo docker)
+fi
+dc() { "${DOCKER[@]}" compose --env-file deploy/versions.env --env-file runtime/compose.env "$@"; }
 if [ "${1:-}" = "doctor" ]; then
   dc exec -T bridge bridge doctor -config /srv/config.toml -env /srv/.env
   exit $?

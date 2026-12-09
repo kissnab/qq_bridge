@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "869b60e9",
+      "name": "builtin:webui"
+    },
+    {
+      "id": "9c932eb4",
+      "name": "builtin:dashboard"
+    },
+    {
+      "id": "1c24ff11",
+      "name": "builtin:logs"
+    },
+    {
+      "id": "0f0073c4",
+      "name": "builtin:satori",
+      "disabled": true
+    },
+    {
+      "id": "eb7dddd1",
+      "name": "builtin:qq-official"
+    },
+    {
+      "id": "c4543e9d",
+      "name": "builtin:commands"
+    },
+    {
+      "id": "b2e7e083",
+      "name": "builtin:database"
+    },
+    {
+      "id": "53967031",
+      "name": "builtin:market"
+    },
+    {
+      "id": "8506a049",
+      "name": "builtin:proxy"
+    },
+    {
+      "id": "02977577",
+      "name": "builtin:message-order"
+    },
+    {
+      "id": "21428265",
+      "name": "@luckylillia-dev/plugin-nt-protocol",
+      "config": {
+        "autoLoginUin": "__SELF_QQ__"
+      }
+    },
+    {
+      "id": "1250ad9d",
+      "name": "@luckylillia-dev/plugin-ntqq-offline-email"
+    },
+    {
+      "id": "ee86e3a8",
+      "name": "@luckylillia-dev/plugin-onebot11",
+      "config": {
+        "connect": [
+          {
+            "enable": true,
+            "token": "__ONEBOT_TOKEN__",
+            "messageFormat": "array",
+            "reportSelfMessage": true,
+            "reportOfflineMessage": false,
+            "debug": false,
+            "type": "ws",
+            "host": "",
+            "port": 3001,
+            "heartInterval": 60000
+          }
+        ]
+      }
+    }
+  ],
+  "trusted": [
+    "@luckylillia-dev/plugin-nt-protocol",
+    "@luckylillia-dev/plugin-ntqq-offline-email",
+    "@luckylillia-dev/plugin-onebot11"
+  ]
+}

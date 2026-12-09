@@ -1,0 +1,12 @@
+{
+  "webui": {
+    "enable": true,
+    "host": "127.0.0.1",
+    "port": 3080
+  },
+  "log": true,
+  "musicCardSignUrl": "https://ss.xingzhige.com/music_card/card",
+  "msgCacheExpire": 18120,
+  "ffmpeg": "",
+  "logLevel": "info"
+}

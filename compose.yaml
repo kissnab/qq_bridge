@@ -1,12 +1,57 @@
 # 正式部署（12 §8.2）。由 deploy/install.sh 和 ./ctl 调用：
 #   docker compose --env-file deploy/versions.env --env-file runtime/compose.env ...
+# 通过 runtime/compose.env 中的 COMPOSE_PROFILES 选择 QQ 协议端：
+#   - llbot（默认）：pmhq（有头 Xvfb 模式）+ llbot（WebUI 3080）
+#   - napcat：napcat（WebUI 6099）
 # 运行时的文件都在 runtime/ 下，每个容器一个子目录（12 §8.1），不和源码混放，不进 git。
-# runtime/compose.env 只有非敏感的设置；凭证在 runtime/bridge/.env 中，以只读文件挂载给 bridge，不进入环境变量。
+# runtime/compose.env 存放部署后端、代理端口与 PMHQ 令牌（由 install.sh 以 0600 维护）；
+# bridge 的业务凭证在 runtime/bridge/.env 中，以只读文件挂载给 bridge，不进入环境变量。
 name: claude-bridge
 
 services:
+  pmhq:
+    profiles: ["llbot"]
+    image: ${PMHQ_IMAGE:?}
+    hostname: qq-pmhq
+    privileged: true
+    environment:
+      TZ: Asia/Shanghai
+      ENABLE_HEADLESS: "false"          # 有头模式（Xvfb :99）
+      AUTO_LOGIN_QQ: "${LLBOT_ACCOUNT:-}"
+      PMHQ_AUTH_TOKEN: "${PMHQ_AUTH_TOKEN:-}"
+      RUST_LOG: warn
+    volumes:
+      - ./runtime/llbot/qq:/root/.config/QQ
+    restart: unless-stopped
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  llbot:
+    profiles: ["llbot"]
+    image: ${LLBOT_IMAGE:?}
+    hostname: qq-llbot
+    environment:
+      TZ: Asia/Shanghai
+      PMHQ_HOST: pmhq
+      PMHQ_PORT: "13000"
+      PMHQ_AUTH_TOKEN: "${PMHQ_AUTH_TOKEN:-}"
+    ports:
+      - 127.0.0.1:3080:3080             # LLBot WebUI，只绑定回环；OneBot 端口不发布
+    volumes:
+      - ./runtime/llbot/data:/app/llbot/data
+      - ./runtime/llbot/qq:/root/.config/QQ
+    depends_on:
+      - pmhq
+    restart: unless-stopped
+    logging: *logging
+
   napcat:
+    profiles: ["napcat"]
     image: ${NAPCAT_IMAGE:?}
+    hostname: qq-napcat
     environment:
       NAPCAT_UID: "1000"
       NAPCAT_GID: "1000"
@@ -25,11 +70,7 @@ services:
       - ./runtime/napcat/config:/app/napcat/config
       - ./runtime/napcat/qq:/app/.config/QQ
     restart: unless-stopped
-    logging: &logging
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "5"
+    logging: *logging
 
   # 网页搜索的后台（05 §7.5、P-31）。不映射端口，只有 bridge 访问；bridge 只调用 POST /search。
   # 它的网页读取接口（/fetch-*）在守护进程模式下无法关闭，靠“只有 bridge 能访问、bridge 不调用”隔离。
@@ -63,13 +104,14 @@ services:
       args:
         GO_VERSION: ${GO_VERSION:?}
         CLAUDE_VERSION: ${CLAUDE_VERSION:?}
+        AGY_VERSION: ${AGY_VERSION:-}
         BRIDGE_VERSION: ${BRIDGE_VERSION:-dev}
     image: claude-bridge:local
     environment:
       TZ: Asia/Shanghai
       HTTPS_PROXY: http://host.docker.internal:${PROXY_PORT:?}
       HTTP_PROXY: http://host.docker.internal:${PROXY_PORT:?}
-      NO_PROXY: 127.0.0.1,localhost,napcat,websearch,embedding,voice,host.docker.internal
+      NO_PROXY: 127.0.0.1,localhost,llbot,pmhq,napcat,websearch,embedding,voice,host.docker.internal
     extra_hosts:
       - host.docker.internal:host-gateway   # 迁移到 Linux 时不用改写法（E06）
     volumes:
@@ -79,8 +121,6 @@ services:
       - ./runtime/bridge/mind:/srv/mind
       - ./runtime/bridge/identity:/srv/identity:ro
       - ./runtime/bridge/relations:/srv/relations:ro
-    depends_on:
-      - napcat
     restart: unless-stopped
     stop_grace_period: 60s   # 停止时等唤醒、发送收尾（最多 40 秒）再关通道（03 §9.1、06 §8）
     logging: *logging
