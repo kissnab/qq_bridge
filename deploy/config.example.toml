@@ -5,7 +5,7 @@
 [identity]
 self_qq = 0          # 她的 QQ 号
 maintainer_qq = 0    # 维护者的 QQ 号：权限只认这个号码
-names = ["c小姐", "c 小姐", "C小姐", "C 小姐"]   # 点名识别（01 §5.5）
+names = ["a小姐", "a 小姐", "A小姐", "A 小姐"]   # 点名识别（01 §5.5）
 timezone = "Asia/Shanghai"
 
 [paths]
@@ -14,14 +14,53 @@ identity = "/srv/identity/base.md"   # 基础身份正文：维护者逐字确�
 relations = "/srv/relations"         # 关系网：people/<QQ号>.md、groups/<群号>.md（04 §4.5），改动下一次唤醒生效
 
 # [brain]
+# provider = "claude"            # "claude" | "antigravity" | "api:<name>"
+# digest_provider = "api:deepseek"  # 可选：跨驱动独立指定积压概要执行方
+# digest_model = "deepseek-chat"    # 可选：覆盖概要模型
 # model_chat = "claude-opus-5-5"
 # model_chat_low = "claude-sonnet-5-5"
+#
+# [brain.antigravity]
+# bin = "agy"
+# allow_prod = true
+# auth_mode = "oauth"            # "oauth" | "api_key"
+# model_chat = "gemini-4-neon-low"
+# model_chat_low = "gemini-4-hydrogen-low"
+# model_check = "gemini-4-hydrogen-low"
+#
+# [brain.api.deepseek]
+# dialect = "deepseek"           # openai | deepseek | gemini | qwen | openrouter | custom
+# base_url = "https://api.deepseek.com/v1"
+# api_key_env = "DEEPSEEK_API_KEY"  # 从 .env 读取，不在此写明文
+# allow_prod = true
+# proxy = "direct"               # "direct" | "inherit" | "http://..." | "socks5://..."
+# max_output_tokens = 0          # 0 表示采用账本默认上限 4000（非零不可超过 4000）
+# model_chat = "deepseek-chat"
+# model_chat_low = "deepseek-chat"
+# model_digest = "deepseek-chat"
+# model_check = "deepseek-chat"
+#
+# [brain.api.openrouter]
+# dialect = "openrouter"
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+# allow_prod = true
+# proxy = "http://host.docker.internal:10808"
+# model_chat = "anthropic/claude-sonnet-4"
+# model_chat_low = "google/gemini-2.5-flash"
+# model_digest = "google/gemini-2.5-flash"
+# model_check = "google/gemini-2.5-flash"
+# extra_headers = { "HTTP-Referer" = "https://example.local", "X-Title" = "qq-bridge" }
+# [brain.api.openrouter.compat]
+# max_tokens_field = "max_tokens"
+# stream_include_usage = true
+# strip_reasoning_content = true
 
 # [router]
 # ignored_senders = []   # 不触发唤醒的 QQ 号，例如其他机器人
 
 [onebot]
-url = "ws://napcat:3001"   # 只在 Compose 内部网络中
+url = "ws://llbot:3001"    # 默认对接 llbot；若用 napcat 改为 ws://napcat:3001（只在 Compose 内部网络中）
 # action_timeout = "10s"
 # reconnect_max = "60s"
 

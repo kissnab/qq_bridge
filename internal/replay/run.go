@@ -96,9 +96,10 @@ func normalizeProvider(p string) string {
 }
 
 // ParseCandidate 解析 [<provider>:]<模型>[@<身份文件>]：claude 的模型可以是 opus、sonnet、haiku 或完整模型名；身份文件在基础身份所在的目录中。
+// 支持命名 API 端点（如 api:deepseek:deepseek-chat、api:local:qwen2.5:14b@alt.md）以及既有 CLI 写法。
 func (s *Service) ParseCandidate(spec string) (Candidate, error) {
 	left, ident, _ := strings.Cut(spec, "@")
-	prov, modelSpec, hasProv := strings.Cut(left, ":")
+	prov, modelSpec, hasProv := s.splitProviderModel(left)
 	if !hasProv {
 		prov, modelSpec = "claude", left
 	} else {
@@ -135,6 +136,31 @@ func (s *Service) ParseCandidate(spec string) (Candidate, error) {
 		}
 	}
 	return c, nil
+}
+
+// splitProviderModel 优先按已注册的完整驱动名匹配 "<provider>:<model>" 前缀（按长度降序避免前缀歧义），
+// 保留模型名本身包含的冒号；未命中时对 "api:<ep>:<model>" 按两段冒号识别驱动名，其余回退首个冒号。
+func (s *Service) splitProviderModel(left string) (prov, model string, hasProv bool) {
+	if s.run.Reg != nil {
+		names := append([]string(nil), s.run.Reg.Names()...)
+		sort.Slice(names, func(i, j int) bool {
+			if len(names[i]) != len(names[j]) {
+				return len(names[i]) > len(names[j])
+			}
+			return names[i] < names[j]
+		})
+		for _, name := range names {
+			if rest, ok := strings.CutPrefix(left, name+":"); ok {
+				return name, rest, true
+			}
+		}
+	}
+	if afterAPI, ok := strings.CutPrefix(left, "api:"); ok {
+		if ep, rest, ok2 := strings.Cut(afterAPI, ":"); ok2 && ep != "" {
+			return "api:" + ep, rest, true
+		}
+	}
+	return strings.Cut(left, ":")
 }
 
 type point struct {
@@ -707,9 +733,14 @@ func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.R
 		prov := c.Provider
 		beforeFix = func(ctx context.Context) error { return s.run.FixGateFor(ctx, prov) }
 	}
-	runner := s.run.Runner(filepath.Join(dir, safeName(c.Provider), safeName(c.Name)), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), url, gw.MaxTimeout())
+	candConfigDir := filepath.Join(dir, safeName(c.Provider), safeName(c.Name))
+	wsDir := filepath.Join(pr.cdir, "ws")
+	runner := s.run.Runner(candConfigDir, filepath.Join(pr.cdir, "wakes"), wsDir, url, gw.MaxTimeout())
+	// 不传 NoPersist：各驱动通过隔离 ConfigDir/WorkDir 与独立回放实例隔离生产目录和常驻池，
+	// 同时保留尝试内跨进程续接能力（Claude/Antigravity 首段格式无效后的第二段 format_fix，C02）。
 	res := runner.Run(ctx, brain.RunSpec{Provider: c.Provider, Wak: "replay", Att: att, Model: c.Model, SystemPrompt: pr.sys, Prompt: built.Prompt,
-		Deadline: time.Now().Add(120 * time.Second), MaxTurns: 8, Tools: tools, Token: tok, Refs: b.NewResolver(ctx, att, ses, spaceChat, built.ManifestID),
+		Deadline: time.Now().Add(120 * time.Second), MaxTurns: 8, ConfigDir: candConfigDir, WorkDir: wsDir,
+		Tools: tools, Token: tok, Refs: b.NewResolver(ctx, att, ses, spaceChat, built.ManifestID),
 		ChineseContext: built.Chinese, Usage: tracker, BeforeFix: beforeFix})
 	for _, r := range res.Runs {
 		u := r.Usage

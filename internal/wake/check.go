@@ -196,11 +196,7 @@ func (c *CheckStart) finish(ctx context.Context, res brain.Result) string {
 				}
 			case fenced:
 			case bstate == BrainLimited:
-				if o.rt.Capabilities(c.provider).SupportsRateLimitWindow {
-					if p, err := o.d.Ledger.ProIn(ctx, tx, c.provider); err == nil {
-						retryAt = p.RetryAt
-					}
-				}
+				retryAt = o.brain.resolveLimitedRetryAtTx(ctx, tx, c.provider, res.RetryAt)
 				if err := o.brain.ReportLimitedProvider(ctx, tx, c.provider, string(class), retryAt); err != nil {
 					return err
 				}
@@ -238,9 +234,12 @@ func checkHint(provider string, c brain.ErrorClass) string {
 		if provider == "antigravity" {
 			return "。认证失效，请重新登录 Antigravity CLI"
 		}
+		if len(provider) > 4 && provider[:4] == "api:" {
+			return "。API Key 认证失败，请检查 .env 中对应密钥配置"
+		}
 		return "。令牌失效，在 WSL 中运行 claude setup-token，再用 deploy/install.sh --update-token 更新"
 	case brain.ErrRateLimited:
-		return "。Pro 额度被拒绝，到重置时间后会自动探测"
+		return "。额度被拒绝，到重置时间后会自动探测"
 	case brain.ErrProxyUnavailable:
 		return "。代理不可达"
 	}

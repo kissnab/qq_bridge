@@ -188,12 +188,77 @@ func (r *RuntimeStore) Capabilities(provider string) brain.Capabilities {
 	}
 }
 
+// DigestTarget 是解析后的有效积压概要目标（R2-c 单一准源）。
+type DigestTarget struct {
+	Provider    string
+	Model       string
+	Independent bool // 严格由 Provider != snap.Provider 决定
+}
+
+// ResolveDigestTarget 统一解析当前有效积压概要驱动与模型，由概要执行、缓存指纹与状态页共同调用。
+func ResolveDigestTarget(snap RuntimeSnapshot, cfg config.Config) DigestTarget {
+	activeProv := normalizeProvider(snap.Provider)
+	prov := activeProv
+	if cfg.Brain.DigestProvider != "" {
+		prov = normalizeProvider(cfg.Brain.DigestProvider)
+	}
+	ind := prov != activeProv
+
+	var model string
+	switch {
+	case cfg.Brain.DigestModel != "":
+		model = cfg.Brain.DigestModel
+	case !ind:
+		model = snap.ModelDigest
+	default:
+		if prof, ok := cfg.BrainProfileFor(prov); ok {
+			model = prof.ModelDigest
+			if model == "" {
+				model = prof.ModelChat
+			}
+		}
+	}
+	return DigestTarget{
+		Provider:    prov,
+		Model:       model,
+		Independent: ind,
+	}
+}
+
 // Driver 返回注册表中的指定驱动。
 func (r *RuntimeStore) Driver(provider string) (brain.Driver, bool) {
 	if r == nil || r.reg == nil {
 		return nil, false
 	}
 	return r.reg.Get(provider)
+}
+
+// ListDrivers 按注册顺序返回全部驱动名。
+func (r *RuntimeStore) ListDrivers() []string {
+	if r == nil || r.reg == nil {
+		return nil
+	}
+	return r.reg.Names()
+}
+
+// Config 返回启动加载的静态配置。
+func (r *RuntimeStore) Config() config.Config {
+	if r == nil {
+		return config.Config{}
+	}
+	return r.cfg
+}
+
+// AllowProd 返回指定驱动是否获准用于生产聊天与生产概要（API-02 / R3）。
+func (r *RuntimeStore) AllowProd(provider string) bool {
+	if r == nil {
+		return true
+	}
+	if !r.allowProdCheck {
+		return true
+	}
+	prof, ok := r.cfg.BrainProfileFor(normalizeProvider(provider))
+	return ok && prof.AllowProd
 }
 
 // Switch 热切换活动大脑驱动或模型。

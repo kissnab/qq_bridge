@@ -243,7 +243,9 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		}
 	}
 	// 第 4a 步：取舍（04 §4.7.2）。只读，不调用模型；需要积压概要时估算中已按上限计入
-	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider, DigestModel: snap.ModelDigest,
+	dt := ResolveDigestTarget(snap, o.rt.Config())
+	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
+		DigestProvider: dt.Provider, DigestModel: dt.Model, DigestIndependent: dt.Independent,
 		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers})
 	if err != nil {
 		o.endAttempt(ctx, att, bat, "", "ctx_error", false, false)
@@ -279,7 +281,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		case errors.As(derr, &de) && de.Shared != "":
 			// 共享故障（认证、限额、代理）：按已有规则报告大脑状态，不再发一个明知会被拒绝的主请求（04 §4.7.6）
 			release("DIGEST_SHARED_FAULT")
-			_, _, delay := o.reportClass(ctx, snap.Provider, snap.Gen, de.Shared)
+			_, _, delay := o.reportClass(ctx, snap.Provider, snap.Gen, de.Shared, de.RetryAt)
 			return outDefer, string(de.Shared), delay
 		case derr != nil:
 			o.d.Log.Error("积压概要出错，按没有概要继续", "att", att.ID, "err", derr)
@@ -371,7 +373,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if class == "shutdown" {
 		return outDefer, "shutdown", 0
 	}
-	out, _, delay := o.reportClass(ctx, snap.Provider, snap.Gen, class)
+	out, _, delay := o.reportClass(ctx, snap.Provider, snap.Gen, class, res.RetryAt)
 	if class == brain.ErrSessionLost {
 		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 			_, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "lost"}, "ses_id = ?", ses.ID)
@@ -671,8 +673,8 @@ func (o *Orchestrator) FixGateFor(ctx context.Context, provider string) error {
 	return o.fixGateFor(ctx, provider, "")
 }
 
-// reportClass 按错误类别更新大脑状态（03 §8、05 §6.3），返回尝试的结果和延期时长。主运行和积压概要的共享故障都走这里。
-func (o *Orchestrator) reportClass(ctx context.Context, provider string, gen int64, class brain.ErrorClass) (outcome, string, time.Duration) {
+// reportClass 按错误类别更新大脑状态（03 §8、05 §6.3、API-07），返回尝试的结果和延期时长。主运行和同驱动概要共享故障都走这里。
+func (o *Orchestrator) reportClass(ctx context.Context, provider string, gen int64, class brain.ErrorClass, hintRetryAt time.Time) (outcome, string, time.Duration) {
 	out, bstate, delay, retryAt := o.classOutcome(class)
 	if bstate == "" {
 		return out, bstate, delay
@@ -681,22 +683,19 @@ func (o *Orchestrator) reportClass(ctx context.Context, provider string, gen int
 		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportShared(ctx, tx, bstate, string(class)) })
 		return out, bstate, delay
 	}
-	// 代际屏障：切走再切回同一驱动（gen 已递增）时，旧代际的晚到失败不能污染新代际状态。
-	if gen > 0 && o.rt != nil {
-		if cur := o.rt.Snapshot(); cur.Provider == provider && cur.Gen != gen {
-			return out, bstate, delay
-		}
-	}
-	if bstate == BrainLimited {
-		if o.d.Ledger != nil {
-			if p, err := o.d.Ledger.Pro(ctx, provider); err == nil {
-				retryAt = p.RetryAt
+	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		// 代际屏障：切走再切回同一驱动（gen 已递增）时，旧代际的晚到失败不能污染新代际状态。
+		if gen > 0 && o.rt != nil {
+			if cur, err := o.rt.SnapshotTx(ctx, tx); err == nil && cur.Provider == provider && cur.Gen != gen {
+				return nil
 			}
 		}
-		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportLimitedProvider(ctx, tx, provider, string(class), retryAt) })
-		return out, bstate, delay
-	}
-	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportProvider(ctx, tx, provider, bstate, string(class), retryAt) })
+		if bstate == BrainLimited {
+			rAt := o.brain.resolveLimitedRetryAtTx(ctx, tx, provider, hintRetryAt)
+			return o.brain.ReportLimitedProvider(ctx, tx, provider, string(class), rAt)
+		}
+		return o.brain.ReportProvider(ctx, tx, provider, bstate, string(class), retryAt)
+	})
 	return out, bstate, delay
 }
 

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"sync"
 	"time"
 )
@@ -107,6 +108,7 @@ type InvokeResult struct {
 	UsageKnown        bool       // 只有拿到完整可用用量时才为 true
 	ModelUsageEnd     ModelUsage // 支持累计对账的驱动填写
 	ErrorClass        ErrorClass
+	RetryAt           time.Time // 429 Retry-After / x-ratelimit-reset-* 解析出的建议恢复时刻（零值表示未给出）
 	Exit              string
 	LocalStop         string
 	InitOK            *bool
@@ -180,6 +182,34 @@ func (r *Registry) List() []Driver {
 		out = append(out, r.drivers[n])
 	}
 	return out
+}
+
+// Names 按注册顺序返回全部驱动名。
+func (r *Registry) Names() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, len(r.order))
+	copy(out, r.order)
+	return out
+}
+
+// Close 释放支持关闭的驱动资源（如常驻子进程池或连接池）。
+func (r *Registry) Close() error {
+	if r == nil {
+		return nil
+	}
+	var errs []error
+	for _, d := range r.List() {
+		if c, ok := d.(io.Closer); ok {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // UsageSink 接收运行中的用量与交付状态（00 §6.5）。每次尝试一个。

@@ -72,11 +72,11 @@ func TestDigestRun(t *testing.T) {
 // 失败的三类（04 §4.7.6）：局部失败只是没有概要；共享故障带上类别；自己的配置错误停用并只通知一次。每种都结算
 func TestDigestFailureClasses(t *testing.T) {
 	for class, want := range map[brain.ErrorClass]ctxbuild.DigestError{
-		brain.ErrTimeout:          {Reason: "CTX_DIGEST_TIMEOUT", Invoked: true},
-		brain.ErrServer:           {Reason: "CTX_DIGEST_FAILED", Invoked: true},
-		brain.ErrAuth:             {Reason: "CTX_DIGEST_FAILED", Shared: brain.ErrAuth, Invoked: true},
-		brain.ErrRateLimited:      {Reason: "CTX_DIGEST_FAILED", Shared: brain.ErrRateLimited, Invoked: true},
-		brain.ErrProxyUnavailable: {Reason: "CTX_DIGEST_FAILED", Shared: brain.ErrProxyUnavailable, Invoked: true},
+		brain.ErrTimeout:          {Reason: "CTX_DIGEST_TIMEOUT", Provider: "claude", Invoked: true},
+		brain.ErrServer:           {Reason: "CTX_DIGEST_FAILED", Provider: "claude", Invoked: true},
+		brain.ErrAuth:             {Reason: "CTX_DIGEST_FAILED", Shared: brain.ErrAuth, Provider: "claude", Invoked: true},
+		brain.ErrRateLimited:      {Reason: "CTX_DIGEST_FAILED", Shared: brain.ErrRateLimited, Provider: "claude", Invoked: true},
+		brain.ErrProxyUnavailable: {Reason: "CTX_DIGEST_FAILED", Shared: brain.ErrProxyUnavailable, Provider: "claude", Invoked: true},
 	} {
 		s, _, db, _ := setup(t, brain.Result{ErrorClass: class})
 		_, err := s.Digest(context.Background(), in)

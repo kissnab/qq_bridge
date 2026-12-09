@@ -36,12 +36,13 @@ type Digester interface {
 
 // DigestInput 是一次概要运行的输入。System 和 Prompt 在 Plan 中已经固定，原样使用。
 type DigestInput struct {
-	ForAttempt string // 所属的主尝试，只用于关联和日志
-	Scope      string // 额度范围：积压概要，或回放
-	Provider   string
-	Model      string
-	System     []byte
-	Prompt     []byte
+	ForAttempt  string // 所属的主尝试，只用于关联和日志
+	Scope       string // 额度范围：积压概要，或回放
+	Provider    string
+	Model       string
+	Independent bool // 是否独立于当前活动主聊天驱动
+	System      []byte
+	Prompt      []byte
 }
 
 // DigestOutput 是概要运行的结果。
@@ -52,9 +53,11 @@ type DigestOutput struct {
 
 // DigestError 是没有得到概要的原因。Shared 不为空表示共享故障（认证、限额、代理，04 §4.7.6）：主运行不应启动。
 type DigestError struct {
-	Reason  string // CTX_DIGEST_*
-	Shared  brain.ErrorClass
-	Invoked bool // 是否实际调用过模型
+	Reason   string // CTX_DIGEST_*
+	Shared   brain.ErrorClass
+	Provider string
+	RetryAt  time.Time
+	Invoked  bool // 是否实际调用过模型
 }
 
 func (e *DigestError) Error() string { return e.Reason + " " + string(e.Shared) }
@@ -91,6 +94,7 @@ type digestPlan struct {
 	fingerprint string
 	provider    string
 	model       string
+	independent bool
 	sources     [][2]int64 // [msg_seq, content_ver]
 	total       int        // 省略集合的条数
 	covered     int
@@ -160,7 +164,10 @@ func (b *Builder) planDigest(pl *Plan, r *renderer, omitted []store.Message, inj
 	if start == len(omitted) {
 		return
 	}
-	dp := pl.spec.Provider
+	dp := pl.spec.DigestProvider
+	if dp == "" {
+		dp = pl.spec.Provider
+	}
 	if dp == "" {
 		dp = "claude"
 	}
@@ -169,7 +176,7 @@ func (b *Builder) planDigest(pl *Plan, r *renderer, omitted []store.Message, inj
 		dm = b.cfg.DigestModel
 	}
 	d := &digestPlan{total: len(omitted), covered: len(omitted) - start, from: omitted[start].PlatformTime, to: omitted[len(omitted)-1].PlatformTime,
-		provider: dp, model: dm}
+		provider: dp, model: dm, independent: pl.spec.DigestIndependent}
 	for _, m := range omitted[start:] {
 		d.sources = append(d.sources, [2]int64{m.Seq, int64(m.ContentVer)})
 	}
@@ -200,7 +207,7 @@ func (b *Builder) Digest(ctx context.Context, pl *Plan, scope string) (invoked b
 		d.row, d.reason = &row, "CTX_DIGEST_REUSED"
 		return false, nil
 	}
-	out, err := b.dig.Digest(ctx, DigestInput{ForAttempt: pl.spec.Att, Scope: scope, Provider: d.provider, Model: d.model, System: []byte(DigestPromptV1), Prompt: d.input})
+	out, err := b.dig.Digest(ctx, DigestInput{ForAttempt: pl.spec.Att, Scope: scope, Provider: d.provider, Model: d.model, Independent: d.independent, System: []byte(DigestPromptV1), Prompt: d.input})
 	var de *DigestError
 	if errors.As(err, &de) {
 		d.reason = de.Reason

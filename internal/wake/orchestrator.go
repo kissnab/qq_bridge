@@ -436,6 +436,9 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	if err != nil {
 		return snap, "WAKE_BRAIN_DOWN"
 	}
+	if !o.rt.AllowProd(snap.Provider) {
+		return snap, "WAKE_BRAIN_DOWN"
+	}
 	if !o.d.Identity.IsMaintainerChat(w.Chat) {
 		if c, ok, _ := tx.GetChat(ctx, w.Chat); !ok || c.Status != store.ChatActive {
 			return snap, "WAKE_CHAT_INACTIVE"
@@ -460,7 +463,7 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	case bs.State == BrainHealthy:
 	case bs.State == BrainLimited && att != "" && bs.ProbeAtt == att:
 		probe = true // 已经持有租约。租约只越过 limited，状态转为其他故障时不再有效（03 §4.3 第 4 步）
-	case bs.State == BrainLimited && att != "" && bs.ProbeAtt == "" && bs.CheckAtt == "" && (bs.RetryAt.IsZero() || !now.Before(bs.RetryAt)):
+	case bs.State == BrainLimited && att != "" && bs.ProbeAtt == "" && bs.CheckAtt == "" && (bs.RetryAt.IsZero() || !now.Before(bs.RetryAt)) && !o.brain.IsDigestProbing(snap.Provider):
 		probe, acquire = true, true
 	default:
 		return snap, "WAKE_BRAIN_DOWN"

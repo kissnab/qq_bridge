@@ -47,25 +47,34 @@ type Status struct {
 		Types []string `json:"types,omitempty"`
 	} `json:"alerts"`
 	Brain struct {
-		Provider  string `json:"provider,omitempty"`
-		Gen       int64  `json:"gen,omitempty"`
-		State     string `json:"state,omitempty"`
-		ModelChat string `json:"model_chat,omitempty"`
+		Provider          string `json:"provider,omitempty"`
+		Gen               int64  `json:"gen,omitempty"`
+		State             string `json:"state,omitempty"`
+		ModelChat         string `json:"model_chat,omitempty"`
+		DigestProvider    string `json:"digest_provider,omitempty"`
+		DigestModel       string `json:"digest_model,omitempty"`
+		DigestIndependent bool   `json:"digest_independent,omitempty"`
 	} `json:"brain,omitempty"`
 }
 
 // StatusWriter 汇总运行状态并定期写入状态文件。
 type StatusWriter struct {
-	db    *store.DB
-	path  string
-	clock core.Clock
-	log   *slog.Logger
-	brain func(context.Context) (provider string, gen int64, state string, modelChat string)
+	db     *store.DB
+	path   string
+	clock  core.Clock
+	log    *slog.Logger
+	brain  func(context.Context) (provider string, gen int64, state string, modelChat string)
+	digest func(context.Context) (provider string, model string, independent bool)
 }
 
 // SetBrain 设置读取当前活动大脑状态与模型的回调。
 func (w *StatusWriter) SetBrain(f func(context.Context) (provider string, gen int64, state string, modelChat string)) {
 	w.brain = f
+}
+
+// SetDigest 设置读取当前运行时生效概要目标的回调。
+func (w *StatusWriter) SetDigest(f func(context.Context) (provider string, model string, independent bool)) {
+	w.digest = f
 }
 
 // NewStatusWriter 创建 StatusWriter；path 为 data/status.json。
@@ -117,6 +126,9 @@ func (w *StatusWriter) Snapshot(ctx context.Context) Status {
 	}
 	if w.brain != nil {
 		s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat = w.brain(ctx)
+	}
+	if w.digest != nil {
+		s.Brain.DigestProvider, s.Brain.DigestModel, s.Brain.DigestIndependent = w.digest(ctx)
 	}
 	return s
 }

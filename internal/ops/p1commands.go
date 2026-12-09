@@ -309,7 +309,7 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 	}
 	o.Register(&Command{
 		Name:  "brain",
-		Usage: "[status|use <claude|antigravity> [--force] [chat_model] [low_model]|model <chat|low|digest|check> <model>|reload [--force]]",
+		Usage: "[status|use <claude|antigravity|api:<name>> [--force] [chat_model] [low_model]|model <chat|low|digest|check> <model>|reload [--force]]",
 		Desc:  "查看或热切换大脑驱动与模型",
 		QQ:    true,
 		Local: true,
@@ -329,6 +329,9 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 				}
 				fmt.Fprintf(&sb, "）\n模型：chat=%s low=%s digest=%s check=%s",
 					v.Runtime.ModelChat, v.Runtime.ModelChatLow, v.Runtime.ModelDigest, v.Runtime.ModelCheck)
+				if v.DigestProvider != "" && (v.DigestProvider != v.Runtime.Provider || (v.DigestModel != "" && v.DigestModel != v.Runtime.ModelDigest)) {
+					fmt.Fprintf(&sb, "\n概要：%s -> %s", v.DigestProvider, v.DigestModel)
+				}
 				if v.Shared.State != wake.BrainHealthy {
 					fmt.Fprintf(&sb, "\n共享阻断：%s（%s）", v.Shared.State, v.Shared.Reason)
 				}
@@ -340,9 +343,12 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 							reg = "未就绪:" + p.ReadyErr
 						}
 					}
-					fmt.Fprintf(&sb, "\n- %s：%s，状态=%s", p.Provider, reg, p.State)
+					fmt.Fprintf(&sb, "\n- %s：%s，allow_prod=%v，状态=%s", p.Provider, reg, p.AllowProd, p.State)
 					if p.Reason != "" {
 						fmt.Fprintf(&sb, "（%s）", p.Reason)
+					}
+					if !p.RetryAt.IsZero() {
+						fmt.Fprintf(&sb, "，恢复=%s", p.RetryAt.Format("01-02 15:04:05"))
 					}
 				}
 				return sb.String(), nil
@@ -360,7 +366,7 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 					}
 				}
 				if len(pos) == 0 {
-					return "用法：/brain use <claude|antigravity> [--force] [chat_model] [low_model]", nil
+					return "用法：/brain use <claude|antigravity|api:<name>> [--force] [chat_model] [low_model]", nil
 				}
 				var ov wake.ModelOverrides
 				if len(pos) >= 2 {

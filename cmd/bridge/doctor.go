@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
 type check struct {
@@ -60,13 +63,23 @@ func doctor(cfgPath, envPath string) int {
 	if err != nil {
 		return 1
 	}
+	data, runDir, dbPath, sock, lockPath, _ := paths(cfg)
+	var onlineStatus *ops.Status
+	if resp, oerr := ops.CallCtl(sock, []string{"__status"}, 5*time.Second); oerr == nil && resp.Status != nil {
+		onlineStatus = resp.Status
+	}
+
 	sec, err := config.LoadEnv(envPath)
 	if err == nil && !sec.OneBotToken.Present() {
 		err = errors.New("缺少 ONEBOT_TOKEN")
 	}
 	add("凭证文件（只检查有没有，不显示值）", err, false)
 	if err == nil {
-		prof, ok := cfg.BrainProfileFor(cfg.Brain.Provider)
+		activeProv := cfg.Brain.Provider
+		if onlineStatus != nil && onlineStatus.Brain.Provider != "" {
+			activeProv = onlineStatus.Brain.Provider
+		}
+		prof, ok := cfg.BrainProfileFor(activeProv)
 		if !ok || prof.Provider == "claude" {
 			var terr error
 			if !sec.ClaudeToken.Present() {
@@ -83,17 +96,46 @@ func doctor(cfgPath, envPath string) int {
 			var berr error
 			if !prof.AllowProd {
 				berr = errors.New("allow_prod=false")
+			} else if name, ok := strings.CutPrefix(prof.Provider, "api:"); ok {
+				if ac, exists := cfg.Brain.API[name]; exists && ac.APIKeyEnv != "" && !sec.APIKey(ac.APIKeyEnv).Present() {
+					berr = fmt.Errorf("缺少 %s", ac.APIKeyEnv)
+				}
 			}
 			add("当前大脑驱动："+prof.Provider, berr, true)
 		}
+		if cfg.Brain.DigestProvider != "" || (onlineStatus != nil && onlineStatus.Brain.DigestProvider != "") {
+			dt := resolveDoctorDigestTarget(cfg, onlineStatus, dbPath)
+			var derr error
+			if dprof, ok := cfg.BrainProfileFor(dt.Provider); !ok {
+				derr = errors.New("未定义")
+			} else if !dprof.AllowProd {
+				derr = errors.New("allow_prod=false")
+			} else if name, ok := strings.CutPrefix(dprof.Provider, "api:"); ok {
+				if ac, exists := cfg.Brain.API[name]; exists && ac.APIKeyEnv != "" && !sec.APIKey(ac.APIKeyEnv).Present() {
+					derr = fmt.Errorf("缺少 %s", ac.APIKeyEnv)
+				}
+			}
+			label := "概要驱动"
+			if dt.Independent {
+				label = "独立概要驱动"
+			}
+			add(fmt.Sprintf("%s：%s -> %s", label, dt.Provider, dt.Model), derr, true)
+		}
+		for _, name := range cfg.APINames() {
+			ac := cfg.Brain.API[name]
+			var aerr error
+			if ac.APIKeyEnv != "" && !sec.APIKey(ac.APIKeyEnv).Present() {
+				aerr = fmt.Errorf("缺少 %s", ac.APIKeyEnv)
+			}
+			add(fmt.Sprintf("API 端点 api:%s（dialect=%s proxy=%s allow_prod=%v）", name, ac.Dialect, redactProxyURL(ac.Proxy), ac.AllowProd != nil && *ac.AllowProd), aerr, true)
+		}
 	}
-	data, runDir, dbPath, sock, lockPath, _ := paths(cfg)
 	add("数据目录可写", writable(data), false)
 	add("剩余空间大于 2 GB", freeSpace(data, 2<<30), true)
 
 	// 在线：bridge 正在运行
-	if resp, err := ops.CallCtl(sock, []string{"__status"}, 5*time.Second); err == nil && resp.Status != nil {
-		s := resp.Status
+	if onlineStatus != nil {
+		s := onlineStatus
 		add("运行方式：在线（经控制接口，不另开连接）", nil, false)
 		var cerr error
 		if s.Channel.State != string(onebot.StateOnline) {
@@ -203,4 +245,77 @@ func probeOneBot(cfg config.Config, sec config.Secrets) error {
 	case <-ctx.Done():
 		return errors.New("超时")
 	}
+}
+
+// redactProxyURL 对代理 URL 中的用户名/密码做脱敏展示，避免把凭证打印到终端或诊断日志（C08）。
+func redactProxyURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch s {
+	case "", "direct", "inherit":
+		return s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		if idx := strings.LastIndex(s, "@"); idx >= 0 {
+			return "***@" + s[idx+1:]
+		}
+		return s
+	}
+	if u.User == nil {
+		return s
+	}
+	u2 := *u
+	u2.User = nil
+	rendered := u2.String()
+	if u2.Scheme != "" {
+		prefix := u2.Scheme + "://"
+		if strings.HasPrefix(rendered, prefix) {
+			return prefix + "***@" + strings.TrimPrefix(rendered, prefix)
+		}
+	}
+	return "***@" + rendered
+}
+
+// resolveDoctorDigestTarget 复用运行时生效目标（在线优先用控制接口返回值，离线从 brain_runtime 表恢复，
+// 无库时回退静态配置），保证 doctor 与 /brain status 及实际概要请求一致（C09）。
+func resolveDoctorDigestTarget(cfg config.Config, online *ops.Status, dbPath string) wake.DigestTarget {
+	if online != nil && online.Brain.DigestProvider != "" {
+		return wake.DigestTarget{
+			Provider:    online.Brain.DigestProvider,
+			Model:       online.Brain.DigestModel,
+			Independent: online.Brain.DigestIndependent,
+		}
+	}
+	if dbPath != "" {
+		if _, err := os.Stat(dbPath); err == nil {
+			ctx := context.Background()
+			if db, err := store.OpenReadOnly(ctx, dbPath); err == nil {
+				defer db.Close()
+				if cur, ok, err := store.Get[store.BrainRuntime](ctx, db, "id = 1"); err == nil && ok {
+					snap := wake.RuntimeSnapshot{
+						Provider:     cur.Provider,
+						Gen:          cur.Gen,
+						ModelChat:    cur.ModelChat,
+						ModelChatLow: cur.ModelChatLow,
+						ModelDigest:  cur.ModelDigest,
+						ModelCheck:   cur.ModelCheck,
+					}
+					return wake.ResolveDigestTarget(snap, cfg)
+				}
+			}
+		}
+	}
+	prof, ok := cfg.BrainProfileFor(cfg.Brain.Provider)
+	if !ok {
+		prof, _ = cfg.BrainProfileFor("claude")
+	}
+	snap := wake.RuntimeSnapshot{
+		Provider:     prof.Provider,
+		Gen:          1,
+		ModelChat:    prof.ModelChat,
+		ModelChatLow: prof.ModelChatLow,
+		ModelDigest:  prof.ModelDigest,
+		ModelCheck:   prof.ModelCheck,
+	}
+	return wake.ResolveDigestTarget(snap, cfg)
 }

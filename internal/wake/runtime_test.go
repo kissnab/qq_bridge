@@ -178,11 +178,11 @@ func TestRuntimeSwitchBlockedByLeaseAndIsolation(t *testing.T) {
 	}
 
 	// Gen fencing：gen=1 的晚到错误不能把 gen=3 的 claude 重新打坏；但 gen=2 的 antigravity 失败可以记到 antigravity 行
-	f.o.reportClass(f.ctx, "claude", 1, brain.ErrAuth)
+	f.o.reportClass(f.ctx, "claude", 1, brain.ErrAuth, time.Time{})
 	if eff, _ := f.o.brain.Get(f.ctx); eff.State != BrainLimited {
 		t.Fatalf("stale gen=1 error poisoned gen=3 claude: %+v", eff)
 	}
-	f.o.reportClass(f.ctx, "antigravity", 2, brain.ErrAuth)
+	f.o.reportClass(f.ctx, "antigravity", 2, brain.ErrAuth, time.Time{})
 	if ps, _ := f.o.brain.GetProvider(f.ctx, "antigravity"); ps.State != BrainAuthFailed {
 		t.Fatalf("expected failure for non-active provider antigravity to be recorded on its row, got %+v", ps)
 	}

@@ -118,16 +118,18 @@ func (b *Builder) System() ([]byte, string, map[string]string, error) {
 
 // BuildSpec 是一次组装的输入（04 §2）。
 type BuildSpec struct {
-	Att            string
-	Ses            string
-	NewSession     bool
-	Chat           core.ChatKey
-	Kind           string
-	Provider       string // 概要使用的驱动；为空时按 claude
-	DigestModel    string // 概要使用的模型；为空时用 Config.DigestModel
-	FromSeq        int64  // 处理位置（不含）
-	ToSeq          int64  // 范围末尾（含）
-	Triggers       []int64
+	Att               string
+	Ses               string
+	NewSession        bool
+	Chat              core.ChatKey
+	Kind              string
+	Provider          string // 主聊天驱动；当 DigestProvider 为空时也作为概要驱动，为空时按 claude
+	DigestProvider    string // 可选：独立指定的概要驱动（由 wake.ResolveDigestTarget 统一解析）
+	DigestModel       string // 概要使用的模型；为空时用 Config.DigestModel
+	DigestIndependent bool   // 概要驱动是否异于当前活动主聊天驱动
+	FromSeq           int64  // 处理位置（不含）
+	ToSeq             int64  // 范围末尾（含）
+	Triggers          []int64
 }
 
 // BuildResult 是组装的结果。

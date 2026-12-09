@@ -47,6 +47,10 @@ type Service struct {
 	log    *slog.Logger
 	// OnDisabled 在概要因为自己的配置错误被停用时调用一次（告警）
 	OnDisabled func(class string)
+	// AllowProd 检查指定驱动是否获准用于正式概要（Scope != ScopeReplay，API-02）。为空时默认放行（兼容旧单测）。
+	AllowProd func(provider string) bool
+	// State 用于独立概要驱动的健康门禁、内存探测防重与隔离写回（API-03 / R2-a / R2-b）。
+	State *wake.BrainStates
 
 	mu       sync.Mutex
 	disabled map[string]bool // key: provider + "|" + model
@@ -64,8 +68,8 @@ func New(db *store.DB, runner Runner, ledger *usage.Ledger, cfg Config, clock co
 		disabled: map[string]bool{}}
 }
 
-func fail(reason string, shared brain.ErrorClass, invoked bool) error {
-	return &ctxbuild.DigestError{Reason: reason, Shared: shared, Invoked: invoked}
+func fail(reason string, shared brain.ErrorClass, prov string, retryAt time.Time, invoked bool) error {
+	return &ctxbuild.DigestError{Reason: reason, Shared: shared, Provider: prov, RetryAt: retryAt, Invoked: invoked}
 }
 
 // ClearDisabled 清除指定驱动（和模型）的概要停用标记（热修改模型时调用）。
@@ -99,21 +103,59 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 		prov = "claude"
 	}
 	if s.isDisabled(prov, in.Model) {
-		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_DISABLED", "", false)
+		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_DISABLED", "", prov, time.Time{}, false)
 	}
+	isProd := usage.Scope(in.Scope) != usage.ScopeReplay
+
+	// 1. 准入校验（API-02）：先于任何预留或模型请求，不满足则发零请求直接跳过。
 	supportsRateLimit := true
 	if cs, ok := s.runner.(CapabilitySource); ok {
-		if drv, ok := cs.Registry().Get(prov); ok {
-			caps := drv.Capabilities()
-			if !caps.SupportsHardOutCap {
-				return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", false)
-			}
-			supportsRateLimit = caps.SupportsRateLimitWindow
+		drv, exists := cs.Registry().Get(prov)
+		if !exists {
+			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 		}
+		if isProd && s.AllowProd != nil && !s.AllowProd(prov) {
+			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
+		}
+		if drv.ReadyCheck() != nil {
+			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
+		}
+		caps := drv.Capabilities()
+		if !caps.SupportsHardOutCap {
+			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
+		}
+		supportsRateLimit = caps.SupportsRateLimitWindow
+	} else if isProd && s.AllowProd != nil && !s.AllowProd(prov) {
+		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 	}
+
+	// 2. 独立概要驱动健康门禁与按 provider 内存探测防重（API-03 / R2-a）
+	var (
+		hasGate     bool
+		lease       wake.DigestGateLease
+		gateOutcome = wake.DigestGateOutcome{NoWriteback: true}
+		completed   bool
+	)
+	if in.Independent && isProd && s.State != nil {
+		var ok bool
+		lease, ok = s.State.AcquireDigestGate(ctx, prov)
+		if !ok {
+			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
+		}
+		hasGate = true
+		defer func() {
+			if !completed {
+				// panic 等未正常到达结算的异常退出按无结论中断处理，并无条件清除内存探测位
+				gateOutcome = wake.DigestGateOutcome{Canceled: true}
+			}
+			s.State.FinishDigestGate(ctx, lease, gateOutcome)
+		}()
+	}
+
 	if supportsRateLimit {
 		if p, err := s.ledger.Pro(ctx, prov); err != nil || p.Rejected || p.Utilization >= s.cfg.ProBrake {
-			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_PRO_BRAKE", "", false)
+			completed = true
+			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_PRO_BRAKE", "", prov, time.Time{}, false)
 		}
 	}
 	runID := core.NewID("dig")
@@ -121,34 +163,51 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	// 预留带上这次运行的输出上限：之后的暂记和追加都按它算，不影响聊天的预留
 	tracker, err := s.ledger.BeginCappedFor(ctx, prov, runID, usage.Scope(in.Scope), est, int64(s.cfg.OutCap))
 	if err != nil {
-		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_BUDGET", "", false)
+		completed = true
+		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_BUDGET", "", prov, time.Time{}, false)
 	}
 	res := s.runner.Run(ctx, brain.RunSpec{Provider: prov, Wak: "digest", Att: runID, Model: in.Model, SystemPrompt: in.System, Prompt: in.Prompt,
 		Deadline: s.clock.Now().Add(s.cfg.Timeout), MaxTurns: 1, Usage: tracker, Raw: true, NoPersist: true, MaxOutputTokens: s.cfg.OutCap})
-	// 同一个收尾：运行记录、结算。调用发生了就计费，不因为之后的任何失败消失
+	// 同一个收尾：运行记录、结算。账本结算只看 Delivered / UsageKnown（R2-b）。
 	wake.RecordRuns(ctx, s.db, runID, res)
 	if err := tracker.Settle(context.WithoutCancel(ctx)); err != nil {
 		s.log.Error("概要结算失败，留给启动恢复", "run", runID, "err", err)
 	}
 	invoked := res.Delivered()
+
+	// 端点健康裁定只看错误分类，不以 Delivered==true 为前提（R2-b）
+	if hasGate {
+		gateOutcome = wake.DigestGateOutcome{
+			OK:         res.OK,
+			ErrorClass: res.ErrorClass,
+			RetryAt:    res.RetryAt,
+			Canceled:   errors.Is(ctx.Err(), context.Canceled),
+		}
+		completed = true
+	}
+
 	if res.OK {
 		return ctxbuild.DigestOutput{Text: res.Text, RunID: runID}, nil
 	}
-	s.log.Info("积压概要没有生成", "run", runID, "for", in.ForAttempt, "class", res.ErrorClass)
+	s.log.Info("积压概要没有生成", "run", runID, "for", in.ForAttempt, "provider", prov, "independent", in.Independent, "class", res.ErrorClass)
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
-		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", "", invoked)
+		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", "", prov, time.Time{}, invoked)
 	case res.ErrorClass == brain.ErrAuth, res.ErrorClass == brain.ErrRateLimited, res.ErrorClass == brain.ErrProxyUnavailable:
-		// 共享故障：和聊天用同一个令牌、代理和窗口，主运行不应再发（04 §4.7.6）
-		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", res.ErrorClass, invoked)
+		// 独立概要故障已由 FinishDigestGate 隔离写回 brain_provider_states[B]，不阻断主聊天 A（Shared=""）；
+		// 同驱动概要按 04 §4.7.6 返回 Shared 故障，阻断注定失败的主请求。
+		if in.Independent {
+			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", "", prov, res.RetryAt, invoked)
+		}
+		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", res.ErrorClass, prov, res.RetryAt, invoked)
 	case res.ErrorClass == brain.ErrConfig, res.ErrorClass == brain.ErrSpawnFailed, res.ErrorClass == brain.ErrMCPUnavailable:
 		// 概要自己的配置问题（例如模型名无效）：按 (provider, model) 停用，其他驱动不受影响
 		if s.disable(prov, in.Model) && s.OnDisabled != nil {
 			s.OnDisabled(string(res.ErrorClass))
 		}
-		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_DISABLED", "", invoked)
+		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_DISABLED", "", prov, time.Time{}, invoked)
 	case res.ErrorClass == brain.ErrTimeout:
-		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_TIMEOUT", "", invoked)
+		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_TIMEOUT", "", prov, time.Time{}, invoked)
 	}
-	return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", "", invoked)
+	return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", "", prov, time.Time{}, invoked)
 }

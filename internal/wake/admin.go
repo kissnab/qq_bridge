@@ -115,22 +115,29 @@ func (o *Orchestrator) SweepSessions(ctx context.Context) error {
 type BrainProviderView struct {
 	Provider   string
 	Registered bool
+	AllowProd  bool
 	ReadyErr   string
 	State      string
 	Reason     string
+	RetryAt    time.Time
 }
 
 // BrainStatusView 描述当前运行时大脑与共享/各驱动健康状态的完整视图。
 type BrainStatusView struct {
-	Runtime   RuntimeSnapshot
-	Effective store.BrainState
-	Shared    store.BrainState
-	Providers []BrainProviderView
+	Runtime        RuntimeSnapshot
+	DigestProvider string // 实际生效的概要驱动（由 ResolveDigestTarget 统一解析）
+	DigestModel    string // 实际生效的概要模型
+	Effective      store.BrainState
+	Shared         store.BrainState
+	Providers      []BrainProviderView
 }
 
-// BrainStatus 读取当前运行中的大脑驱动、模型与各驱动健康状态。
+// BrainStatus 读取当前运行中的大脑驱动、有效概要目标与动态汇总的全部驱动健康状态（API-08）。
 func (o *Orchestrator) BrainStatus(ctx context.Context) (BrainStatusView, error) {
 	snap := o.rt.Snapshot()
+	cfg := o.rt.Config()
+	dt := ResolveDigestTarget(snap, cfg)
+
 	sh, err := o.brain.getShared(ctx, o.d.DB)
 	if err != nil {
 		return BrainStatusView{}, err
@@ -139,16 +146,29 @@ func (o *Orchestrator) BrainStatus(ctx context.Context) (BrainStatusView, error)
 	if err != nil {
 		return BrainStatusView{}, err
 	}
-	var views []BrainProviderView
-	for _, p := range []string{"claude", "antigravity"} {
+
+	candidates := o.rt.ListDrivers()
+	if len(candidates) == 0 {
+		candidates = []string{"claude", "antigravity"}
+	}
+	candidates = append(candidates, snap.Provider, dt.Provider)
+	for _, name := range cfg.APINames() {
+		candidates = append(candidates, "api:"+name)
+	}
+	providers := uniqueStrings(candidates...)
+
+	views := make([]BrainProviderView, 0, len(providers))
+	for _, p := range providers {
 		ps, err := o.brain.getProvider(ctx, o.d.DB, p)
 		if err != nil {
 			return BrainStatusView{}, err
 		}
 		v := BrainProviderView{
-			Provider: p,
-			State:    ps.State,
-			Reason:   ps.Reason,
+			Provider:  p,
+			AllowProd: o.rt.AllowProd(p),
+			State:     ps.State,
+			Reason:    ps.Reason,
+			RetryAt:   ps.RetryAt,
 		}
 		if d, ok := o.rt.Driver(p); ok {
 			v.Registered = true
@@ -158,7 +178,14 @@ func (o *Orchestrator) BrainStatus(ctx context.Context) (BrainStatusView, error)
 		}
 		views = append(views, v)
 	}
-	return BrainStatusView{Runtime: snap, Effective: eff, Shared: sh, Providers: views}, nil
+	return BrainStatusView{
+		Runtime:        snap,
+		DigestProvider: dt.Provider,
+		DigestModel:    dt.Model,
+		Effective:      eff,
+		Shared:         sh,
+		Providers:      views,
+	}, nil
 }
 
 // SwitchBrain 热切换活动大脑驱动（及可选覆盖模型）。

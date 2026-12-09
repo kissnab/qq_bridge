@@ -2,6 +2,7 @@ package wake
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
@@ -30,6 +31,205 @@ type BrainStates struct {
 	rt       *RuntimeStore
 	ledger   *usage.Ledger
 	onChange func(from, to, reason string) // 12：状态变化时告警
+
+	// probeMu 保护按 provider 维度的独立概要内存探测表（R2-a）。
+	// 统一锁序：SQLite 单写事务 db.Write -> probeMu，严禁在持 probeMu 时开启 db.Write。
+	probeMu       sync.Mutex
+	digestProbing map[string]bool
+}
+
+// IsDigestProbing 返回指定驱动当前是否有在途的独立概要探测（供主聊天 gate 在 db.Write 内查询）。
+func (b *BrainStates) IsDigestProbing(provider string) bool {
+	if b == nil {
+		return false
+	}
+	prov := normalizeProvider(provider)
+	b.probeMu.Lock()
+	defer b.probeMu.Unlock()
+	return b.digestProbing[prov]
+}
+
+// DigestGateLease 表示独立概要准入通过后记录的版本与代际快照（不落盘占用 probe_att）。
+type DigestGateLease struct {
+	Provider        string
+	StartVer        int64
+	StartRuntimeGen int64
+	IsProbe         bool
+	held            bool
+}
+
+// DigestGateOutcome 表示独立概要结束时的分类结果，供 FinishDigestGate 执行 CAS 写回与探测位释放。
+type DigestGateOutcome struct {
+	OK          bool
+	ErrorClass  brain.ErrorClass
+	RetryAt     time.Time
+	Canceled    bool
+	NoWriteback bool // 纯本地前置跳过/预留不足/未调用时置 true，仅释放内存探测位
+}
+
+// AcquireDigestGate 在 SQLite 单写事务内原子校验独立概要目标驱动的健康状态，并对到期 limited 驱动设置进程内防重探测位（R2-a）。
+func (b *BrainStates) AcquireDigestGate(ctx context.Context, provider string) (DigestGateLease, bool) {
+	prov := normalizeProvider(provider)
+	var (
+		lease   DigestGateLease
+		allowed bool
+	)
+	err := b.db.Write(ctx, func(tx *store.Tx) error {
+		curSnap := RuntimeSnapshot{Provider: b.activeProvider()}
+		if b.rt != nil {
+			var serr error
+			curSnap, serr = b.rt.SnapshotTx(ctx, tx)
+			if serr != nil {
+				return serr
+			}
+		}
+		// 期间目标已被切为活动驱动：放弃独立概要路径，避免与主聊天抢占
+		if curSnap.Provider == prov {
+			return nil
+		}
+		ps, err := b.getProvider(ctx, tx, prov)
+		if err != nil {
+			return err
+		}
+		now := b.clock.Now()
+		switch {
+		case ps.State == BrainHealthy && ps.CheckAtt == "":
+			lease = DigestGateLease{
+				Provider:        prov,
+				StartVer:        ps.Ver,
+				StartRuntimeGen: curSnap.Gen,
+				IsProbe:         false,
+			}
+			allowed = true
+		case ps.State == BrainLimited && ps.ProbeAtt == "" && ps.CheckAtt == "" && (ps.RetryAt.IsZero() || !now.Before(ps.RetryAt)):
+			b.probeMu.Lock()
+			if !b.digestProbing[prov] {
+				if b.digestProbing == nil {
+					b.digestProbing = map[string]bool{}
+				}
+				b.digestProbing[prov] = true
+				lease = DigestGateLease{
+					Provider:        prov,
+					StartVer:        ps.Ver,
+					StartRuntimeGen: curSnap.Gen,
+					IsProbe:         true,
+					held:            true,
+				}
+				allowed = true
+			}
+			b.probeMu.Unlock()
+		}
+		return nil
+	})
+	if err != nil {
+		return DigestGateLease{}, false
+	}
+	return lease, allowed
+}
+
+// FinishDigestGate 在单写事务内按 (ver, probe_att='', check_att='', gen) 双重栅栏写回独立概要结果，
+// 并在数据库事务提交之后无条件释放进程内探测位（R2-a / R2-b）。
+func (b *BrainStates) FinishDigestGate(ctx context.Context, lease DigestGateLease, out DigestGateOutcome) {
+	defer func() {
+		if lease.held {
+			b.probeMu.Lock()
+			delete(b.digestProbing, lease.Provider)
+			b.probeMu.Unlock()
+		}
+	}()
+	if out.NoWriteback {
+		return
+	}
+	prov := normalizeProvider(lease.Provider)
+	wctx := context.WithoutCancel(ctx)
+	_ = b.db.Write(wctx, func(tx *store.Tx) error {
+		if b.rt != nil {
+			curSnap, err := b.rt.SnapshotTx(wctx, tx)
+			if err != nil {
+				return err
+			}
+			if curSnap.Provider == prov && curSnap.Gen != lease.StartRuntimeGen {
+				return nil // 已被切为活动驱动且代际变化，放弃旧独立概要写回
+			}
+		}
+		cur, err := b.getProvider(wctx, tx, prov)
+		if err != nil {
+			return err
+		}
+		if cur.Ver != lease.StartVer || cur.ProbeAtt != "" || cur.CheckAtt != "" {
+			return nil // 状态已被并发更新或有主聊天探测 / /check 在途，保留新值
+		}
+
+		now := b.clock.Now()
+		switch {
+		// 1. 确认的远端端点故障（无论 Delivered 为 true 或 false，R2-b）
+		case out.ErrorClass == brain.ErrAuth:
+			return b.ReportProvider(wctx, tx, prov, BrainAuthFailed, string(out.ErrorClass), time.Time{})
+		case out.ErrorClass == brain.ErrProxyUnavailable:
+			return b.ReportProvider(wctx, tx, prov, BrainProxyDown, string(out.ErrorClass), time.Time{})
+		case out.ErrorClass == brain.ErrRateLimited:
+			retryAt := b.resolveLimitedRetryAtTx(wctx, tx, prov, out.RetryAt)
+			return b.ReportLimitedProvider(wctx, tx, prov, string(out.ErrorClass), retryAt)
+
+		// 2. 成功或非拒绝终态：若是到期探测则原子恢复为 healthy
+		case out.OK || out.ErrorClass == brain.ErrInvalidOutput || out.ErrorClass == brain.ErrOutputCap || out.ErrorClass == brain.ErrMaxTurns:
+			if !lease.IsProbe {
+				return nil
+			}
+			n, err := store.Update[store.BrainProviderState](wctx, tx, map[string]any{
+				"state":            BrainHealthy,
+				"ver":              lease.StartVer + 1,
+				"since":            store.Ms(now),
+				"reason":           "",
+				"retry_at":         int64(0),
+				"probe_backoff_ms": int64(0),
+			}, "provider = ? AND state = ? AND ver = ? AND probe_att = ? AND check_att = ?",
+				prov, BrainLimited, lease.StartVer, "", "")
+			if err != nil || n == 0 {
+				return err
+			}
+			if prov == b.activeProvider() {
+				b.changed(BrainLimited, BrainHealthy, "digest_probe")
+			}
+			return tx.InsertDecision(wctx, store.Decision{
+				At: now, Module: "05", SubjectType: "brain", SubjectID: "brain:" + prov,
+				Outcome: BrainHealthy, Reason: "BRAIN_STATE",
+				Detail: map[string]any{"provider": prov, "from": BrainLimited, "via": "digest_probe"},
+			})
+
+		// 3. 无结论中断：若是到期探测则将 retry_at 推迟 5m，避免紧循环重探
+		case out.Canceled || out.ErrorClass == brain.ErrTimeout || out.ErrorClass == brain.ErrServer || out.ErrorClass == brain.ErrCrash:
+			if !lease.IsProbe {
+				return nil
+			}
+			_, err := store.Update[store.BrainProviderState](wctx, tx, map[string]any{
+				"retry_at": store.Ms(now.Add(probeInconclusiv)),
+			}, "provider = ? AND state = ? AND ver = ? AND probe_att = ? AND check_att = ?",
+				prov, BrainLimited, lease.StartVer, "", "")
+			return err
+
+		// 4. 其余本地/预算/配置错误（含 ErrOverBudget）：不改端点健康状态，仅在 defer 中释放探测位
+		default:
+			return nil
+		}
+	})
+}
+
+// resolveLimitedRetryAtTx 统一选择 429 限流的下次恢复时间（API-07 / R5）：
+//  1. 优先使用驱动从 Retry-After / x-ratelimit-reset-* 解析的 hintRetryAt（须晚于 now）；
+//  2. 否则若驱动支持限流窗口（SupportsRateLimitWindow），在同一写事务 tx 内查 ProIn；
+//  3. 否则返回零值，由 ReportLimitedProvider 按 30m→4h 指数退避。
+func (b *BrainStates) resolveLimitedRetryAtTx(ctx context.Context, tx *store.Tx, provider string, hintRetryAt time.Time) time.Time {
+	now := b.clock.Now()
+	if hintRetryAt.After(now) {
+		return hintRetryAt
+	}
+	if b.ledger != nil && (b.rt == nil || b.rt.Capabilities(provider).SupportsRateLimitWindow) {
+		if p, err := b.ledger.ProIn(ctx, tx, provider); err == nil {
+			return p.RetryAt
+		}
+	}
+	return time.Time{}
 }
 
 // OnChange 设置状态变化的回调（在写入之后调用）。
@@ -291,12 +491,13 @@ func (b *BrainStates) ReportFault(ctx context.Context, state, reason string) err
 // RecoveryChecks 是不消耗额度的恢复检查（05 §6.3）。为空的检查按通过处理。
 type RecoveryChecks struct {
 	Proxy          func(context.Context) error               // 兼容单驱动：proxy_down 检查
-	ProxyFor       func(ctx context.Context, p string) error // 多驱动：按当前活动驱动检查代理/连通性
+	ProxyFor       func(ctx context.Context, p string) error // 多驱动：按驱动检查代理/连通性
 	ActiveProvider func() string
+	ExtraProviders func() []string             // 额外需要关注 proxy_down 恢复的驱动（如已配置的独立 digest_provider）
 	Gateway        func(context.Context) error // gateway_down：本机网关能初始化并列出工具
 }
 
-// RunRecovery 每分钟检查一次共享 gateway_down 和当前活动驱动的 proxy_down 恢复条件。
+// RunRecovery 每分钟检查一次共享 gateway_down 以及活动驱动与独立概要驱动的 proxy_down 恢复条件。
 func (b *BrainStates) RunRecovery(ctx context.Context, checks RecoveryChecks) {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -306,15 +507,29 @@ func (b *BrainStates) RunRecovery(ctx context.Context, checks RecoveryChecks) {
 			return
 		case <-t.C:
 		}
-		sh, err := b.getShared(ctx, b.db)
-		if err == nil && sh.State == BrainGatewayDown {
-			b.checkSharedOnce(ctx, sh, checks)
+		b.runRecoveryTick(ctx, checks)
+	}
+}
+
+func (b *BrainStates) runRecoveryTick(ctx context.Context, checks RecoveryChecks) {
+	sh, err := b.getShared(ctx, b.db)
+	if err == nil && sh.State == BrainGatewayDown {
+		b.checkSharedOnce(ctx, sh, checks)
+	}
+	prov := b.activeProvider()
+	if checks.ActiveProvider != nil {
+		prov = checks.ActiveProvider()
+	}
+	candidates := []string{prov}
+	if checks.ExtraProviders != nil {
+		candidates = append(candidates, checks.ExtraProviders()...)
+	} else if b.rt != nil {
+		if dp := b.rt.Config().Brain.DigestProvider; dp != "" {
+			candidates = append(candidates, normalizeProvider(dp))
 		}
-		prov := b.activeProvider()
-		if checks.ActiveProvider != nil {
-			prov = checks.ActiveProvider()
-		}
-		if ps, err := b.getProvider(ctx, b.db, prov); err == nil && ps.State == BrainProxyDown {
+	}
+	for _, p := range uniqueStrings(candidates...) {
+		if ps, err := b.getProvider(ctx, b.db, p); err == nil && ps.State == BrainProxyDown {
 			b.checkProviderOnce(ctx, ps, checks)
 		}
 	}

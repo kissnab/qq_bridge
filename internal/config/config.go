@@ -6,7 +6,10 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,6 +38,63 @@ type AntigravityBrainConfig struct {
 	ModelDigest  string `toml:"model_digest"`
 	ModelCheck   string `toml:"model_check"`
 	ProbeURL     string `toml:"probe_url"`
+}
+
+// MaxOutputTokensCap 与 usage.DefaultConfig().OutCap（4000）对齐，防止单次请求上限突破账本预留。
+const MaxOutputTokensCap = 4000
+
+// APICompatConfig 是 OpenAI 兼容 API 端点的细粒度兼容覆盖项。
+type APICompatConfig struct {
+	MaxTokensField        string         `toml:"max_tokens_field"`        // "" | "max_tokens" | "max_completion_tokens"
+	SystemRole            string         `toml:"system_role"`             // "" | "system" | "developer"
+	StreamIncludeUsage    *bool          `toml:"stream_include_usage"`    // nil 表示按方言默认（true）
+	ReasoningEffort       string         `toml:"reasoning_effort"`        // "" | "low" | "medium" | "high"
+	StripReasoningContent *bool          `toml:"strip_reasoning_content"` // nil 表示按默认（true）
+	ExtraBody             map[string]any `toml:"extra_body"`              // 禁止包含受保护顶层字段
+}
+
+// APIBrainConfig 是一个命名 HTTP/SSE API 端点的配置（[brain.api.<name>]）。
+type APIBrainConfig struct {
+	Dialect         string            `toml:"dialect"`           // openai | deepseek | gemini | qwen | openrouter | custom
+	BaseURL         string            `toml:"base_url"`          // 如 https://api.deepseek.com/v1
+	ProbeURL        string            `toml:"probe_url"`         // 可选：CheckHealth 探测地址，为空时用 base_url
+	APIKeyEnv       string            `toml:"api_key_env"`       // 从 .env 读取的环境变量名
+	AllowProd       *bool             `toml:"allow_prod"`        // 是否允许用于正式聊天/概要
+	Proxy           string            `toml:"proxy"`             // "" | "direct" | "inherit" | "http://..." | "https://..." | "socks5://..." | "socks5h://..."
+	MaxOutputTokens int               `toml:"max_output_tokens"` // 0 表示采用账本上限 4000；非零须 <= 4000
+	ModelChat       string            `toml:"model_chat"`
+	ModelChatLow    string            `toml:"model_chat_low"`
+	ModelDigest     string            `toml:"model_digest"`
+	ModelCheck      string            `toml:"model_check"`
+	ExtraHeaders    map[string]string `toml:"extra_headers"`
+	Compat          APICompatConfig   `toml:"compat"`
+}
+
+// ProtectedExtraBodyKeys 是 compat.extra_body 严禁覆盖的顶层请求字段（API-04 / R3）。
+var ProtectedExtraBodyKeys = map[string]bool{
+	"model":                 true,
+	"messages":              true,
+	"tools":                 true,
+	"stream":                true,
+	"stream_options":        true,
+	"max_tokens":            true,
+	"max_completion_tokens": true,
+	"n":                     true,
+}
+
+var apiNameRe = regexp.MustCompile(`^[a-z0-9_-]+$`)
+
+// APINames 返回已配置的所有 API 端点名称（排序后稳定输出）。
+func (c Config) APINames() []string {
+	if len(c.Brain.API) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.Brain.API))
+	for k := range c.Brain.API {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // BrainProfile 是一个驱动解析后的默认模型与启用配置。
@@ -95,6 +155,33 @@ func (c Config) BrainProfileFor(provider string) (BrainProfile, bool) {
 		}
 		return p, true
 	default:
+		if name, ok := strings.CutPrefix(provider, "api:"); ok && name != "" {
+			ac, exists := c.Brain.API[name]
+			if !exists {
+				return BrainProfile{}, false
+			}
+			p := BrainProfile{
+				Provider:     "api:" + name,
+				AllowProd:    false,
+				ModelChat:    ac.ModelChat,
+				ModelChatLow: ac.ModelChatLow,
+				ModelDigest:  ac.ModelDigest,
+				ModelCheck:   ac.ModelCheck,
+			}
+			if ac.AllowProd != nil {
+				p.AllowProd = *ac.AllowProd
+			}
+			if p.ModelChatLow == "" {
+				p.ModelChatLow = p.ModelChat
+			}
+			if p.ModelDigest == "" {
+				p.ModelDigest = p.ModelChat
+			}
+			if p.ModelCheck == "" {
+				p.ModelCheck = p.ModelChat
+			}
+			return p, true
+		}
 		return BrainProfile{}, false
 	}
 }
@@ -131,14 +218,17 @@ type Config struct {
 	} `toml:"paths"`
 
 	Brain struct {
-		Provider     string `toml:"provider"` // "claude" | "antigravity"
-		ClaudeBin    string `toml:"claude_bin"`
-		ModelChat    string `toml:"model_chat"`     // P-25
-		ModelChatLow string `toml:"model_chat_low"` // Pro 使用率 0.6 起
-		Slots        int    `toml:"slots"`
+		Provider       string `toml:"provider"`        // "claude" | "antigravity" | "api:<name>"
+		DigestProvider string `toml:"digest_provider"` // 可选：跨驱动独立指定积压概要执行方
+		DigestModel    string `toml:"digest_model"`    // 可选：跨驱动独立指定积压概要模型
+		ClaudeBin      string `toml:"claude_bin"`
+		ModelChat      string `toml:"model_chat"`     // P-25
+		ModelChatLow   string `toml:"model_chat_low"` // Pro 使用率 0.6 起
+		Slots          int    `toml:"slots"`
 
-		Claude      ClaudeBrainConfig      `toml:"claude"`
-		Antigravity AntigravityBrainConfig `toml:"antigravity"`
+		Claude      ClaudeBrainConfig         `toml:"claude"`
+		Antigravity AntigravityBrainConfig    `toml:"antigravity"`
+		API         map[string]APIBrainConfig `toml:"api"`
 	} `toml:"brain"`
 
 	Router struct {
@@ -215,10 +305,10 @@ func Defaults() Config {
 	c.Brain.Claude.ModelCheck = "claude-haiku-5-5"
 	c.Brain.Antigravity.Bin = "agy"
 	c.Brain.Antigravity.AuthMode = "oauth"
-	c.Brain.Antigravity.ModelChat = "gemini-2.5-pro"
-	c.Brain.Antigravity.ModelChatLow = "gemini-2.5-flash"
-	c.Brain.Antigravity.ModelDigest = "gemini-2.5-flash"
-	c.Brain.Antigravity.ModelCheck = "gemini-2.5-flash"
+	c.Brain.Antigravity.ModelChat = "gemini-4-neon-low"
+	c.Brain.Antigravity.ModelChatLow = "gemini-4-hydrogen-low"
+	c.Brain.Antigravity.ModelDigest = "gemini-4-hydrogen-low"
+	c.Brain.Antigravity.ModelCheck = "gemini-4-hydrogen-low"
 	c.OneBot.URL = "ws://napcat:3001"
 	c.OneBot.ActionTimeout = dur(10 * time.Second)
 	c.OneBot.HeartbeatMisses = 3
@@ -312,12 +402,97 @@ func (c Config) Validate() error {
 	if c.OneBot.ActionTimeout.Duration <= 0 {
 		bad("onebot.action_timeout 必须大于 0")
 	}
-	switch c.Brain.Provider {
-	case "", "claude", "antigravity", "agy":
-	default:
+	for _, name := range c.APINames() {
+		ac := c.Brain.API[name]
+		prefix := "brain.api." + name
+		if !apiNameRe.MatchString(name) {
+			bad("%s 名称只允许小写字母、数字、下划线和连字符", prefix)
+		}
+		switch ac.Dialect {
+		case "", "openai", "deepseek", "gemini", "qwen", "openrouter", "custom":
+		default:
+			bad("%s.dialect 不支持 %q", prefix, ac.Dialect)
+		}
+		if err := validateHTTPURL(ac.BaseURL); err != nil {
+			bad("%s.base_url 非法：%v", prefix, err)
+		}
+		if ac.ProbeURL != "" {
+			if err := validateHTTPURL(ac.ProbeURL); err != nil {
+				bad("%s.probe_url 非法：%v", prefix, err)
+			}
+		}
+		if err := ValidateProxyURL(ac.Proxy); err != nil {
+			bad("%s.proxy 非法：%v", prefix, err)
+		}
+		if ac.MaxOutputTokens < 0 || ac.MaxOutputTokens > MaxOutputTokensCap {
+			bad("%s.max_output_tokens 必须在 0..%d 之间", prefix, MaxOutputTokensCap)
+		}
+		switch ac.Compat.MaxTokensField {
+		case "", "max_tokens", "max_completion_tokens":
+		default:
+			bad("%s.compat.max_tokens_field 不支持 %q", prefix, ac.Compat.MaxTokensField)
+		}
+		switch ac.Compat.SystemRole {
+		case "", "system", "developer":
+		default:
+			bad("%s.compat.system_role 不支持 %q", prefix, ac.Compat.SystemRole)
+		}
+		switch ac.Compat.ReasoningEffort {
+		case "", "low", "medium", "high":
+		default:
+			bad("%s.compat.reasoning_effort 不支持 %q", prefix, ac.Compat.ReasoningEffort)
+		}
+		for k := range ac.Compat.ExtraBody {
+			if ProtectedExtraBodyKeys[strings.ToLower(strings.TrimSpace(k))] {
+				bad("%s.compat.extra_body 不允许包含受保护字段 %q", prefix, k)
+			}
+		}
+	}
+	if _, ok := c.BrainProfileFor(c.Brain.Provider); !ok {
 		bad("brain.provider 不支持 %q", c.Brain.Provider)
 	}
+	if c.Brain.DigestProvider != "" {
+		if _, ok := c.BrainProfileFor(c.Brain.DigestProvider); !ok {
+			bad("brain.digest_provider 不支持 %q", c.Brain.DigestProvider)
+		}
+	}
 	return errors.Join(errs...)
+}
+
+func validateHTTPURL(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return errors.New("不能为空")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("URL 格式无效")
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("必须是带主机名的 http:// 或 https:// 地址")
+	}
+	return nil
+}
+
+// ValidateProxyURL 校验 API 端点的 proxy 配置（"" | "direct" | "inherit" | http/https/socks5/socks5h URL）。
+// 解析失败时不回显原始 URL，避免带未转义字符的代理密码泄露到校验错误或诊断输出（C08）。
+func ValidateProxyURL(raw string) error {
+	switch strings.TrimSpace(raw) {
+	case "", "direct", "inherit":
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("URL 格式无效（若用户名或密码含特殊字符请先做百分号编码）")
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("不支持的协议 %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return errors.New("缺少代理主机和端口")
+	}
+	return nil
 }
 
 // Identity 返回身份判断用的号码。
@@ -342,7 +517,17 @@ func NewSecret(v string) Secret { return Secret{v} }
 type Secrets struct {
 	OneBotToken    Secret
 	ClaudeToken    Secret
-	ClaudeIssuedAt string // 订阅令牌的填入日期（12 §6.1），不是凭证
+	ClaudeIssuedAt string            // 订阅令牌的填入日期（12 §6.1），不是凭证
+	GeminiAPIKey   Secret            // Antigravity auth_mode=api_key 时使用
+	APIKeys        map[string]Secret // [brain.api.<name>].api_key_env 对应的凭证（仅从 .env 读取，不读宿主 os.Environ）
+}
+
+// APIKey 返回 .env 中指定名称的 API Key 凭证。
+func (s Secrets) APIKey(envName string) Secret {
+	if envName == "" || s.APIKeys == nil {
+		return Secret{}
+	}
+	return s.APIKeys[envName]
 }
 
 // LoadEnv 读取 .env（KEY=VALUE，每行一个）。文件权限必须不对组和其他人开放。
@@ -371,13 +556,27 @@ func LoadEnv(path string) (Secrets, error) {
 			continue
 		}
 		v = strings.Trim(strings.TrimSpace(v), `"'`)
-		switch strings.TrimSpace(k) {
+		key := strings.TrimSpace(k)
+		switch key {
 		case "ONEBOT_TOKEN":
 			s.OneBotToken = Secret{v}
 		case "CLAUDE_CODE_OAUTH_TOKEN":
 			s.ClaudeToken = Secret{v}
 		case "CLAUDE_TOKEN_ISSUED_AT":
 			s.ClaudeIssuedAt = v
+		case "GEMINI_API_KEY":
+			s.GeminiAPIKey = Secret{v}
+			if s.APIKeys == nil {
+				s.APIKeys = map[string]Secret{}
+			}
+			s.APIKeys[key] = Secret{v}
+		default:
+			if key != "" && v != "" {
+				if s.APIKeys == nil {
+					s.APIKeys = map[string]Secret{}
+				}
+				s.APIKeys[key] = Secret{v}
+			}
 		}
 	}
 	return s, sc.Err()

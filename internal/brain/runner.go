@@ -66,6 +66,7 @@ type RunRecord struct {
 	LocalStop   string
 	InitOK      *bool
 	ErrorClass  ErrorClass
+	RetryAt     time.Time
 	NumTurns    int
 	Usage       Tokens
 	ModelBase   ModelUsage
@@ -82,6 +83,7 @@ type Result struct {
 	OK              bool
 	Provider        string
 	ErrorClass      ErrorClass
+	RetryAt         time.Time
 	FailedRun       int
 	ClaudeSessionID string
 	Reply           ChatReply
@@ -169,7 +171,7 @@ func (e *Engine) Run(ctx context.Context, spec RunSpec) Result {
 	res.ClaudeSessionID = rec0.SessionID
 	res.ModelUsageEnd = rec0.ModelEnd
 	if rec0.ErrorClass != ErrNone {
-		res.ErrorClass, res.FailedRun = rec0.ErrorClass, 0
+		res.ErrorClass, res.RetryAt, res.FailedRun = rec0.ErrorClass, rec0.RetryAt, 0
 		return res
 	}
 	if spec.Raw {
@@ -220,7 +222,7 @@ func (e *Engine) Run(ctx context.Context, spec RunSpec) Result {
 		res.ModelUsageEnd = rec1.ModelEnd
 	}
 	if rec1.ErrorClass != ErrNone {
-		res.ErrorClass, res.FailedRun = rec1.ErrorClass, 1
+		res.ErrorClass, res.RetryAt, res.FailedRun = rec1.ErrorClass, rec1.RetryAt, 1
 		return res
 	}
 	reply, err = Parse(text1, ParseOptions{Refs: spec.Refs, AllowAttention: spec.AllowAttention, ChineseContext: spec.ChineseContext}, e.cfg.Rules)
@@ -363,6 +365,7 @@ func (e *Engine) runSegment(ctx context.Context, drv Driver, spec RunSpec, dir s
 		LocalStop:   ir.LocalStop,
 		InitOK:      ir.InitOK,
 		ErrorClass:  ir.ErrorClass,
+		RetryAt:     ir.RetryAt,
 		NumTurns:    ir.NumTurns,
 		Usage:       ir.Usage,
 		ModelBase:   base,

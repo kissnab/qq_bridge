@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,7 +15,9 @@ import (
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/brain/driver/antigravity"
 	"github.com/kissnab/claude_bridge/internal/brain/driver/claude"
+	"github.com/kissnab/claude_bridge/internal/brain/driver/openai"
 	"github.com/kissnab/claude_bridge/internal/channel/onebot"
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
@@ -212,7 +215,57 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 	toolTimeout := a.Gateway.MaxTimeout()
 	claudeDrv := claude.New(cdrvCfg)
-	a.Reg = brain.NewRegistry(claudeDrv)
+	agyProf, _ := cfg.BrainProfileFor("antigravity")
+	agyHome := filepath.Join(cfg.Paths.Data, "agy", "auth_home")
+	if err := os.MkdirAll(agyHome, 0o700); err != nil {
+		db.Close()
+		return nil, err
+	}
+	agyCfg := antigravity.Config{
+		Bin:        agyProf.Bin,
+		AuthHome:   agyHome,
+		AuthMode:   cfg.Brain.Antigravity.AuthMode,
+		APIKey:     sec.GeminiAPIKey.Value(),
+		ProbeURL:   cfg.Brain.Antigravity.ProbeURL,
+		HTTPSProxy: httpsProxy,
+		NoProxy:    noProxy,
+		Log:        log,
+	}
+	if op.hasProxyCheck {
+		if op.proxyCheck != nil {
+			agyCfg.ProxyCheck = op.proxyCheck
+		} else {
+			agyCfg.ProxyCheck = func(context.Context) error { return nil }
+		}
+	}
+	agyDrv := antigravity.New(agyCfg)
+	drivers := []brain.Driver{claudeDrv, agyDrv}
+	for _, name := range cfg.APINames() {
+		ac := cfg.Brain.API[name]
+		drivers = append(drivers, openai.New(openai.Config{
+			Name:                   "api:" + name,
+			Dialect:                ac.Dialect,
+			BaseURL:                ac.BaseURL,
+			ProbeURL:               ac.ProbeURL,
+			APIKey:                 sec.APIKey(ac.APIKeyEnv).Value(),
+			Proxy:                  ac.Proxy,
+			EnvHTTPSProxy:          httpsProxy,
+			EnvNoProxy:             noProxy,
+			MaxOutputTokens:        ac.MaxOutputTokens,
+			DefaultMaxOutputTokens: int(a.Ledger.OutCap()),
+			ExtraHeaders:           ac.ExtraHeaders,
+			Compat: openai.CompatOverrides{
+				MaxTokensField:        ac.Compat.MaxTokensField,
+				SystemRole:            ac.Compat.SystemRole,
+				StreamIncludeUsage:    ac.Compat.StreamIncludeUsage,
+				ReasoningEffort:       ac.Compat.ReasoningEffort,
+				StripReasoningContent: ac.Compat.StripReasoningContent,
+				ExtraBody:             ac.Compat.ExtraBody,
+			},
+			Log: log,
+		}))
+	}
+	a.Reg = brain.NewRegistry(drivers...)
 	a.Engine = brain.NewEngine(brain.EngineConfig{AttemptRoot: attemptRoot, GatewayURL: gwURL, ToolTimeout: toolTimeout, Log: log}, a.Reg)
 	a.Runtime = wake.NewRuntimeStore(db, cfg, a.Reg, a.Ledger, nil, log)
 	if err := a.Runtime.Init(ctx); err != nil {
@@ -229,7 +282,14 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 	a.Builder.SetDigester(a.Digest)
 	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Identity: id, Config: wcfg, Log: log})
-	a.Runtime.SetHooks(func(_, _ wake.RuntimeSnapshot) { a.Wake.Poke() }, a.Digest.ClearDisabled)
+	a.Digest.AllowProd = a.Runtime.AllowProd
+	a.Digest.State = a.Wake.BrainStates()
+	a.Runtime.SetHooks(func(_, to wake.RuntimeSnapshot) {
+		if a.Runtime.AllowProd(to.Provider) {
+			a.Alerter.Resolve(context.Background(), "brain_prod_disabled")
+		}
+		a.Wake.Poke()
+	}, a.Digest.ClearDisabled)
 	rtcfg := router.DefaultConfig()
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
 	a.Router = router.New(db, a.Wake, id, rtcfg, nil, log)
@@ -257,18 +317,23 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		}
 		return snap.Provider, snap.Gen, st, snap.ModelChat
 	})
+	a.Status.SetDigest(func(context.Context) (string, string, bool) {
+		dt := wake.ResolveDigestTarget(a.Runtime.Snapshot(), cfg)
+		return dt.Provider, dt.Model, dt.Independent
+	})
 	a.Ops.RegisterRelations(a.Relations.CheckAll)
 	// 11：回放评估。回放空间是单独的数据库；用量只在“回放”额度范围内；闸门只读正式空间的状态
 	a.Replay = replay.New(db, a.Client, cfg.Paths.Data, replay.DefaultConfig(), nil, log)
 	a.Ingest.SetSamples(a.Replay)
+	initDT := wake.ResolveDigestTarget(initSnap, cfg)
 	a.Replay.SetRuntime(replay.Runtime{
 		Identity:       id,
 		IdentityPath:   cfg.Paths.Identity,
 		Ledger:         a.Ledger,
 		Reg:            a.Reg,
 		ActiveProvider: func() string { return a.Runtime.Snapshot().Provider },
-		DigestProvider: initSnap.Provider,
-		DigestModel:    initSnap.ModelDigest,
+		DigestProvider: initDT.Provider,
+		DigestModel:    initDT.Model,
 		Ctx:            ccfg,
 		Runner: func(configDir, attemptRoot, workDir, gatewayURL string, toolTimeout time.Duration) replay.Brain {
 			for _, d := range []string{configDir, attemptRoot, workDir} {
@@ -276,10 +341,14 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 			}
 			c := cdrvCfg
 			c.ConfigDir, c.WorkDir = configDir, workDir
+			ac := agyCfg
+			ac.DisablePool = true
 			var drvs []brain.Driver
-			drvs = append(drvs, claude.New(c))
-			if d, ok := a.Reg.Get("antigravity"); ok {
-				drvs = append(drvs, d)
+			drvs = append(drvs, claude.New(c), antigravity.New(ac))
+			for _, d := range a.Reg.List() {
+				if d.Name() != "claude" && d.Name() != "antigravity" {
+					drvs = append(drvs, d)
+				}
 			}
 			return brain.NewEngine(brain.EngineConfig{AttemptRoot: attemptRoot, GatewayURL: gatewayURL, ToolTimeout: toolTimeout, Log: log}, brain.NewRegistry(drvs...))
 		},
@@ -308,6 +377,12 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 	if err := ccfg.Validate(); err != nil { // 04 §5.4：预算配置矛盾时进入 config_error
 		_ = a.Wake.BrainStates().ReportFault(ctx, wake.BrainConfigError, err.Error())
+	}
+	if !a.Runtime.AllowProd(initSnap.Provider) {
+		// 仅单独告警，不写入 BrainStates.config_error，避免阻断健康测试端点的离线回放（C01）。
+		a.Alerter.Open(ctx, "brain_prod_disabled", "brain_prod_disabled", "urgent", map[string]any{"provider": initSnap.Provider})
+	} else {
+		a.Alerter.Resolve(ctx, "brain_prod_disabled")
 	}
 	if err := a.Wake.Recover(ctx); err != nil {
 		db.Close()
@@ -446,6 +521,13 @@ func (a *App) recoveryChecks() wake.RecoveryChecks {
 	return wake.RecoveryChecks{
 		Gateway:        a.Gateway.SelfCheck,
 		ActiveProvider: func() string { return a.Runtime.Snapshot().Provider },
+		ExtraProviders: func() []string {
+			dt := wake.ResolveDigestTarget(a.Runtime.Snapshot(), a.Cfg)
+			if dt.Independent {
+				return []string{dt.Provider}
+			}
+			return nil
+		},
 		ProxyFor: func(ctx context.Context, p string) error {
 			if d, ok := a.Reg.Get(p); ok {
 				return d.CheckHealth(ctx)
@@ -490,5 +572,18 @@ func (a *App) watchDown(ctx context.Context) {
 	}
 }
 
-// Close 关闭数据库。
-func (a *App) Close() error { return a.DB.Close() }
+// Close 释放驱动资源并关闭数据库。
+func (a *App) Close() error {
+	var errs []error
+	if a.Reg != nil {
+		if err := a.Reg.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if a.DB != nil {
+		if err := a.DB.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
