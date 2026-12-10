@@ -707,7 +707,13 @@ func writeAgentFile(workDir string, systemPrompt []byte, allowOffloadImageRead b
 	var buf bytes.Buffer
 	buf.WriteString("---\nname: ")
 	buf.WriteString(agentName)
-	buf.WriteString("\ndescription: QQ bridge chat persona\ntools: []\nmainAgent: true\nsubagent: false\n---\n\n")
+	buf.WriteString("\ndescription: QQ bridge chat persona\n")
+	if allowOffloadImageRead {
+		buf.WriteString("tools: [view_file]\n")
+	} else {
+		buf.WriteString("tools: []\n")
+	}
+	buf.WriteString("mainAgent: true\nsubagent: false\n---\n\n")
 	buf.Write(systemPrompt)
 	if len(systemPrompt) > 0 && systemPrompt[len(systemPrompt)-1] != '\n' {
 		buf.WriteByte('\n')

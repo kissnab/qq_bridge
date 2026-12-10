@@ -44,8 +44,8 @@ func TestWriteSettingsAndAgentForVisionToggle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(agentText), "Resource offloaded") {
-		t.Fatalf("text mode agent.md should not include offload vision hint: %s", string(agentText))
+	if !strings.Contains(string(agentText), "tools: []") || strings.Contains(string(agentText), "Resource offloaded") {
+		t.Fatalf("text mode agent.md should keep tools: [] and no offload hint: %s", string(agentText))
 	}
 
 	// 2. 开启 view_image 模式：移除 read_file(*)，但必须显式封死敏感路径，且 agent.md 包含 offload 提示
@@ -87,8 +87,8 @@ func TestWriteSettingsAndAgentForVisionToggle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(agentVis), "Resource offloaded") || !strings.Contains(string(agentVis), "view_file") {
-		t.Fatalf("vision mode agent.md missing offload hint: %s", string(agentVis))
+	if !strings.Contains(string(agentVis), "tools: [view_file]") || !strings.Contains(string(agentVis), "Resource offloaded") || !strings.Contains(string(agentVis), "view_file") {
+		t.Fatalf("vision mode agent.md missing tools: [view_file] or offload hint: %s", string(agentVis))
 	}
 }
 
