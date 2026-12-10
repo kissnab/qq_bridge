@@ -49,7 +49,7 @@ func ResolveDialect(name string, ov CompatOverrides) DialectSpec {
 	case "openai":
 		spec.MaxTokensField = "max_completion_tokens"
 		spec.SystemRole = "developer"
-	case "deepseek", "gemini", "qwen", "openrouter", "custom":
+	case "deepseek", "gemini", "gemini-native", "qwen", "openrouter", "custom":
 		spec.MaxTokensField = "max_tokens"
 		spec.SystemRole = "system"
 	}

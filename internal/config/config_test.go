@@ -162,3 +162,76 @@ proxy = "http://fakeuser:s3cr%zz_pass@proxy.example.com:8080"
 		}
 	}
 }
+
+func TestGeminiNativeConfigValidation(t *testing.T) {
+	base := func() Config {
+		c := Defaults()
+		c.Identity.SelfQQ = 10001
+		c.Identity.MaintainerQQ = 10002
+		return c
+	}
+
+	// 合法 gemini-native 配置
+	tb := 1024
+	c := base()
+	c.Brain.API = map[string]APIBrainConfig{
+		"gem": {
+			Dialect: "gemini-native",
+			BaseURL: "https://generativelanguage.googleapis.com/v1beta",
+			Proxy:   "inherit",
+			Gemini: APIGeminiConfig{
+				MediaResolution: "MEDIA_RESOLUTION_HIGH",
+				StopSequences:   []string{"END"},
+				ThinkingBudget:  &tb,
+				SafetySettings: map[string]string{
+					"HARM_CATEGORY_HARASSMENT":        "BLOCK_NONE",
+					"HARM_CATEGORY_DANGEROUS_CONTENT": "OFF",
+				},
+			},
+		},
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected valid gemini-native config, got %v", err)
+	}
+
+	// 拒绝非法 safety category / threshold / media_resolution / >5 stops / thinking_budget < -1 / protected generationConfig
+	badTB := -2
+	badCases := []struct {
+		name string
+		cfg  APIBrainConfig
+	}{
+		{
+			name: "invalid_media_resolution",
+			cfg:  APIBrainConfig{Dialect: "gemini-native", BaseURL: "https://example.com/v1beta", Gemini: APIGeminiConfig{MediaResolution: "ULTRA"}},
+		},
+		{
+			name: "invalid_safety_category",
+			cfg:  APIBrainConfig{Dialect: "gemini-native", BaseURL: "https://example.com/v1beta", Gemini: APIGeminiConfig{SafetySettings: map[string]string{"HARM_CATEGORY_FAKE": "BLOCK_NONE"}}},
+		},
+		{
+			name: "invalid_safety_threshold",
+			cfg:  APIBrainConfig{Dialect: "gemini-native", BaseURL: "https://example.com/v1beta", Gemini: APIGeminiConfig{SafetySettings: map[string]string{"HARM_CATEGORY_HARASSMENT": "ALLOW_ALL"}}},
+		},
+		{
+			name: "too_many_stop_sequences",
+			cfg:  APIBrainConfig{Dialect: "gemini-native", BaseURL: "https://example.com/v1beta", Gemini: APIGeminiConfig{StopSequences: []string{"1", "2", "3", "4", "5", "6"}}},
+		},
+		{
+			name: "invalid_thinking_budget",
+			cfg:  APIBrainConfig{Dialect: "gemini-native", BaseURL: "https://example.com/v1beta", Gemini: APIGeminiConfig{ThinkingBudget: &badTB}},
+		},
+		{
+			name: "protected_generationConfig_in_extra_body",
+			cfg:  APIBrainConfig{Dialect: "gemini-native", BaseURL: "https://example.com/v1beta", Compat: APICompatConfig{ExtraBody: map[string]any{"generationConfig": map[string]any{"maxOutputTokens": 99999}}}},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := base()
+			cc.Brain.API = map[string]APIBrainConfig{"gem": tc.cfg}
+			if err := cc.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

@@ -26,6 +26,8 @@ func classifyHTTPFailure(status int, hdr http.Header, body []byte, now time.Time
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
 		if strings.Contains(lower, "invalid api key") ||
 			strings.Contains(lower, "incorrect api key") ||
+			strings.Contains(lower, "api key not valid") ||
+			strings.Contains(lower, "api_key_invalid") ||
 			strings.Contains(lower, "unauthorized") ||
 			strings.Contains(lower, "authentication") {
 			return brain.ErrAuth, time.Time{}, msg

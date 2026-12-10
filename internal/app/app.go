@@ -262,7 +262,8 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 				StripReasoningContent: ac.Compat.StripReasoningContent,
 				ExtraBody:             ac.Compat.ExtraBody,
 			},
-			Log: log,
+			Gemini: ac.Gemini,
+			Log:    log,
 		}))
 	}
 	a.Reg = brain.NewRegistry(drivers...)

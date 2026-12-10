@@ -20,24 +20,24 @@ import (
 
 // ClaudeBrainConfig 是 Claude Code 驱动的配置。
 type ClaudeBrainConfig struct {
-	Bin          string `toml:"bin"`
-	AllowProd    *bool  `toml:"allow_prod"`
-	ModelChat    string `toml:"model_chat"`
-	ModelChatLow string `toml:"model_chat_low"`
-	ModelDigest  string `toml:"model_digest"`
-	ModelCheck   string `toml:"model_check"`
+	Bin          string `toml:"bin" json:"bin"`
+	AllowProd    *bool  `toml:"allow_prod" json:"allow_prod,omitempty"`
+	ModelChat    string `toml:"model_chat" json:"model_chat"`
+	ModelChatLow string `toml:"model_chat_low" json:"model_chat_low"`
+	ModelDigest  string `toml:"model_digest" json:"model_digest"`
+	ModelCheck   string `toml:"model_check" json:"model_check"`
 }
 
 // AntigravityBrainConfig 是 Antigravity 驱动的配置。
 type AntigravityBrainConfig struct {
-	Bin          string `toml:"bin"`
-	AllowProd    *bool  `toml:"allow_prod"`
-	AuthMode     string `toml:"auth_mode"`
-	ModelChat    string `toml:"model_chat"`
-	ModelChatLow string `toml:"model_chat_low"`
-	ModelDigest  string `toml:"model_digest"`
-	ModelCheck   string `toml:"model_check"`
-	ProbeURL     string `toml:"probe_url"`
+	Bin          string `toml:"bin" json:"bin"`
+	AllowProd    *bool  `toml:"allow_prod" json:"allow_prod,omitempty"`
+	AuthMode     string `toml:"auth_mode" json:"auth_mode"`
+	ModelChat    string `toml:"model_chat" json:"model_chat"`
+	ModelChatLow string `toml:"model_chat_low" json:"model_chat_low"`
+	ModelDigest  string `toml:"model_digest" json:"model_digest"`
+	ModelCheck   string `toml:"model_check" json:"model_check"`
+	ProbeURL     string `toml:"probe_url" json:"probe_url"`
 }
 
 // MaxOutputTokensCap 与 usage.DefaultConfig().OutCap（4000）对齐，防止单次请求上限突破账本预留。
@@ -45,29 +45,39 @@ const MaxOutputTokensCap = 4000
 
 // APICompatConfig 是 OpenAI 兼容 API 端点的细粒度兼容覆盖项。
 type APICompatConfig struct {
-	MaxTokensField        string         `toml:"max_tokens_field"`        // "" | "max_tokens" | "max_completion_tokens"
-	SystemRole            string         `toml:"system_role"`             // "" | "system" | "developer"
-	StreamIncludeUsage    *bool          `toml:"stream_include_usage"`    // nil 表示按方言默认（true）
-	ReasoningEffort       string         `toml:"reasoning_effort"`        // "" | "low" | "medium" | "high"
-	StripReasoningContent *bool          `toml:"strip_reasoning_content"` // nil 表示按默认（true）
-	ExtraBody             map[string]any `toml:"extra_body"`              // 禁止包含受保护顶层字段
+	MaxTokensField        string         `toml:"max_tokens_field" json:"max_tokens_field"`               // "" | "max_tokens" | "max_completion_tokens"
+	SystemRole            string         `toml:"system_role" json:"system_role"`                         // "" | "system" | "developer"
+	StreamIncludeUsage    *bool          `toml:"stream_include_usage" json:"stream_include_usage,omitempty"` // nil 表示按方言默认（true）
+	ReasoningEffort       string         `toml:"reasoning_effort" json:"reasoning_effort"`               // "" | "low" | "medium" | "high"
+	StripReasoningContent *bool          `toml:"strip_reasoning_content" json:"strip_reasoning_content,omitempty"` // nil 表示按默认（true）
+	ExtraBody             map[string]any `toml:"extra_body" json:"extra_body,omitempty"`                 // 禁止包含受保护顶层字段
+}
+
+// APIGeminiConfig 是 dialect="gemini-native" 时的原生 Gemini REST API 专属配置。
+type APIGeminiConfig struct {
+	SafetySettings  map[string]string `toml:"safety_settings" json:"safety_settings,omitempty"`   // HARM_CATEGORY_* -> OFF | BLOCK_NONE | BLOCK_ONLY_HIGH | BLOCK_MEDIUM_AND_ABOVE | BLOCK_LOW_AND_ABOVE
+	MediaResolution string            `toml:"media_resolution" json:"media_resolution,omitempty"` // "" | MEDIA_RESOLUTION_LOW | MEDIA_RESOLUTION_MEDIUM | MEDIA_RESOLUTION_HIGH
+	StopSequences   []string          `toml:"stop_sequences" json:"stop_sequences,omitempty"`     // 最多 5 条停止词
+	ThinkingBudget  *int              `toml:"thinking_budget" json:"thinking_budget,omitempty"`   // nil=按默认; -1=动态; 0=关闭; >0=token 预算
+	IncludeThoughts *bool             `toml:"include_thoughts" json:"include_thoughts,omitempty"` // 是否返回思考摘要（仍剥离不发 QQ）
 }
 
 // APIBrainConfig 是一个命名 HTTP/SSE API 端点的配置（[brain.api.<name>]）。
 type APIBrainConfig struct {
-	Dialect         string            `toml:"dialect"`           // openai | deepseek | gemini | qwen | openrouter | custom
-	BaseURL         string            `toml:"base_url"`          // 如 https://api.deepseek.com/v1
-	ProbeURL        string            `toml:"probe_url"`         // 可选：CheckHealth 探测地址，为空时用 base_url
-	APIKeyEnv       string            `toml:"api_key_env"`       // 从 .env 读取的环境变量名
-	AllowProd       *bool             `toml:"allow_prod"`        // 是否允许用于正式聊天/概要
-	Proxy           string            `toml:"proxy"`             // "" | "direct" | "inherit" | "http://..." | "https://..." | "socks5://..." | "socks5h://..."
-	MaxOutputTokens int               `toml:"max_output_tokens"` // 0 表示采用账本上限 4000；非零须 <= 4000
-	ModelChat       string            `toml:"model_chat"`
-	ModelChatLow    string            `toml:"model_chat_low"`
-	ModelDigest     string            `toml:"model_digest"`
-	ModelCheck      string            `toml:"model_check"`
-	ExtraHeaders    map[string]string `toml:"extra_headers"`
-	Compat          APICompatConfig   `toml:"compat"`
+	Dialect         string            `toml:"dialect" json:"dialect"`                     // openai | deepseek | gemini | gemini-native | qwen | openrouter | custom
+	BaseURL         string            `toml:"base_url" json:"base_url"`                   // 如 https://api.deepseek.com/v1
+	ProbeURL        string            `toml:"probe_url" json:"probe_url"`                 // 可选：CheckHealth 探测地址，为空时用 base_url
+	APIKeyEnv       string            `toml:"api_key_env" json:"api_key_env"`             // 从 .env 读取的环境变量名
+	AllowProd       *bool             `toml:"allow_prod" json:"allow_prod,omitempty"`     // 是否允许用于正式聊天/概要
+	Proxy           string            `toml:"proxy" json:"proxy"`                         // "" | "direct" | "inherit" | "http://..." | "https://..." | "socks5://..." | "socks5h://..."
+	MaxOutputTokens int               `toml:"max_output_tokens" json:"max_output_tokens"` // 0 表示采用账本上限 4000；非零须 <= 4000
+	ModelChat       string            `toml:"model_chat" json:"model_chat"`
+	ModelChatLow    string            `toml:"model_chat_low" json:"model_chat_low"`
+	ModelDigest     string            `toml:"model_digest" json:"model_digest"`
+	ModelCheck      string            `toml:"model_check" json:"model_check"`
+	ExtraHeaders    map[string]string `toml:"extra_headers" json:"extra_headers,omitempty"`
+	Compat          APICompatConfig   `toml:"compat" json:"compat"`
+	Gemini          APIGeminiConfig   `toml:"gemini" json:"gemini"`
 }
 
 // ProtectedExtraBodyKeys 是 compat.extra_body 严禁覆盖的顶层请求字段（API-04 / R3）。
@@ -80,6 +90,34 @@ var ProtectedExtraBodyKeys = map[string]bool{
 	"max_tokens":            true,
 	"max_completion_tokens": true,
 	"n":                     true,
+	"contents":              true,
+	"systeminstruction":     true,
+	"system_instruction":    true,
+	"generationconfig":      true,
+	"generation_config":     true,
+	"candidatecount":        true,
+	"candidate_count":       true,
+	"maxoutputtokens":       true,
+	"max_output_tokens":     true,
+}
+
+// AllowedGeminiSafetyCategories 是原生 Gemini REST API 支持的安全过滤类别。
+var AllowedGeminiSafetyCategories = map[string]bool{
+	"HARM_CATEGORY_HARASSMENT":        true,
+	"HARM_CATEGORY_HATE_SPEECH":       true,
+	"HARM_CATEGORY_SEXUALLY_EXPLICIT": true,
+	"HARM_CATEGORY_DANGEROUS_CONTENT": true,
+	"HARM_CATEGORY_CIVIC_INTEGRITY":   true,
+}
+
+// AllowedGeminiSafetyThresholds 是原生 Gemini REST API 支持的安全过滤阈值。
+var AllowedGeminiSafetyThresholds = map[string]bool{
+	"OFF":                              true,
+	"BLOCK_NONE":                       true,
+	"BLOCK_ONLY_HIGH":                  true,
+	"BLOCK_MEDIUM_AND_ABOVE":           true,
+	"BLOCK_LOW_AND_ABOVE":              true,
+	"HARM_BLOCK_THRESHOLD_UNSPECIFIED": true,
 }
 
 var apiNameRe = regexp.MustCompile(`^[a-z0-9_-]+$`)
@@ -205,87 +243,87 @@ func dur(d time.Duration) Duration { return Duration{d} }
 // Config 是 config.toml 的全部内容。字段的初始值见各模块文件的“配置”一节。
 type Config struct {
 	Identity struct {
-		SelfQQ       int64    `toml:"self_qq"`
-		MaintainerQQ int64    `toml:"maintainer_qq"`
-		Names        []string `toml:"names"` // 点名识别（01 §5.5）
-		Timezone     string   `toml:"timezone"`
-	} `toml:"identity"`
+		SelfQQ       int64    `toml:"self_qq" json:"self_qq"`
+		MaintainerQQ int64    `toml:"maintainer_qq" json:"maintainer_qq"`
+		Names        []string `toml:"names" json:"names"` // 点名识别（01 §5.5）
+		Timezone     string   `toml:"timezone" json:"timezone"`
+	} `toml:"identity" json:"identity"`
 
 	Paths struct {
-		Data      string `toml:"data"`
-		Identity  string `toml:"identity"`  // 基础身份正文（04 §3）；文件不存在时不运行需要模型的唤醒
-		Relations string `toml:"relations"` // 关系网目录（04 §4.5、12 §7.1）
-	} `toml:"paths"`
+		Data      string `toml:"data" json:"data"`
+		Identity  string `toml:"identity" json:"identity"`   // 基础身份正文（04 §3）；文件不存在时不运行需要模型的唤醒
+		Relations string `toml:"relations" json:"relations"` // 关系网目录（04 §4.5、12 §7.1）
+	} `toml:"paths" json:"paths"`
 
 	Brain struct {
-		Provider       string `toml:"provider"`        // "claude" | "antigravity" | "api:<name>"
-		DigestProvider string `toml:"digest_provider"` // 可选：跨驱动独立指定积压概要执行方
-		DigestModel    string `toml:"digest_model"`    // 可选：跨驱动独立指定积压概要模型
-		ClaudeBin      string `toml:"claude_bin"`
-		ModelChat      string `toml:"model_chat"`     // P-25
-		ModelChatLow   string `toml:"model_chat_low"` // Pro 使用率 0.6 起
-		Slots          int    `toml:"slots"`
+		Provider       string `toml:"provider" json:"provider"`               // "claude" | "antigravity" | "api:<name>"
+		DigestProvider string `toml:"digest_provider" json:"digest_provider"` // 可选：跨驱动独立指定积压概要执行方
+		DigestModel    string `toml:"digest_model" json:"digest_model"`       // 可选：跨驱动独立指定积压概要模型
+		ClaudeBin      string `toml:"claude_bin" json:"claude_bin"`
+		ModelChat      string `toml:"model_chat" json:"model_chat"`         // P-25
+		ModelChatLow   string `toml:"model_chat_low" json:"model_chat_low"` // Pro 使用率 0.6 起
+		Slots          int    `toml:"slots" json:"slots"`
 
-		Claude      ClaudeBrainConfig         `toml:"claude"`
-		Antigravity AntigravityBrainConfig    `toml:"antigravity"`
-		API         map[string]APIBrainConfig `toml:"api"`
-	} `toml:"brain"`
+		Claude      ClaudeBrainConfig         `toml:"claude" json:"claude"`
+		Antigravity AntigravityBrainConfig    `toml:"antigravity" json:"antigravity"`
+		API         map[string]APIBrainConfig `toml:"api" json:"api"`
+	} `toml:"brain" json:"brain"`
 
 	Router struct {
-		IgnoredSenders []int64 `toml:"ignored_senders"` // 不触发唤醒的发送者，例如其他机器人（02 §3.3）
-	} `toml:"router"`
+		IgnoredSenders []int64 `toml:"ignored_senders" json:"ignored_senders"` // 不触发唤醒的发送者，例如其他机器人（02 §3.3）
+	} `toml:"router" json:"router"`
 
 	OneBot struct {
-		URL                 string   `toml:"url"`
-		ActionTimeout       Duration `toml:"action_timeout"`
-		HeartbeatMisses     int      `toml:"heartbeat_misses"`
-		ReconnectMin        Duration `toml:"reconnect_min"`
-		ReconnectMax        Duration `toml:"reconnect_max"`
-		ReconnectMaxOffline Duration `toml:"reconnect_max_offline"`
-		FrameLimitMB        int      `toml:"frame_limit_mb"`
-		PreauthBuffer       int      `toml:"preauth_buffer"`
-		DownAlertAfter      Duration `toml:"down_alert_after"`
-	} `toml:"onebot"`
+		URL                 string   `toml:"url" json:"url"`
+		ActionTimeout       Duration `toml:"action_timeout" json:"action_timeout"`
+		HeartbeatMisses     int      `toml:"heartbeat_misses" json:"heartbeat_misses"`
+		ReconnectMin        Duration `toml:"reconnect_min" json:"reconnect_min"`
+		ReconnectMax        Duration `toml:"reconnect_max" json:"reconnect_max"`
+		ReconnectMaxOffline Duration `toml:"reconnect_max_offline" json:"reconnect_max_offline"`
+		FrameLimitMB        int      `toml:"frame_limit_mb" json:"frame_limit_mb"`
+		PreauthBuffer       int      `toml:"preauth_buffer" json:"preauth_buffer"`
+		DownAlertAfter      Duration `toml:"down_alert_after" json:"down_alert_after"`
+	} `toml:"onebot" json:"onebot"`
 
 	Ingest struct {
-		TextMax         int `toml:"text_max"`
-		TextKeepHead    int `toml:"text_keep_head"`
-		TextKeepTail    int `toml:"text_keep_tail"`
-		SegmentsMax     int `toml:"segments_max"`
-		ImagesMax       int `toml:"images_max"`
-		ForwardNodesMax int `toml:"forward_nodes_max"`
-	} `toml:"ingest"`
+		TextMax         int `toml:"text_max" json:"text_max"`
+		TextKeepHead    int `toml:"text_keep_head" json:"text_keep_head"`
+		TextKeepTail    int `toml:"text_keep_tail" json:"text_keep_tail"`
+		SegmentsMax     int `toml:"segments_max" json:"segments_max"`
+		ImagesMax       int `toml:"images_max" json:"images_max"`
+		ForwardNodesMax int `toml:"forward_nodes_max" json:"forward_nodes_max"`
+	} `toml:"ingest" json:"ingest"`
 
 	Backfill struct {
-		Page        int      `toml:"page"`
-		Overlap     int      `toml:"overlap"`
-		MaxMessages int      `toml:"max_messages"`
-		MaxAge      Duration `toml:"max_age"`
-		ResyncDelay Duration `toml:"resync_delay"`
-	} `toml:"backfill"`
+		Page        int      `toml:"page" json:"page"`
+		Overlap     int      `toml:"overlap" json:"overlap"`
+		MaxMessages int      `toml:"max_messages" json:"max_messages"`
+		MaxAge      Duration `toml:"max_age" json:"max_age"`
+		ResyncDelay Duration `toml:"resync_delay" json:"resync_delay"`
+	} `toml:"backfill" json:"backfill"`
 
 	Send struct {
-		MinGap           Duration `toml:"min_gap"`
-		PerMinuteChat    int      `toml:"per_minute_chat"`
-		PerMinuteGlobal  int      `toml:"per_minute_global"`
-		ExpireSystem     Duration `toml:"expire_system"`
-		LateResponseWait Duration `toml:"late_response_wait"`
-		SuspectLead      Duration `toml:"suspect_lead"`
-		FontRegular      string   `toml:"font_regular"` // 文转图的字体（06 §4.2）；缺失时长内容用合并转发
-		FontBold         string   `toml:"font_bold"`
-	} `toml:"send"`
+		MinGap           Duration `toml:"min_gap" json:"min_gap"`
+		PerMinuteChat    int      `toml:"per_minute_chat" json:"per_minute_chat"`
+		PerMinuteGlobal  int      `toml:"per_minute_global" json:"per_minute_global"`
+		ExpireSystem     Duration `toml:"expire_system" json:"expire_system"`
+		LateResponseWait Duration `toml:"late_response_wait" json:"late_response_wait"`
+		SuspectLead      Duration `toml:"suspect_lead" json:"suspect_lead"`
+		FontRegular      string   `toml:"font_regular" json:"font_regular"` // 文转图的字体（06 §4.2）；缺失时长内容用合并转发
+		FontBold         string   `toml:"font_bold" json:"font_bold"`
+	} `toml:"send" json:"send"`
 
 	Search struct {
-		URL        string   `toml:"url"`         // open-webSearch 的地址；为空时不提供 web_search（05 §7.5）
-		Engines    []string `toml:"engines"`     // 按顺序选第一个可用的
-		DailyLimit int      `toml:"daily_limit"` // 全天合计访问后台的次数
-	} `toml:"search"`
+		URL        string   `toml:"url" json:"url"`                 // open-webSearch 的地址；为空时不提供 web_search（05 §7.5）
+		Engines    []string `toml:"engines" json:"engines"`         // 按顺序选第一个可用的
+		DailyLimit int      `toml:"daily_limit" json:"daily_limit"` // 全天合计访问后台的次数
+	} `toml:"search" json:"search"`
 
 	Ops struct {
-		StatusInterval Duration `toml:"status_interval"`
-		ReplyMax       int      `toml:"reply_max"`
-		ConfirmTTL     Duration `toml:"confirm_ttl"`
-	} `toml:"ops"`
+		StatusInterval Duration `toml:"status_interval" json:"status_interval"`
+		ReplyMax       int      `toml:"reply_max" json:"reply_max"`
+		ConfirmTTL     Duration `toml:"confirm_ttl" json:"confirm_ttl"`
+	} `toml:"ops" json:"ops"`
 }
 
 // Defaults 返回所有初始值。config.toml 中没写的项保持这些值。
@@ -409,7 +447,7 @@ func (c Config) Validate() error {
 			bad("%s 名称只允许小写字母、数字、下划线和连字符", prefix)
 		}
 		switch ac.Dialect {
-		case "", "openai", "deepseek", "gemini", "qwen", "openrouter", "custom":
+		case "", "openai", "deepseek", "gemini", "gemini-native", "qwen", "openrouter", "custom":
 		default:
 			bad("%s.dialect 不支持 %q", prefix, ac.Dialect)
 		}
@@ -446,6 +484,25 @@ func (c Config) Validate() error {
 			if ProtectedExtraBodyKeys[strings.ToLower(strings.TrimSpace(k))] {
 				bad("%s.compat.extra_body 不允许包含受保护字段 %q", prefix, k)
 			}
+		}
+		switch ac.Gemini.MediaResolution {
+		case "", "MEDIA_RESOLUTION_LOW", "MEDIA_RESOLUTION_MEDIUM", "MEDIA_RESOLUTION_HIGH":
+		default:
+			bad("%s.gemini.media_resolution 不支持 %q", prefix, ac.Gemini.MediaResolution)
+		}
+		for cat, thr := range ac.Gemini.SafetySettings {
+			if !AllowedGeminiSafetyCategories[cat] {
+				bad("%s.gemini.safety_settings 不支持类别 %q", prefix, cat)
+			}
+			if thr != "" && !AllowedGeminiSafetyThresholds[thr] {
+				bad("%s.gemini.safety_settings[%s] 不支持阈值 %q", prefix, cat, thr)
+			}
+		}
+		if len(ac.Gemini.StopSequences) > 5 {
+			bad("%s.gemini.stop_sequences 最多支持 5 条", prefix)
+		}
+		if ac.Gemini.ThinkingBudget != nil && *ac.Gemini.ThinkingBudget < -1 {
+			bad("%s.gemini.thinking_budget 必须 >= -1", prefix)
 		}
 	}
 	if _, ok := c.BrainProfileFor(c.Brain.Provider); !ok {

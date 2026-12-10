@@ -6,15 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/kissnab/claude_bridge/internal/config"
 )
 
 // wireCodec 抽象底层 HTTP/SSE 协议编解码，首版实现 OpenAI Chat Completions；
-// 后续 Phase B 扩展原生 Anthropic Messages 或 Google Gemini REST 时实现同一接口即可。
+// Phase B 已按同一接口扩展原生 Google Gemini REST（wire_gemini.go）。
 type wireCodec interface {
-	EndpointURL(baseURL string) string
+	EndpointURL(baseURL, model string) string
+	ApplyAuth(req *http.Request, apiKey string)
 	EncodeRequest(in wireRequest) ([]byte, error)
 	DecodeStream(r io.Reader, contentType string, dialect DialectSpec, callIdx int, onEvent func(raw []byte)) (wireTurnResult, error)
 }
@@ -25,6 +29,7 @@ type wireRequest struct {
 	Tools           []mcpToolDef
 	MaxOutputTokens int
 	Dialect         DialectSpec
+	Gemini          config.APIGeminiConfig
 }
 
 type wireMessage struct {
@@ -32,6 +37,7 @@ type wireMessage struct {
 	Content    string         `json:"content,omitempty"`
 	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
+	ToolName   string         `json:"-"` // 供原生 Gemini functionResponse.name 使用
 }
 
 type wireFunction struct {
@@ -59,12 +65,16 @@ type wireTurnResult struct {
 
 type openaiCodec struct{}
 
-func (openaiCodec) EndpointURL(baseURL string) string {
+func (openaiCodec) EndpointURL(baseURL, _ string) string {
 	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if strings.HasSuffix(b, "/chat/completions") {
 		return b
 	}
 	return b + "/chat/completions"
+}
+
+func (openaiCodec) ApplyAuth(req *http.Request, apiKey string) {
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 }
 
 func (openaiCodec) EncodeRequest(in wireRequest) ([]byte, error) {

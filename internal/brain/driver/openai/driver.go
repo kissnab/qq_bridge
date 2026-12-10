@@ -36,6 +36,7 @@ type Config struct {
 	DefaultMaxOutputTokens int // 由 app.Build 注入 ledger.OutCap（默认 4000）
 	ExtraHeaders           map[string]string
 	Compat                 CompatOverrides
+	Gemini                 config.APIGeminiConfig
 	Clock                  core.Clock
 	Log                    *slog.Logger
 }
@@ -70,10 +71,15 @@ func New(cfg Config) *Driver {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
+	dialect := ResolveDialect(cfg.Dialect, cfg.Compat)
+	var codec wireCodec = openaiCodec{}
+	if dialect.Name == "gemini-native" {
+		codec = geminiCodec{}
+	}
 	d := &Driver{
 		cfg:     cfg,
-		dialect: ResolveDialect(cfg.Dialect, cfg.Compat),
-		codec:   openaiCodec{},
+		dialect: dialect,
+		codec:   codec,
 	}
 	d.probeURL = strings.TrimSpace(cfg.ProbeURL)
 	if d.probeURL == "" {
@@ -202,6 +208,7 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 		Tools:           tools,
 		MaxOutputTokens: maxOut,
 		Dialect:         d.dialect,
+		Gemini:          d.cfg.Gemini,
 	}); err != nil {
 		return fail(brain.ErrConfig, "encode: "+err.Error())
 	}
@@ -219,7 +226,7 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 		defer cancelDeadline()
 	}
 
-	endpoint := d.codec.EndpointURL(d.cfg.BaseURL)
+	endpoint := d.codec.EndpointURL(d.cfg.BaseURL, req.Model)
 	var (
 		deliveredAny       bool
 		deliveredCalls     int
@@ -245,6 +252,7 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 			Tools:           tools,
 			MaxOutputTokens: maxOut,
 			Dialect:         d.dialect,
+			Gemini:          d.cfg.Gemini,
 		})
 		if err != nil {
 			out.ErrorClass, out.LocalStop = brain.ErrConfig, "encode: "+err.Error()
@@ -277,9 +285,9 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream, application/json")
-		httpReq.Header.Set("Authorization", "Bearer "+d.cfg.APIKey)
+		d.codec.ApplyAuth(httpReq, d.cfg.APIKey)
 		for k, v := range d.cfg.ExtraHeaders {
-			if strings.EqualFold(k, "Authorization") {
+			if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "x-goog-api-key") {
 				continue
 			}
 			httpReq.Header.Set(k, v)
@@ -407,6 +415,7 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 				msgs = append(msgs, wireMessage{
 					Role:       "tool",
 					ToolCallID: tc.ID,
+					ToolName:   tc.Function.Name,
 					Content:    toolOut,
 				})
 			}
