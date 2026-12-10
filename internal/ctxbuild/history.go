@@ -18,6 +18,7 @@ type HistorySpec struct {
 	Around              int64     // 某条消息前后
 	Before              time.Time // 某个时间之前
 	Limit               int       // 最多 20 条
+	VisionEnabled       bool      // 当前唤醒/候选是否支持看图（IMG-06）
 }
 
 // HistoryMsg 是返回的一条消息。
@@ -103,8 +104,13 @@ func (b *Builder) History(ctx context.Context, spec HistorySpec) (HistoryResult,
 	} else {
 		sort.Slice(ms, func(i, j int) bool { return ms[i].Seq > ms[j].Seq })
 	}
-	src := &source{ctx: ctx, db: b.db, names: map[core.PersonKey]string{}, msgs: map[int64]store.Message{}}
-	r := &renderer{b: b, src: src, attrMax: b.cfg.AttrMax}
+	src := newSource(ctx, b.db, b.mediaSource(), b.clock.Now())
+	seqs := make([]int64, 0, len(ms))
+	for _, m := range ms {
+		seqs = append(seqs, m.Seq)
+	}
+	src.preloadMedia(seqs)
+	r := &renderer{b: b, src: src, attrMax: b.cfg.AttrMax, visionEnabled: spec.VisionEnabled}
 	total := 0
 	for _, m := range ms {
 		src.msgs[m.Seq] = m

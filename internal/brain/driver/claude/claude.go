@@ -270,7 +270,7 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 	for {
 		line, err := readLine(br, maxLine)
 		if len(line) > 0 {
-			fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), jsonOrString(line))
+			fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(line))
 			d.handle(ctx, req, line, st, sink, stopWith)
 		}
 		if errors.Is(err, errLineTooLong) {

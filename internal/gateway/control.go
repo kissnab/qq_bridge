@@ -19,6 +19,12 @@ const (
 	CtlSearchBlocked ControlID = "search_blocked"
 	CtlSearchDaily   ControlID = "search_daily"
 	CtlSearchDown    ControlID = "search_down"
+	// 看图（10 §5-6）
+	CtlMediaPending        ControlID = "media_pending"
+	CtlMediaExpired        ControlID = "media_expired"
+	CtlMediaUnavailable    ControlID = "media_unavailable"
+	CtlMediaTooLarge       ControlID = "media_too_large"
+	CtlMediaTruncated      ControlID = "media_truncated"
 )
 
 var controlText = map[ControlID]string{
@@ -35,7 +41,12 @@ var controlText = map[ControlID]string{
 	CtlWebClose:      "</web_results>",
 	CtlSearchBlocked: "搜索词里有不该发出去的信息，没有搜索。",
 	CtlSearchDaily:   "今天搜得太多了，先不搜了。",
-	CtlSearchDown:    "搜索暂时用不了。",
+	CtlSearchDown:       "搜索暂时用不了。",
+	CtlMediaPending:     "这张图还在保存中，稍后再试。",
+	CtlMediaExpired:     "这张图已经过期清理，看不到了。",
+	CtlMediaUnavailable: "这张图当时没保存下来，看不到了。",
+	CtlMediaTooLarge:    "这张图尺寸或体积过大，无法读取。",
+	CtlMediaTruncated:   "（图片超出单次工具额度，已省略）",
 }
 
 // Text 返回固定文字，供工具在说明中引用。

@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "golang.org/x/image/webp"
@@ -31,19 +32,25 @@ import (
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
-// Config 是下载的参数 [初始值]。
+// Config 是下载、清理与看图的参数 [初始值，10 §3.1]。
 type Config struct {
-	Dir      string        // data/media
-	Workers  int           // 同时下载几张
-	Queue    int           // 排队上限；满了的记为失败
-	MaxBytes int64         // 单张上限
-	Timeout  time.Duration // 单张的下载超时
-	Keep     time.Duration // 多久没再出现就删除（00 §4.4：90 天）
+	Dir         string        // data/media
+	Workers     int           // 同时下载几张
+	Queue       int           // 排队上限；满了的记为失败
+	MaxBytes    int64         // 单张上限
+	Timeout     time.Duration // 单张的下载超时
+	Keep        time.Duration // 多久没再出现就删除（默认 720h = 30 天）
+	MaxDiskMB   int           // 周期性容量回收阈值（MiB）；0 表示不限
+	MaxEdge     int           // 给模型看图时的最大长边（像素）
+	JPEGQuality int           // 转码 JPEG 质量（1..100）
 }
 
 // DefaultConfig 返回初始值。
 func DefaultConfig(dir string) Config {
-	return Config{Dir: dir, Workers: 2, Queue: 200, MaxBytes: 20 << 20, Timeout: 30 * time.Second, Keep: 90 * 24 * time.Hour}
+	return Config{
+		Dir: dir, Workers: 2, Queue: 200, MaxBytes: 20 << 20, Timeout: 30 * time.Second,
+		Keep: 720 * time.Hour, MaxDiskMB: 1024, MaxEdge: 1024, JPEGQuality: 82,
+	}
 }
 
 type job struct {
@@ -52,14 +59,19 @@ type job struct {
 	url string
 }
 
-// Service 下载并保存图片。实现 ingest.MediaSink。
+// Service 下载、清理并向看图工具提供图片。实现 ingest.MediaSink。
 type Service struct {
-	db     *store.DB
-	cfg    Config
-	client *http.Client
-	clock  core.Clock
-	log    *slog.Logger
-	jobs   chan job
+	db        *store.DB
+	cfg       Config
+	client    *http.Client
+	clock     core.Clock
+	log       *slog.Logger
+	jobs      chan job
+	publishMu sync.Mutex // 串行化 save 发布关键段与 Cleanup 淘汰/孤儿扫描（IMG-01）
+
+	// 测试钩子：用于确定性触发并发竞态用例（IMG-01）。
+	beforeEvict        func(medID string)
+	beforeOrphanRemove func(name string)
 }
 
 // New 创建 Service。图片走直连：QQ 的流量不经代理（T-34）。
@@ -146,6 +158,7 @@ func (s *Service) save(ctx context.Context, j job) {
 	}
 	defer os.Remove(tmp) // 发布后改了名，这里删不到；没发布时清掉临时文件
 	final := filepath.Join(s.cfg.Dir, sum+ext)
+	s.publishMu.Lock()
 	now := s.clock.Now()
 	created, refused := false, false
 	err = s.db.Write(ctx, func(tx *store.Tx) error {
@@ -182,14 +195,16 @@ func (s *Service) save(ctx context.Context, j job) {
 		return setSegment(ctx, tx, j.seq, j.idx, med.ID)
 	})
 	if err != nil {
-		s.log.Error("记录图片失败", "msg", j.seq, "err", err)
 		if created { // 这次新发布的文件没有记录：删掉。已有记录（别的消息共用同一张图）的不动
 			if _, found, _ := store.Get[store.Media](context.WithoutCancel(ctx), s.db, "sha256 = ?", sum); !found {
 				os.Remove(final)
 			}
 		}
+		s.publishMu.Unlock()
+		s.log.Error("记录图片失败", "msg", j.seq, "err", err)
 		return
 	}
+	s.publishMu.Unlock()
 	if refused {
 		s.log.Info("图片下载期间会话已停用，没有保存", "msg", j.seq, "seg", j.idx)
 	}
@@ -288,29 +303,182 @@ func setSegment(ctx context.Context, tx *store.Tx, seq int64, idx int, medID str
 // Path 返回一张图的文件路径（以后看图用）。
 func (s *Service) Path(m store.Media) string { return filepath.Join(s.cfg.Dir, m.SHA256+m.Ext) }
 
-// Cleanup 删除超过保留期没有再出现的图片（00 §4.4：90 天），对应的结果改为 expired。返回删除的张数。
+// Cleanup 执行三步清理（10 §3.2、IMG-01）：
+// 1. 删除超过 1 小时的孤儿临时文件 .tmp-*；
+// 2. 删除超过 Keep 未再出现的图片（ttl_expired）及超出 MaxDiskMB 的最旧图片（evicted_disk_limit 至 90% 水位）；
+// 3. 持 publishMu 扫描并删除无数据库记录且超过 1 小时的孤儿原图文件。
+// 返回淘汰的媒体记录张数。
 func (s *Service) Cleanup(ctx context.Context, now time.Time) (int, error) {
-	old, err := store.List[store.Media](ctx, s.db, "", 0, "last_seen_at < ?", store.Ms(now.Add(-s.cfg.Keep)))
+	s.cleanupTempFiles(now)
+	evicted := 0
+
+	// 1. TTL 过期清理
+	cutoff := now.Add(-s.cfg.Keep)
+	old, err := store.List[store.Media](ctx, s.db, "last_seen_at", 0, "last_seen_at < ?", store.Ms(cutoff))
 	if err != nil {
 		return 0, err
 	}
-	n := 0
-	for _, m := range old {
-		if err := os.Remove(s.Path(m)); err != nil && !os.IsNotExist(err) {
-			s.log.Error("删除过期图片失败", "med", m.ID, "err", err)
+	for _, cand := range old {
+		if ctx.Err() != nil {
+			return evicted, ctx.Err()
+		}
+		if s.beforeEvict != nil {
+			s.beforeEvict(cand.ID)
+		}
+		ok, err := s.evictOne(ctx, cand.ID, func(cur store.Media) bool {
+			return cur.LastSeenAt.Before(cutoff)
+		}, "ttl_expired")
+		if err != nil {
+			return evicted, err
+		}
+		if ok {
+			evicted++
+		}
+	}
+
+	// 2. 容量 LRU 淘汰（周期性软上限：超过 MaxDiskMB 时压回至 90% 水位线）
+	if s.cfg.MaxDiskMB > 0 {
+		limit := int64(s.cfg.MaxDiskMB) << 20
+		target := limit * 9 / 10
+		for {
+			if ctx.Err() != nil {
+				return evicted, ctx.Err()
+			}
+			all, err := store.List[store.Media](ctx, s.db, "last_seen_at ASC, created_at ASC", 0, "")
+			if err != nil {
+				return evicted, err
+			}
+			var total int64
+			for _, m := range all {
+				total += m.Size
+			}
+			if total <= limit {
+				break
+			}
+			progressed := false
+			for _, cand := range all {
+				if total <= target {
+					break
+				}
+				if ctx.Err() != nil {
+					return evicted, ctx.Err()
+				}
+				if s.beforeEvict != nil {
+					s.beforeEvict(cand.ID)
+				}
+				snapLastSeen := cand.LastSeenAt
+				ok, err := s.evictOne(ctx, cand.ID, func(cur store.Media) bool {
+					return !cur.LastSeenAt.After(snapLastSeen)
+				}, "evicted_disk_limit")
+				if err != nil {
+					return evicted, err
+				}
+				if ok {
+					total -= cand.Size
+					evicted++
+					progressed = true
+				}
+			}
+			if !progressed || total <= target {
+				break
+			}
+		}
+	}
+
+	// 3. 孤儿原图扫描（IMG-01 复核：目录枚举在锁外，年龄复查 + DB 确认 + 删除在 publishMu 锁内）
+	s.cleanupOrphanFiles(ctx, now)
+	return evicted, nil
+}
+
+// evictOne 在 publishMu 锁内持锁重读候选、先提交 DB 再删文件（IMG-01）。
+func (s *Service) evictOne(ctx context.Context, medID string, stillEligible func(store.Media) bool, reason string) (bool, error) {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+
+	var path string
+	removed := false
+	err := s.db.Write(ctx, func(tx *store.Tx) error {
+		cur, found, err := store.Get[store.Media](ctx, tx, "med_id = ?", medID)
+		if err != nil || !found {
+			return err
+		}
+		if !stillEligible(cur) {
+			return nil
+		}
+		if _, err := store.Update[store.MediaRef](ctx, tx, map[string]any{"state": "expired", "reason": reason}, "med_id = ? AND state = ?", cur.ID, "saved"); err != nil {
+			return err
+		}
+		if _, err := store.Delete[store.Media](ctx, tx, "med_id = ?", cur.ID); err != nil {
+			return err
+		}
+		path = s.Path(cur)
+		removed = true
+		return nil
+	})
+	if err != nil || !removed {
+		return false, err
+	}
+	// 事务已提交：再删文件；若删文件失败只记日志，后续由孤儿原图扫描回收，不留悬挂 saved 引用
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		s.log.Error("删除已淘汰图片文件失败", "med", medID, "path", filepath.Base(path), "err", err)
+	}
+	return true, nil
+}
+
+func (s *Service) cleanupTempFiles(now time.Time) {
+	ents, err := os.ReadDir(s.cfg.Dir)
+	if err != nil {
+		return
+	}
+	cut := now.Add(-time.Hour)
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), ".tmp-") {
 			continue
 		}
-		err := s.db.Write(ctx, func(tx *store.Tx) error {
-			if _, err := store.Update[store.MediaRef](ctx, tx, map[string]any{"state": "expired"}, "med_id = ?", m.ID); err != nil {
-				return err
-			}
-			_, err := store.Delete[store.Media](ctx, tx, "med_id = ?", m.ID)
-			return err
-		})
-		if err != nil {
-			return n, err
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cut) {
+			_ = os.Remove(filepath.Join(s.cfg.Dir, e.Name()))
 		}
-		n++
 	}
-	return n, nil
+}
+
+func (s *Service) cleanupOrphanFiles(ctx context.Context, now time.Time) {
+	ents, err := os.ReadDir(s.cfg.Dir)
+	if err != nil {
+		return
+	}
+	cut := now.Add(-time.Hour)
+	for _, e := range ents {
+		if ctx.Err() != nil {
+			return
+		}
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		ext := filepath.Ext(name)
+		sum := strings.TrimSuffix(name, ext)
+		if len(sum) != 64 {
+			continue
+		}
+		if s.beforeOrphanRemove != nil {
+			s.beforeOrphanRemove(name)
+		}
+		s.publishMu.Lock()
+		full := filepath.Join(s.cfg.Dir, name)
+		info, statErr := os.Stat(full)
+		if statErr != nil || !info.ModTime().Before(cut) {
+			s.publishMu.Unlock()
+			continue
+		}
+		_, found, dbErr := store.Get[store.Media](ctx, s.db, "sha256 = ?", sum)
+		if dbErr != nil || found {
+			// 查询出错或同 SHA 已被并发重新发布：跳过不删（IMG-01）
+			s.publishMu.Unlock()
+			continue
+		}
+		if rmErr := os.Remove(full); rmErr != nil && !os.IsNotExist(rmErr) {
+			s.log.Error("删除孤儿图片失败", "file", name, "err", rmErr)
+		}
+		s.publishMu.Unlock()
+	}
 }

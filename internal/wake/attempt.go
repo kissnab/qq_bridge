@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
 	"github.com/kissnab/claude_bridge/internal/gateway"
@@ -196,11 +200,54 @@ func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat cor
 	return s, true, reason, o.decide(ctx, tx, "session", s.ID, "new", "SESSION_NEW", map[string]any{"reason": reason, "provider": provider})
 }
 
+// checkChatMessageSources 在交付前的写事务内复查 msg:<seq> 是否仍属于当前会话且未撤回（V-C03）。
+func checkChatMessageSources(ctx context.Context, tx *store.Tx, chat core.ChatKey, sources []string) error {
+	for _, src := range sources {
+		raw, ok := strings.CutPrefix(src, "msg:")
+		if !ok {
+			continue
+		}
+		seq, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || seq <= 0 {
+			return fmt.Errorf("invalid msg source %q", src)
+		}
+		m, err := tx.GetMessage(ctx, seq)
+		if err != nil {
+			return err
+		}
+		if m.Chat != chat || m.Kind != core.KindChat || !m.RecalledAt.IsZero() {
+			return fmt.Errorf("msg:%d not visible in %s", seq, chat)
+		}
+	}
+	return nil
+}
+
+// SupportsVision 按当前配置、驱动与实际调用模型判定是否开放看图工具与提示（10 §7.1、IMG-03）。
+func SupportsVision(cfg config.Config, provider, model string) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	switch p {
+	case "", "claude":
+		return brain.SupportsVision("claude", "", model, nil)
+	case "antigravity", "agy":
+		return brain.SupportsVision("antigravity", "", model, cfg.Brain.Antigravity.SupportsVision)
+	}
+	if name, ok := strings.CutPrefix(p, "api:"); ok && name != "" {
+		ac, exists := cfg.Brain.API[name]
+		if !exists {
+			return false
+		}
+		return brain.SupportsVision(p, ac.Dialect, model, ac.Compat.SupportsVision)
+	}
+	return false
+}
+
 // attempt 执行一次尝试（03 §5 第 2–10 步）。返回结果、错误类别和延期或退避的时长。
 func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID string, snap RuntimeSnapshot) (outcome, string, time.Duration) {
 	now := o.d.Clock.Now()
 	k := Kinds[w.Kind]
-	sys, sysHash, parts, err := o.d.Builder.System()
+	model := o.model(ctx, snap)
+	visionEnabled := SupportsVision(o.rt.Config(), snap.Provider, model)
+	sys, sysHash, parts, err := o.d.Builder.SystemFor(visionEnabled)
 	if err != nil {
 		reason := "CTX_NO_IDENTITY"
 		if !errors.Is(err, ctxbuild.ErrNoIdentity) {
@@ -214,7 +261,6 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	att.BatID = bat.ID
 	var ses store.Session
 	var newSes bool
-	model := o.model(ctx, snap)
 	err = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 		var reason string
 		var err error
@@ -246,7 +292,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	dt := ResolveDigestTarget(snap, o.rt.Config())
 	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
 		DigestProvider: dt.Provider, DigestModel: dt.Model, DigestIndependent: dt.Independent,
-		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers})
+		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers, VisionEnabled: visionEnabled})
 	if err != nil {
 		o.endAttempt(ctx, att, bat, "", "ctx_error", false, false)
 		return outDefer, string(brain.ErrConfig), 0
@@ -324,12 +370,20 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if !newSes {
 		resume = ses.ClaudeSessionID
 	}
-	// 工具：唤醒类型允许、并且网关已登记的（05 §7.3）。令牌在尝试结束时作废
+	// 工具：唤醒类型允许、并且网关已登记的（05 §7.3）；不支持看图时剔除 view_image（IMG-03）
 	var token string
 	var tools []string
 	if o.d.Gateway != nil && len(k.Tools) > 0 {
+		allowed := make([]string, 0, len(k.Tools))
+		for _, t := range k.Tools {
+			if t == "view_image" && !visionEnabled {
+				continue
+			}
+			allowed = append(allowed, t)
+		}
 		token, tools = o.d.Gateway.Open(gateway.OpenSpec{Att: att.ID, Wak: w.ID, Ses: ses.ID, Manifest: built.ManifestID, Chat: w.Chat, Kind: w.Kind,
-			Allowed: k.Tools, MaxCalls: o.d.Config.MaxToolCalls, Usage: tracker})
+			Allowed: allowed, MaxCalls: o.d.Config.MaxToolCalls, Usage: tracker, VisionEnabled: visionEnabled,
+			VisibilityTx: checkChatMessageSources})
 		defer o.d.Gateway.Close(att.ID)
 	}
 	res := o.d.Brain.Run(ctx, brain.RunSpec{Wak: w.ID, Att: att.ID, Provider: snap.Provider, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,

@@ -45,12 +45,14 @@ type nameSource interface {
 	personName(k core.PersonKey) string
 	message(seq int64) (store.Message, bool)
 	forwardNodes(seq int64) []store.ForwardNode
+	mediaState(m store.Message, segIdx int) MediaState
 }
 
 type renderer struct {
-	b       *Builder
-	src     nameSource
-	attrMax int
+	b             *Builder
+	src           nameSource
+	attrMax       int
+	visionEnabled bool
 }
 
 func (r *renderer) from(m store.Message) string {
@@ -128,7 +130,7 @@ func (r *renderer) body(m store.Message) string {
 		return "[一条已撤回的消息]"
 	}
 	var b strings.Builder
-	for _, s := range m.Segments {
+	for segIdx, s := range m.Segments {
 		d := s.Data
 		str := func(k string) string {
 			if v, ok := d[k]; ok && v != nil {
@@ -154,11 +156,7 @@ func (r *renderer) body(m store.Message) string {
 		case "reply":
 			b.WriteString(r.replyRef(m))
 		case "image":
-			if sm := str("summary"); sm != "" && str("emoji_id") != "" {
-				b.WriteString("[表情包：" + esc(strings.Trim(sm, "[]")) + "]")
-			} else {
-				b.WriteString("[图片]") // 基础看图之前（04 §4.2）
-			}
+			b.WriteString(r.imageSeg(m, segIdx, str("summary"), str("emoji_id") != ""))
 		case "face":
 			if n := str("name"); n != "" {
 				b.WriteString("[表情：" + esc(n) + "]")
@@ -219,11 +217,82 @@ func (r *renderer) replyRef(m store.Message) string {
 	if t.Kind != core.KindChat {
 		return "[引用了一条管理消息]"
 	}
-	ex := []rune(r.body(t))
+	rawBody := r.body(t)
+	ex := []rune(rawBody)
 	if len(ex) > r.b.cfg.QuoteExcerpt {
-		ex = append(ex[:r.b.cfg.QuoteExcerpt], '…')
+		truncated := string(ex[:r.b.cfg.QuoteExcerpt]) + "…"
+		// IMG-06：若被引用消息含可见图片且引用编号在截断时丢失，将首个可见图片引用保留到摘要末尾
+		if r.visionEnabled {
+			if ref := r.firstVisibleImageRef(t); ref != "" && !strings.Contains(truncated, ref) {
+				truncated += " [" + ref + "]"
+			}
+		}
+		return fmt.Sprintf("[引用 m%d：%s]", t.Seq, truncated)
 	}
-	return fmt.Sprintf("[引用 m%d：%s]", t.Seq, string(ex))
+	return fmt.Sprintf("[引用 m%d：%s]", t.Seq, rawBody)
+}
+
+func (r *renderer) isDirectToMe(m store.Message) bool {
+	if m.FromSelf {
+		return false
+	}
+	typ, _, _ := core.ParseChat(m.Chat)
+	return typ == core.ChatPrivate || m.AtMe || m.ReplyToMe || m.NameMention
+}
+
+func (r *renderer) imageSeg(m store.Message, segIdx int, summary string, isEmoji bool) string {
+	emojiLabel := ""
+	if isEmoji && summary != "" {
+		emojiLabel = esc(strings.Trim(summary, "[]"))
+	}
+	if !r.visionEnabled {
+		if emojiLabel != "" {
+			return "[表情包：" + emojiLabel + "]"
+		}
+		return "[图片（当前模式暂不能看图）]"
+	}
+	st := r.src.mediaState(m, segIdx)
+	ref := fmt.Sprintf("m%d#%d", m.Seq, segIdx)
+	direct := r.isDirectToMe(m)
+	switch st {
+	case MediaSaved:
+		if emojiLabel != "" {
+			if direct {
+				return fmt.Sprintf("[表情包：%s，%s，发给你的，可用 view_image 查看]", emojiLabel, ref)
+			}
+			return fmt.Sprintf("[表情包：%s，%s，未查看]", emojiLabel, ref)
+		}
+		if direct {
+			return fmt.Sprintf("[图片 %s，发给你的，请用 view_image 查看]", ref)
+		}
+		return fmt.Sprintf("[图片 %s，未查看]", ref)
+	case MediaPending:
+		if direct {
+			return fmt.Sprintf("[图片 %s（正在保存，若查看失败可告诉对方稍等一下）]", ref)
+		}
+		return fmt.Sprintf("[图片 %s（正在保存）]", ref)
+	default:
+		if emojiLabel != "" {
+			return "[表情包：" + emojiLabel + "（已无法查看）]"
+		}
+		return "[图片（已无法查看）]"
+	}
+}
+
+func (r *renderer) firstVisibleImageRef(m store.Message) string {
+	if !m.RecalledAt.IsZero() {
+		return ""
+	}
+	for segIdx, s := range m.Segments {
+		if s.Type != "image" {
+			continue
+		}
+		st := r.src.mediaState(m, segIdx)
+		if st == MediaSaved || st == MediaPending {
+			return fmt.Sprintf("m%d#%d", m.Seq, segIdx)
+		}
+	}
+	return ""
 }
 
 // forward 渲染合并转发（04 §4.2）：节点只有声称的名字，没有 ref 和 role。

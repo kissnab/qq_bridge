@@ -103,13 +103,26 @@ func (geminiCodec) EncodeRequest(in wireRequest) ([]byte, error) {
 				if name == "" {
 					name = tm.ToolCallID
 				}
-				respParts = append(respParts, map[string]any{
-					"functionResponse": map[string]any{
-						"name": name,
-						"response": map[string]any{
-							"result": tm.Content,
-						},
+				fnResp := map[string]any{
+					"name": name,
+					"response": map[string]any{
+						"result": tm.Content,
 					},
+				}
+				if len(tm.Images) > 0 {
+					imgParts := make([]map[string]any, 0, len(tm.Images))
+					for _, im := range tm.Images {
+						imgParts = append(imgParts, map[string]any{
+							"inlineData": map[string]any{
+								"mimeType": im.MIME,
+								"data":     im.Data,
+							},
+						})
+					}
+					fnResp["parts"] = imgParts
+				}
+				respParts = append(respParts, map[string]any{
+					"functionResponse": fnResp,
 				})
 				i++
 			}

@@ -38,6 +38,7 @@ type wireMessage struct {
 	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 	ToolName   string         `json:"-"` // 供原生 Gemini functionResponse.name 使用
+	Images     []mcpImage     `json:"-"` // 工具返回的图片（OpenAI 延后附在整轮 tool 之后，Gemini 挂在 functionResponse.parts）
 }
 
 type wireFunction struct {
@@ -130,25 +131,60 @@ func (openaiCodec) EncodeRequest(in wireRequest) ([]byte, error) {
 }
 
 // encodeMessages 确保 role="tool" 始终携带 content（哪怕为空串），而 assistant 仅发 tool_calls 时省略空 content。
+// IMG-03：同轮多个 tool 响应连续发齐后再统一追加 1 条 role="user" 多模态消息携带工具返回的图片。
 func encodeMessages(msgs []wireMessage) []map[string]any {
 	out := make([]map[string]any, 0, len(msgs))
-	for _, m := range msgs {
-		obj := map[string]any{"role": m.Role}
+	for i := 0; i < len(msgs); i++ {
+		m := msgs[i]
 		switch m.Role {
 		case "tool":
-			obj["content"] = m.Content
-			obj["tool_call_id"] = m.ToolCallID
+			var imgParts []map[string]any
+			for i < len(msgs) && msgs[i].Role == "tool" {
+				tm := msgs[i]
+				out = append(out, map[string]any{
+					"role":         "tool",
+					"content":      tm.Content,
+					"tool_call_id": tm.ToolCallID,
+				})
+				if len(tm.Images) > 0 {
+					label := tm.Content
+					if label == "" {
+						label = tm.ToolCallID
+					}
+					imgParts = append(imgParts, map[string]any{
+						"type": "text",
+						"text": fmt.Sprintf("工具调用 %s（%s）返回的图片：", tm.ToolCallID, label),
+					})
+					for _, im := range tm.Images {
+						imgParts = append(imgParts, map[string]any{
+							"type": "image_url",
+							"image_url": map[string]any{
+								"url": fmt.Sprintf("data:%s;base64,%s", im.MIME, im.Data),
+							},
+						})
+					}
+				}
+				i++
+			}
+			i-- // 外层循环会再 i++
+			if len(imgParts) > 0 {
+				out = append(out, map[string]any{
+					"role":    "user",
+					"content": imgParts,
+				})
+			}
 		case "assistant":
+			obj := map[string]any{"role": m.Role}
 			if m.Content != "" || len(m.ToolCalls) == 0 {
 				obj["content"] = m.Content
 			}
 			if len(m.ToolCalls) > 0 {
 				obj["tool_calls"] = m.ToolCalls
 			}
+			out = append(out, obj)
 		default:
-			obj["content"] = m.Content
+			out = append(out, map[string]any{"role": m.Role, "content": m.Content})
 		}
-		out = append(out, obj)
 	}
 	return out
 }

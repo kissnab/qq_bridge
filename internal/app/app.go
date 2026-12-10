@@ -138,8 +138,19 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		OnOversize: func(n int) { a.Ingest.Rejected(context.Background(), "INGEST_FRAME_TOO_LARGE", n) },
 		OnBadFrame: func(n int) { a.Ingest.Rejected(context.Background(), "INGEST_DECODE_FAILED", n) },
 	}, log)
-	// 10：收到图片时就保存原图（01 §5.5）；看图以后再做
-	a.Media = media.New(db, media.DefaultConfig(filepath.Join(cfg.Paths.Data, "media")), nil, log)
+	// 10：收到图片时就保存原图（01 §5.5）+ 周期性容量回收与基础看图（10 §3、§5）
+	mcfg := media.DefaultConfig(filepath.Join(cfg.Paths.Data, "media"))
+	if cfg.Media.Keep.Duration > 0 {
+		mcfg.Keep = cfg.Media.Keep.Duration
+	}
+	mcfg.MaxDiskMB = cfg.Media.MaxDiskMB
+	if cfg.Media.MaxEdge > 0 {
+		mcfg.MaxEdge = cfg.Media.MaxEdge
+	}
+	if cfg.Media.JPEGQuality > 0 {
+		mcfg.JPEGQuality = cfg.Media.JPEGQuality
+	}
+	a.Media = media.New(db, mcfg, nil, log)
 	a.Ingest = ingest.New(ingest.Deps{DB: db, Channel: a.Client, Identity: id, Config: cfg, Media: a.Media, Log: log})
 	a.Sender = output.New(db, a.Client, a.Ingest, id, cfg, nil, log)
 	// 06 §4.2：文转图。字体缺失时只记日志，长内容改用合并转发（AC-06-09）
@@ -207,7 +218,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
 	a.Gateway = gateway.New(db, nil, log)
-	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: wake.ChatKinds(), Web: searcher(cfg, db, a.Alerter)})...)
+	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: wake.ChatKinds(), Web: searcher(cfg, db, a.Alerter), Media: a.Media})...)
 	var gwURL string
 	if a.gwLn, gwURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
 		db.Close()
@@ -333,9 +344,12 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		Ledger:         a.Ledger,
 		Reg:            a.Reg,
 		ActiveProvider: func() string { return a.Runtime.Snapshot().Provider },
-		DigestProvider: initDT.Provider,
-		DigestModel:    initDT.Model,
-		Ctx:            ccfg,
+		DigestProvider:   initDT.Provider,
+		DigestModel:      initDT.Model,
+		SupportsVision:   func(provider, model string) bool { return wake.SupportsVision(cfg, provider, model) },
+		MediaMaxEdge:     mcfg.MaxEdge,
+		MediaJPEGQuality: mcfg.JPEGQuality,
+		Ctx:              ccfg,
 		Runner: func(configDir, attemptRoot, workDir, gatewayURL string, toolTimeout time.Duration) replay.Brain {
 			for _, d := range []string{configDir, attemptRoot, workDir} {
 				_ = os.MkdirAll(d, 0o700)

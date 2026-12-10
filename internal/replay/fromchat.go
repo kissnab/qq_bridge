@@ -122,11 +122,20 @@ func (s *Service) FromChat(ctx context.Context, chat core.ChatKey, from, to time
 				sm.Segments = append(sm.Segments, core.Segment{Type: "long", Data: map[string]any{"text": an.text(fmt.Sprint(sg.Data["text"]))}})
 			case "image":
 				// 11 §3.7：已保存的图片复制到样例自己的目录，正式图片按保留期删除后样例仍能重现
+				// V-C06：保留经样例匿名化处理的表情包摘要与 emoji_id
+				imgData := map[string]any{}
 				if sha := s.copyMedia(ctx, id, sg); sha != "" {
-					sm.Segments = append(sm.Segments, core.Segment{Type: "image", Data: map[string]any{"sha256": sha}})
+					imgData["sha256"] = sha
 				} else {
-					sm.Segments = append(sm.Segments, core.Segment{Type: "image", Data: map[string]any{"unavailable": true}})
+					imgData["unavailable"] = true
 				}
+				if sm, ok := sg.Data["summary"].(string); ok && sm != "" {
+					imgData["summary"] = an.text(sm)
+				}
+				if eid, ok := sg.Data["emoji_id"]; ok && eid != nil && fmt.Sprint(eid) != "" {
+					imgData["emoji_id"] = fmt.Sprint(eid)
+				}
+				sm.Segments = append(sm.Segments, core.Segment{Type: "image", Data: imgData})
 			case "face":
 				sm.Segments = append(sm.Segments, core.Segment{Type: "face", Data: map[string]any{}})
 			default:

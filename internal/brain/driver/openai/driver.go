@@ -322,16 +322,27 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 			cancelCall()
-			cls, retryAt, msg := classifyHTTPFailure(resp.StatusCode, resp.Header, errBody, d.cfg.Clock.Now())
+			// V-C01：上游错误原文仅用于内存中的错误分类，不持久化上游自由文本，
+			// 避免任意格式（如 inline_data.data 路径、\/ 转义等）回显图片载荷落盘。
+			cls, retryAt, _ := classifyHTTPFailure(resp.StatusCode, resp.Header, errBody, d.cfg.Clock.Now())
 			out.ErrorClass = cls
 			out.RetryAt = retryAt
-			out.LocalStop = fmt.Sprintf("http_%d: %s", resp.StatusCode, msg)
-			writeAuditLog(logf, "http_error", map[string]any{"call": callIdx, "status": resp.StatusCode, "class": string(cls), "msg": msg})
+			out.LocalStop = fmt.Sprintf("http_%d:%s", resp.StatusCode, cls)
+			auditFields := map[string]any{
+				"call":       callIdx,
+				"status":     resp.StatusCode,
+				"class":      string(cls),
+				"body_bytes": len(errBody),
+			}
+			if !retryAt.IsZero() {
+				auditFields["retry_at"] = retryAt.UTC().Format(time.RFC3339)
+			}
+			writeAuditLog(logf, "http_error", auditFields)
 			break
 		}
 
 		turnRes, decErr := d.codec.DecodeStream(resp.Body, resp.Header.Get("Content-Type"), d.dialect, callIdx, func(raw []byte) {
-			fmt.Fprintf(logf, "{\"at\":%d,\"call\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), callIdx, jsonOrString(raw))
+			fmt.Fprintf(logf, "{\"at\":%d,\"call\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), callIdx, brain.SanitizeStreamEvent(raw))
 		})
 		resp.Body.Close()
 		if decErr != nil {
@@ -397,7 +408,7 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 					toolAborted = true
 					break
 				}
-				toolOut, cerr := mcp.CallTool(runCtx, tc.Function.Name, tc.Function.Arguments)
+				toolRes, cerr := mcp.CallTool(runCtx, tc.Function.Name, tc.Function.Arguments)
 				if cerr != nil {
 					switch {
 					case errors.Is(cerr, errBadToolArgs):
@@ -416,7 +427,8 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 					Role:       "tool",
 					ToolCallID: tc.ID,
 					ToolName:   tc.Function.Name,
-					Content:    toolOut,
+					Content:    toolRes.Text,
+					Images:     toolRes.Images,
 				})
 			}
 			if toolAborted {

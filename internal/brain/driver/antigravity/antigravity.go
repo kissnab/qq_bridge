@@ -435,7 +435,7 @@ func (d *Driver) invokePersistent(ctx context.Context, req brain.InvokeRequest, 
 					break turnLoop
 				}
 				st.markActivity()
-				fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), jsonOrString(ev.data))
+				fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(ev.data))
 				d.handle(req, ev.data, st, sink, stopWith)
 				if st.hasStop() || st.hasResult() {
 					break turnLoop
@@ -456,7 +456,7 @@ func (d *Driver) invokePersistent(ctx context.Context, req brain.InvokeRequest, 
 		w.killProcess()
 		for ev := range w.lines {
 			if ev.err == nil && len(ev.data) > 0 {
-				fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), jsonOrString(ev.data))
+				fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(ev.data))
 				d.handle(req, ev.data, st, sink, stopWith)
 			}
 		}
@@ -611,7 +611,7 @@ func (d *Driver) invokeOneShot(ctx context.Context, req brain.InvokeRequest, sin
 		line, rerr := readLine(br, maxLine)
 		if len(line) > 0 {
 			st.markActivity()
-			fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), jsonOrString(line))
+			fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(line))
 			d.handle(req, line, st, sink, stopWith)
 		}
 		if errors.Is(rerr, errLineTooLong) {

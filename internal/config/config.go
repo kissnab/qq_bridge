@@ -30,14 +30,15 @@ type ClaudeBrainConfig struct {
 
 // AntigravityBrainConfig 是 Antigravity 驱动的配置。
 type AntigravityBrainConfig struct {
-	Bin          string `toml:"bin" json:"bin"`
-	AllowProd    *bool  `toml:"allow_prod" json:"allow_prod,omitempty"`
-	AuthMode     string `toml:"auth_mode" json:"auth_mode"`
-	ModelChat    string `toml:"model_chat" json:"model_chat"`
-	ModelChatLow string `toml:"model_chat_low" json:"model_chat_low"`
-	ModelDigest  string `toml:"model_digest" json:"model_digest"`
-	ModelCheck   string `toml:"model_check" json:"model_check"`
-	ProbeURL     string `toml:"probe_url" json:"probe_url"`
+	Bin            string `toml:"bin" json:"bin"`
+	AllowProd      *bool  `toml:"allow_prod" json:"allow_prod,omitempty"`
+	AuthMode       string `toml:"auth_mode" json:"auth_mode"`
+	ModelChat      string `toml:"model_chat" json:"model_chat"`
+	ModelChatLow   string `toml:"model_chat_low" json:"model_chat_low"`
+	ModelDigest    string `toml:"model_digest" json:"model_digest"`
+	ModelCheck     string `toml:"model_check" json:"model_check"`
+	ProbeURL       string `toml:"probe_url" json:"probe_url"`
+	SupportsVision *bool  `toml:"supports_vision" json:"supports_vision,omitempty"`
 }
 
 // MaxOutputTokensCap 与 usage.DefaultConfig().OutCap（4000）对齐，防止单次请求上限突破账本预留。
@@ -50,7 +51,8 @@ type APICompatConfig struct {
 	StreamIncludeUsage    *bool          `toml:"stream_include_usage" json:"stream_include_usage,omitempty"` // nil 表示按方言默认（true）
 	ReasoningEffort       string         `toml:"reasoning_effort" json:"reasoning_effort"`               // "" | "low" | "medium" | "high"
 	StripReasoningContent *bool          `toml:"strip_reasoning_content" json:"strip_reasoning_content,omitempty"` // nil 表示按默认（true）
-	ExtraBody             map[string]any `toml:"extra_body" json:"extra_body,omitempty"`                 // 禁止包含受保护顶层字段
+	SupportsVision        *bool          `toml:"supports_vision" json:"supports_vision,omitempty"`                 // nil 表示按实际模型默认判定（10 §7.1）
+	ExtraBody             map[string]any `toml:"extra_body" json:"extra_body,omitempty"`                           // 禁止包含受保护顶层字段
 }
 
 // APIGeminiConfig 是 dialect="gemini-native" 时的原生 Gemini REST API 专属配置。
@@ -324,6 +326,13 @@ type Config struct {
 		ReplyMax       int      `toml:"reply_max" json:"reply_max"`
 		ConfirmTTL     Duration `toml:"confirm_ttl" json:"confirm_ttl"`
 	} `toml:"ops" json:"ops"`
+
+	Media struct {
+		Keep        Duration `toml:"keep" json:"keep"`
+		MaxDiskMB   int      `toml:"max_disk_mb" json:"max_disk_mb"`
+		MaxEdge     int      `toml:"max_edge" json:"max_edge"`
+		JPEGQuality int      `toml:"jpeg_quality" json:"jpeg_quality"`
+	} `toml:"media" json:"media"`
 }
 
 // Defaults 返回所有初始值。config.toml 中没写的项保持这些值。
@@ -380,6 +389,10 @@ func Defaults() Config {
 	c.Ops.StatusInterval = dur(30 * time.Second)
 	c.Ops.ReplyMax = 500
 	c.Ops.ConfirmTTL = dur(2 * time.Minute)
+	c.Media.Keep = dur(720 * time.Hour)
+	c.Media.MaxDiskMB = 1024
+	c.Media.MaxEdge = 1024
+	c.Media.JPEGQuality = 82
 	return c
 }
 
@@ -439,6 +452,18 @@ func (c Config) Validate() error {
 	}
 	if c.OneBot.ActionTimeout.Duration <= 0 {
 		bad("onebot.action_timeout 必须大于 0")
+	}
+	if c.Media.Keep.Duration <= 0 {
+		bad("media.keep 必须大于 0")
+	}
+	if c.Media.MaxDiskMB < 0 {
+		bad("media.max_disk_mb 不能为负")
+	}
+	if c.Media.MaxEdge <= 0 || c.Media.MaxEdge > 4096 {
+		bad("media.max_edge 必须在 1..4096 之间")
+	}
+	if c.Media.JPEGQuality < 1 || c.Media.JPEGQuality > 100 {
+		bad("media.jpeg_quality 必须在 1..100 之间")
 	}
 	for _, name := range c.APINames() {
 		ac := c.Brain.API[name]

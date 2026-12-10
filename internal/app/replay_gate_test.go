@@ -214,7 +214,7 @@ if [ -z "$resume_id" ]; then
     mkdir -p "$CLAUDE_CONFIG_DIR"
     printf 'ok' > "$CLAUDE_CONFIG_DIR/session-$sid.ok"
   fi
-  echo '{"type":"system","subtype":"init","session_id":"'"$sid"'","apiKeySource":"none","memory_paths":{},"analytics_disabled":true,"model":"fake","tools":["mcp__bridge__history_search"],"mcp_servers":[{"name":"bridge","status":"connected","source":"dynamic"}]}'
+  echo '{"type":"system","subtype":"init","session_id":"'"$sid"'","apiKeySource":"none","memory_paths":{},"analytics_disabled":true,"model":"fake","tools":["mcp__bridge__history_search","mcp__bridge__view_image"],"mcp_servers":[{"name":"bridge","status":"connected","source":"dynamic"}]}'
   echo '{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-5-5","usage":{"input_tokens":100,"output_tokens":10}}}'
   echo '{"type":"result","subtype":"success","is_error":false,"session_id":"'"$sid"'","terminal_reason":"completed","result":"[沉默]\n不应该和正文混在一起","num_turns":1,"usage":{"input_tokens":100,"output_tokens":10},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":100,"outputTokens":10}}}'
 else
@@ -222,7 +222,7 @@ else
     echo "session $resume_id not found in CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-}" >&2
     exit 1
   fi
-  echo '{"type":"system","subtype":"init","session_id":"'"$resume_id"'","apiKeySource":"none","memory_paths":{},"analytics_disabled":true,"model":"fake","tools":["mcp__bridge__history_search"],"mcp_servers":[{"name":"bridge","status":"connected","source":"dynamic"}]}'
+  echo '{"type":"system","subtype":"init","session_id":"'"$resume_id"'","apiKeySource":"none","memory_paths":{},"analytics_disabled":true,"model":"fake","tools":["mcp__bridge__history_search","mcp__bridge__view_image"],"mcp_servers":[{"name":"bridge","status":"connected","source":"dynamic"}]}'
   echo '{"type":"assistant","message":{"id":"m2","model":"claude-sonnet-5-5","usage":{"input_tokens":120,"output_tokens":15}}}'
   echo '{"type":"result","subtype":"success","is_error":false,"session_id":"'"$resume_id"'","terminal_reason":"completed","result":"校正后的正常回复","num_turns":2,"usage":{"input_tokens":120,"output_tokens":15},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":220,"outputTokens":25}}}'
 fi

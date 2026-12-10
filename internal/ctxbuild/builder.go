@@ -33,6 +33,10 @@ const CtxGuideV3 = `提示词正文的读法：
 - <people> 是维护者写的关于这里一些人和这个群的事实，可以相信；name 是你对他的称呼，shown_as 是他在聊天里显示的名字。里面没写的不要编。
 - <digest> 是程序对你没逐条看的消息做的概要，可能不准、可能不全；要原话就用 history_search 查，不要把它当成你看到的原话。`
 
+// CtxGuideVisionAddendum 在本次唤醒/候选支持看图时追加到系统提示词（10 §4.2、IMG-08）。
+const CtxGuideVisionAddendum = `
+- 带有 m编号#序号 的图片表示你还没看过画面；绝对不要猜测或假装看到了没看过的图。
+- 别人直接发图给你（私聊、@你、引用你）时，优先用 view_image 查看与问题最相关的图再回复；如果图太多超过本轮工具上限，只描述已经看过的，其余如实说还没看。普通群聊里的图按需查看。`
 // ErrOverBudget 表示截取之后仍超过总上限（04 §5.3）。
 var ErrOverBudget = errors.New("CTX_OVER_BUDGET")
 
@@ -84,7 +88,18 @@ type Builder struct {
 	id    core.Identity
 	clock core.Clock
 	rel   *relations.Store
-	dig   Digester // 为空时不做积压概要
+	dig   Digester          // 为空时不做积压概要
+	media MediaStatusSource // 为空时默认查 b.db 的 media_refs
+}
+
+// SetMediaStatus 覆盖媒体状态查询源（回放空间用于注入样例媒体映射，IMG-02）。
+func (b *Builder) SetMediaStatus(m MediaStatusSource) { b.media = m }
+
+func (b *Builder) mediaSource() MediaStatusSource {
+	if b.media != nil {
+		return b.media
+	}
+	return dbMediaStatus{db: b.db}
 }
 
 // New 创建 Builder。
@@ -102,6 +117,11 @@ func hash(b []byte) string {
 
 // System 返回系统提示词和它三部分的哈希（04 §3）。03 用哈希判断是否需要新建会话（03 §6.2）。
 func (b *Builder) System() ([]byte, string, map[string]string, error) {
+	return b.SystemFor(false)
+}
+
+// SystemFor 按本次是否开放看图工具返回系统提示词与三部分哈希（10 §4.2、§7.1）。
+func (b *Builder) SystemFor(visionEnabled bool) ([]byte, string, map[string]string, error) {
 	ident, err := os.ReadFile(b.cfg.IdentityPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -110,8 +130,14 @@ func (b *Builder) System() ([]byte, string, map[string]string, error) {
 		return nil, "", nil, err
 	}
 	format := []byte(brain.FormatText(brain.FormatV2a))
-	guide := []byte(CtxGuideV3)
-	parts := map[string]string{"identity": hash(ident), "format": brain.FormatV2a + ":" + hash(format), "ctxguide": "ctxguide_v3:" + hash(guide)}
+	guideText := CtxGuideV3
+	guideTag := "ctxguide_v3"
+	if visionEnabled {
+		guideText += CtxGuideVisionAddendum
+		guideTag = "ctxguide_v3_vision"
+	}
+	guide := []byte(guideText)
+	parts := map[string]string{"identity": hash(ident), "format": brain.FormatV2a + ":" + hash(format), "ctxguide": guideTag + ":" + hash(guide)}
 	sys := strings.TrimSpace(string(ident)) + "\n\n" + string(format) + "\n\n" + string(guide) + "\n"
 	return []byte(sys), hash([]byte(sys)), parts, nil
 }
@@ -130,6 +156,7 @@ type BuildSpec struct {
 	FromSeq           int64  // 处理位置（不含）
 	ToSeq             int64  // 范围末尾（含）
 	Triggers          []int64
+	VisionEnabled     bool // 当前活动大脑/候选是否支持看图（10 §4.2、§7.1）
 }
 
 // BuildResult 是组装的结果。
@@ -149,10 +176,61 @@ type item struct {
 // source 在组装期间缓存查询。注意：读取是连接池上的多次独立查询，没有读事务，不是一致的快照（00 §4.2）。
 // P1 的组装只读消息和待发消息，可以接受；P2 加入版本截止和跨来源的数据时，要改成真正的读事务（评审 M-05）。
 type source struct {
-	ctx   context.Context
-	db    *store.DB
-	names map[core.PersonKey]string
-	msgs  map[int64]store.Message
+	ctx         context.Context
+	db          *store.DB
+	media       MediaStatusSource
+	now         time.Time
+	names       map[core.PersonKey]string
+	msgs        map[int64]store.Message
+	mediaLoaded map[int64]bool
+	mediaStates map[MediaRefKey]MediaState
+}
+
+func newSource(ctx context.Context, db *store.DB, media MediaStatusSource, now time.Time) *source {
+	return &source{
+		ctx:         ctx,
+		db:          db,
+		media:       media,
+		now:         now,
+		names:       map[core.PersonKey]string{},
+		msgs:        map[int64]store.Message{},
+		mediaLoaded: map[int64]bool{},
+		mediaStates: map[MediaRefKey]MediaState{},
+	}
+}
+
+func (s *source) preloadMedia(seqs []int64) {
+	if s.media == nil || len(seqs) == 0 {
+		return
+	}
+	var todo []int64
+	for _, seq := range seqs {
+		if seq > 0 && !s.mediaLoaded[seq] {
+			s.mediaLoaded[seq] = true
+			todo = append(todo, seq)
+		}
+	}
+	if len(todo) == 0 {
+		return
+	}
+	if states, err := s.media.BatchStatus(s.ctx, todo, s.now); err == nil {
+		for k, v := range states {
+			s.mediaStates[k] = v
+		}
+	}
+}
+
+func (s *source) mediaState(m store.Message, segIdx int) MediaState {
+	if !s.mediaLoaded[m.Seq] {
+		s.preloadMedia([]int64{m.Seq})
+	}
+	if st, ok := s.mediaStates[MediaRefKey{Seq: m.Seq, SegIdx: segIdx}]; ok {
+		return st
+	}
+	if !m.ReceivedAt.IsZero() && s.now.Sub(m.ReceivedAt) < mediaPendingWindow {
+		return MediaPending
+	}
+	return MediaFailed
 }
 
 func (s *source) personName(k core.PersonKey) string {
@@ -184,9 +262,9 @@ func (s *source) forwardNodes(seq int64) []store.ForwardNode {
 // Plan 是组装的第一步（04 §4.7.2 的 4a）：读消息，确定触发、保留和省略，渲染积压概要以外的各区段。
 // 只读，不调用模型，不写库。需要积压概要时 NeedDigest 为 true，估算大小中概要区段按上限计入。
 func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
-	src := &source{ctx: ctx, db: b.db, names: map[core.PersonKey]string{}, msgs: map[int64]store.Message{}}
-	r := &renderer{b: b, src: src, attrMax: b.cfg.AttrMax}
 	now := b.clock.Now()
+	src := newSource(ctx, b.db, b.mediaSource(), now)
+	r := &renderer{b: b, src: src, attrMax: b.cfg.AttrMax, visionEnabled: spec.VisionEnabled}
 	typ, _, _ := core.ParseChat(spec.Chat)
 	chat, _, _ := b.db.GetChat(ctx, spec.Chat)
 
@@ -220,6 +298,11 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 	}
 	var held []int64
 	var msgs []store.Message
+	rngSeqs := make([]int64, 0, len(rng))
+	for _, m := range rng {
+		rngSeqs = append(rngSeqs, m.Seq)
+	}
+	src.preloadMedia(rngSeqs)
 	for _, m := range rng {
 		src.msgs[m.Seq] = m
 		if m.FromSelf && m.OutID == "" && len(sendingNow) > 0 && now.Sub(m.ReceivedAt) < b.cfg.HeldEchoWait {

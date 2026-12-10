@@ -94,18 +94,28 @@ func (c *mcpClient) ListTools(ctx context.Context, allowed []string) ([]mcpToolD
 
 var errBadToolArgs = errors.New("tool arguments invalid JSON object")
 
-// CallTool 调用本地网关执行指定工具，返回拼接后的文本结果。
+type mcpImage struct {
+	Data string // base64
+	MIME string
+}
+
+type mcpToolResult struct {
+	Text   string
+	Images []mcpImage
+}
+
+// CallTool 调用本地网关执行指定工具，返回拼接后的文本与图片结果（10 §7.2）。
 // 非法 JSON 参数不伪造错误文本续轮，直接返回 errBadToolArgs 由驱动中止，防止绕过网关预算预留（C04）。
-func (c *mcpClient) CallTool(ctx context.Context, name string, argsJSON string) (string, error) {
+func (c *mcpClient) CallTool(ctx context.Context, name string, argsJSON string) (mcpToolResult, error) {
 	var args map[string]any = map[string]any{}
 	if s := strings.TrimSpace(argsJSON); s != "" {
 		var parsed any
 		if err := json.Unmarshal([]byte(s), &parsed); err != nil {
-			return "", fmt.Errorf("%w: %v", errBadToolArgs, err)
+			return mcpToolResult{}, fmt.Errorf("%w: %v", errBadToolArgs, err)
 		}
 		obj, ok := parsed.(map[string]any)
 		if !ok {
-			return "", fmt.Errorf("%w: expected JSON object", errBadToolArgs)
+			return mcpToolResult{}, fmt.Errorf("%w: expected JSON object", errBadToolArgs)
 		}
 		args = obj
 	}
@@ -114,29 +124,43 @@ func (c *mcpClient) CallTool(ctx context.Context, name string, argsJSON string) 
 		"arguments": args,
 	})
 	if err != nil {
-		return "", err
+		return mcpToolResult{}, err
 	}
 	var res struct {
 		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data"`
+			MIMEType string `json:"mimeType"`
 		} `json:"content"`
 		IsError bool `json:"isError"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return string(raw), nil
+		return mcpToolResult{Text: string(raw)}, nil
 	}
 	var parts []string
+	var imgs []mcpImage
 	for _, item := range res.Content {
-		if item.Text != "" {
-			parts = append(parts, item.Text)
+		switch item.Type {
+		case "image":
+			if item.Data != "" {
+				mime := item.MIMEType
+				if mime == "" {
+					mime = "image/jpeg"
+				}
+				imgs = append(imgs, mcpImage{Data: item.Data, MIME: mime})
+			}
+		default:
+			if item.Text != "" {
+				parts = append(parts, item.Text)
+			}
 		}
 	}
 	text := strings.Join(parts, "\n")
-	if text == "" {
+	if text == "" && len(imgs) == 0 {
 		text = "(空结果)"
 	}
-	return text, nil
+	return mcpToolResult{Text: text, Images: imgs}, nil
 }
 
 func (c *mcpClient) rpc(ctx context.Context, method string, params any) (json.RawMessage, error) {

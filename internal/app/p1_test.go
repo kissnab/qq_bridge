@@ -269,8 +269,9 @@ func TestP1NoWebSearchWithoutBackend(t *testing.T) {
 	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("在吗")))
 	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 1 })
 	tools, _ := os.ReadFile(filepath.Join(e.state, "0.tools"))
-	if string(tools) != "mcp__bridge__history_search" {
-		t.Fatalf("tools: %s", tools)
+	ts := string(tools)
+	if strings.Contains(ts, "web_search") || !strings.Contains(ts, "mcp__bridge__history_search") || !strings.Contains(ts, "mcp__bridge__view_image") {
+		t.Fatalf("tools: %s", ts)
 	}
 }
 

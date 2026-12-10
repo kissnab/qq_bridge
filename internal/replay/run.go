@@ -19,9 +19,11 @@ import (
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
 	"github.com/kissnab/claude_bridge/internal/digest"
 	"github.com/kissnab/claude_bridge/internal/gateway"
+	"github.com/kissnab/claude_bridge/internal/media"
 	"github.com/kissnab/claude_bridge/internal/relations"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/tools/history"
+	toolmedia "github.com/kissnab/claude_bridge/internal/tools/media"
 	"github.com/kissnab/claude_bridge/internal/usage"
 )
 
@@ -46,9 +48,12 @@ type Runtime struct {
 	CandidateGate func(ctx context.Context, provider string) string // 按候选驱动检查状态与限额窗口
 	GateEvery     time.Duration                                    // 闸门不通过时多久再看一次
 	// FixGate / FixGateFor 是格式校正之前的检查（03 §5.1）：全局暂停或大脑不健康时不校正，这一次按基础设施阻断处理。
-	FixGate    func(ctx context.Context) error
-	FixGateFor func(ctx context.Context, provider string) error
-	Ctx        ctxbuild.Config
+	FixGate          func(ctx context.Context) error
+	FixGateFor       func(ctx context.Context, provider string) error
+	SupportsVision   func(provider, model string) bool // 按候选实际驱动和模型判定是否开放看图（IMG-02、IMG-03）
+	MediaMaxEdge     int
+	MediaJPEGQuality int
+	Ctx              ctxbuild.Config
 }
 
 // SetRuntime 设置回放的运行环境。
@@ -483,10 +488,11 @@ func (s *Service) waitGate(ctx context.Context, rpl string) bool {
 
 // space 是一个判断点、一个候选的回放空间。
 type space struct {
-	dir string
-	db  *store.DB
-	at  time.Time // 判断点的时间
-	cut int64     // 截止位置（回放空间中的 msg_seq）
+	dir         string
+	db          *store.DB
+	at          time.Time // 判断点的时间
+	cut         int64     // 截止位置（回放空间中的 msg_seq）
+	mediaSource *replayMediaSource
 }
 
 // build 建立回放空间（11 §5.2）：新建的空库，只装入截止位置之前的样例消息（11 §3.6），关系网快照中只有虚拟群的说明。
@@ -511,7 +517,61 @@ func (s *Service) build(ctx context.Context, dir string, p point) (*space, strin
 		db.Close()
 		return nil, "", err
 	}
-	sp := &space{dir: dir, db: db}
+	// V-C02：先从截止点以内的消息收集去重 SHA，只为截止点以内实际引用的媒体建快照，绝不复制未来消息独有的原图
+	neededSHAs := make(map[string]bool)
+	for _, m := range msgs {
+		for _, sg := range m.Segments {
+			if sg.Type == "image" {
+				if sha, ok := sg.Data["sha256"].(string); ok && sha != "" {
+					neededSHAs[sha] = true
+				}
+			}
+		}
+	}
+	// 按复合主键 (smp_id, sha256) 预载样例媒体文件表并校验 SHA 后快照到独立空间目录（IMG-02、V-C02）
+	sampleMedRows, err := store.List[store.SampleMedia](ctx, s.db, "", 0, "smp_id = ?", p.smp.ID)
+	if err != nil {
+		db.Close()
+		return nil, "", err
+	}
+	sampleMediaBySHA := make(map[string]string, len(neededSHAs))
+	sampleMediaDir := filepath.Join(s.dir, "samples", p.smp.ID, "media")
+	spaceMediaDir := filepath.Join(dir, "media")
+	for _, sm := range sampleMedRows {
+		if sm.SHA256 == "" || sm.Name == "" || !neededSHAs[sm.SHA256] {
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join(sampleMediaDir, sm.Name))
+		if rerr != nil {
+			continue
+		}
+		sumB := sha256.Sum256(raw)
+		if hex.EncodeToString(sumB[:]) != sm.SHA256 {
+			continue
+		}
+		if err := os.MkdirAll(spaceMediaDir, 0o700); err != nil {
+			db.Close()
+			return nil, "", err
+		}
+		snapPath := filepath.Join(spaceMediaDir, sm.Name)
+		if err := os.WriteFile(snapPath, raw, 0o600); err != nil {
+			db.Close()
+			return nil, "", err
+		}
+		sampleMediaBySHA[sm.SHA256] = snapPath
+	}
+	mediaFiles := make(map[media.RefKey]string)
+	mediaDigest := make(map[media.RefKey]string) // 纳入共同基线哈希（V-C02）：sha256 或 "missing"
+	sp := &space{
+		dir: dir,
+		db:  db,
+		mediaSource: &replayMediaSource{
+			db:          db,
+			files:       mediaFiles,
+			maxEdge:     s.run.MediaMaxEdge,
+			jpegQuality: s.run.MediaJPEGQuality,
+		},
+	}
 	seqOf := map[int]int64{}
 	err = db.Write(ctx, func(tx *store.Tx) error {
 		if _, err := tx.EnsureChat(ctx, spaceChat, core.ChatGroup, "", msgs[0].At); err != nil {
@@ -529,7 +589,9 @@ func (s *Service) build(ctx context.Context, dir string, p point) (*space, strin
 				}
 			}
 			var text strings.Builder
-			for _, sg := range m.Segments {
+			msgImgs := map[int]string{}    // segIdx -> snapshot file path ("" 表示缺失)
+			msgImgSHAs := map[int]string{} // segIdx -> verified sha256 或 "missing"
+			for segIdx, sg := range m.Segments {
 				switch sg.Type {
 				case "at":
 					if sg.Data["self"] == true {
@@ -548,7 +610,26 @@ func (s *Service) build(ctx context.Context, dir string, p point) (*space, strin
 					}
 					sm.Segments = append(sm.Segments, core.Segment{Type: "reply", Data: map[string]any{}})
 				case "image":
-					sm.Segments = append(sm.Segments, core.Segment{Type: "image", Data: map[string]any{}})
+					sha := ""
+					if v, ok := sg.Data["sha256"].(string); ok {
+						sha = v
+					}
+					snapPath := sampleMediaBySHA[sha]
+					msgImgs[segIdx] = snapPath
+					if snapPath != "" {
+						msgImgSHAs[segIdx] = sha
+					} else {
+						msgImgSHAs[segIdx] = "missing"
+					}
+					// 保留表情包 summary/emoji_id 供渲染，不放路径（IMG-02、V-C06）
+					imgData := map[string]any{}
+					if v, ok := sg.Data["summary"].(string); ok && v != "" {
+						imgData["summary"] = v
+					}
+					if v, ok := sg.Data["emoji_id"]; ok && v != nil && fmt.Sprint(v) != "" {
+						imgData["emoji_id"] = v
+					}
+					sm.Segments = append(sm.Segments, core.Segment{Type: "image", Data: imgData})
 				default:
 					sm.Segments = append(sm.Segments, sg)
 					if t, ok := sg.Data["text"].(string); ok {
@@ -580,6 +661,11 @@ func (s *Service) build(ctx context.Context, dir string, p point) (*space, strin
 				return err
 			}
 			seqOf[m.Seq] = seq
+			for segIdx, path := range msgImgs {
+				k := media.RefKey{Seq: seq, SegIdx: segIdx}
+				mediaFiles[k] = path
+				mediaDigest[k] = msgImgSHAs[segIdx]
+			}
 		}
 		return nil
 	})
@@ -597,6 +683,21 @@ func (s *Service) build(ctx context.Context, dir string, p point) (*space, strin
 	}
 	for _, m := range all {
 		b, _ := json.Marshal([]any{m.Seq, m.Sender, m.FromSelf, m.OutID != "", m.Segments, m.ReplyToSeq, m.AtMe, m.ReplyToMe, m.NameMention, m.PlatformTime.UnixMilli()})
+		h.Write(b)
+	}
+	// V-C02：将本次实际映射的可见图片段位、已校验 SHA 及缺失状态纳入共同基线哈希
+	mKeys := make([]media.RefKey, 0, len(mediaDigest))
+	for k := range mediaDigest {
+		mKeys = append(mKeys, k)
+	}
+	sort.Slice(mKeys, func(i, j int) bool {
+		if mKeys[i].Seq != mKeys[j].Seq {
+			return mKeys[i].Seq < mKeys[j].Seq
+		}
+		return mKeys[i].SegIdx < mKeys[j].SegIdx
+	})
+	for _, k := range mKeys {
+		b, _ := json.Marshal([]any{"media", k.Seq, k.SegIdx, mediaDigest[k]})
 		h.Write(b)
 	}
 	h.Write([]byte(note))
@@ -662,12 +763,14 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 	ccfg.IdentityPath = c.Identity
 	pr.b = ctxbuild.New(sp.db, ccfg, spaceIdentity, fixedClock{sp.at.Add(time.Minute)})
 	pr.b.SetRelations(relations.New(filepath.Join(pr.cdir, "relations"), nil, nil))
+	pr.b.SetMediaStatus(sp.mediaSource)
+	visionEnabled := s.run.SupportsVision != nil && s.run.SupportsVision(c.Provider, c.Model)
 	if !c.NoDigest {
 		// 概要用冻结驱动的配置目录；运行记录写在回放空间里，用量只在“回放”范围
 		dr := s.run.Runner(filepath.Join(dir, safeName(digestProv), "_digest"), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), "", 0)
 		pr.b.SetDigester(digest.New(sp.db, dr, s.run.Ledger, digest.DefaultConfig(), nil, s.log))
 	}
-	sys, _, parts, err := pr.b.System()
+	sys, _, parts, err := pr.b.SystemFor(visionEnabled)
 	if err != nil {
 		pr.it.ErrorClass = "config"
 		return pr, "身份文件不可用"
@@ -686,7 +789,7 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 		from = 0
 	}
 	pr.plan, err = pr.b.Plan(ctx, ctxbuild.BuildSpec{Att: pr.it.AttID, Ses: "ses_replay", NewSession: true, Provider: digestProv, DigestModel: digestModel, Chat: spaceChat, Kind: replayKind,
-		FromSeq: from, ToSeq: sp.cut, Triggers: trig})
+		FromSeq: from, ToSeq: sp.cut, Triggers: trig, VisionEnabled: visionEnabled})
 	if err != nil {
 		pr.it.ErrorClass, pr.final = "ctx", true
 		return pr, ""
@@ -715,9 +818,15 @@ func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.R
 		bh := sha256.Sum256([]byte(it.BaseHash + it.DigestHash)) // 概要是共同基线的一部分（11 §5.2）
 		it.BaseHash = hex.EncodeToString(bh[:])
 	}
-	// 工具：回放空间自己的网关，只有 history_search，查的是回放空间（截止位置之后的消息不存在）
+	// 工具：回放空间自己的网关，查的是回放空间（截止位置之后的消息不存在）；按候选视觉能力决定是否开放 view_image（IMG-02）
+	visionEnabled := s.run.SupportsVision != nil && s.run.SupportsVision(c.Provider, c.Model)
 	gw := gateway.New(sp.db, nil, s.log)
 	gw.Register(history.Provider{S: b, Kinds: []string{replayKind}})
+	allowedTools := []string{"history_search"}
+	if visionEnabled && sp.mediaSource != nil {
+		gw.Register(toolmedia.Provider{V: sp.mediaSource, Kinds: []string{replayKind}})
+		allowedTools = append(allowedTools, "view_image")
+	}
 	ln, url, err := gw.Listen("127.0.0.1:0")
 	if err != nil {
 		return it, "网关无法监听"
@@ -726,7 +835,7 @@ func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.R
 	defer stop()
 	go func() { _ = gw.Serve(gctx, ln) }()
 	tok, tools := gw.Open(gateway.OpenSpec{Att: att, Wak: "replay", Ses: ses, Manifest: built.ManifestID, Chat: spaceChat, Kind: replayKind,
-		Allowed: []string{"history_search"}, MaxCalls: 4, Usage: tracker})
+		Allowed: allowedTools, MaxCalls: 4, Usage: tracker, VisionEnabled: visionEnabled})
 	defer gw.Close(att)
 	beforeFix := s.run.FixGate
 	if s.run.FixGateFor != nil {

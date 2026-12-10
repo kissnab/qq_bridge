@@ -58,7 +58,7 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 			return gateway.Result{}, gateway.ArgError{Msg: "参数不是有效的 JSON"}
 		}
 	}
-	spec := ctxbuild.HistorySpec{Att: c.Att, Manifest: c.Manifest, TcID: c.ID, Chat: c.Chat, Query: strings.TrimSpace(a.Query), Limit: a.Limit}
+	spec := ctxbuild.HistorySpec{Att: c.Att, Manifest: c.Manifest, TcID: c.ID, Chat: c.Chat, Query: strings.TrimSpace(a.Query), Limit: a.Limit, VisionEnabled: c.VisionEnabled}
 	if len([]rune(spec.Query)) > 50 {
 		return gateway.Result{}, gateway.ArgError{Msg: "query 太长，最多 50 个字"}
 	}

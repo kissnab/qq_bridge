@@ -43,21 +43,38 @@ type Provider interface {
 
 // Call 是一次调用的上下文。工具只能拿到本次尝试的信息。
 type Call struct {
-	ID       string // tc_id
-	Att, Wak string
-	Ses      string
-	Manifest string
-	Chat     core.ChatKey
-	Kind     string
-	Args     json.RawMessage
+	ID            string // tc_id
+	Att, Wak      string
+	Ses           string
+	Manifest      string
+	Chat          core.ChatKey
+	Kind          string
+	Args          json.RawMessage
+	VisionEnabled bool // 当前唤醒/候选是否支持看图（供 history_search 等共享渲染，IMG-06）
 }
 
-// Item 是返回内容的一项。内容项必须有来源；Control 项只能引用登记表中的固定文字（05 §7.3）。
+// ImagePart 是工具返回的一张已压缩图片（10 §6）。
+type ImagePart struct {
+	Data      []byte // 压缩后的原始图片字节（MCP SDK 负责 base64 编码）
+	MIME      string // 如 "image/jpeg"
+	Width     int
+	Height    int
+	EstTokens int64 // 按 00 §6.4 估算
+}
+
+// Item 是返回内容的一项。内容项（含图片）必须有来源；Control 项只能引用登记表中的固定文字且不得带图片（05 §7.3、10 §6）。
 type Item struct {
 	Text    string
+	Image   *ImagePart
 	Sources []string
 	Control ControlID
 }
+
+// VisibilityChecker 是可选的网关级来源可见性兜底检查（IMG-04）。
+type VisibilityChecker func(ctx context.Context, chat core.ChatKey, sources []string) error
+
+// TxVisibilityChecker 在交付前的写事务内复查来源可见性（例如复查撤回与会话归属，V-C03）。
+type TxVisibilityChecker func(ctx context.Context, tx *store.Tx, chat core.ChatKey, sources []string) error
 
 // Result 是工具的返回。
 type Result struct {
@@ -84,7 +101,10 @@ type OpenSpec struct {
 	Kind                    string
 	Allowed                 []string // 唤醒类型允许的工具名
 	MaxCalls                int      // 整次尝试的工具调用上限（05 §10：聊天 4 次）
-	Usage                   Reserver
+	Usage         Reserver
+	Visibility    VisibilityChecker   // 可选：网关层来源可见性兜底检查（IMG-04）
+	VisibilityTx  TxVisibilityChecker // 可选：交付前写事务内复查（防解码期间撤回，V-C03）
+	VisionEnabled bool                // 当前唤醒/候选是否支持看图（IMG-06）
 }
 
 type attempt struct {
@@ -251,52 +271,64 @@ func (g *Gateway) handler(a *attempt, t ToolDef) mcp.ToolHandler {
 		if req.Params != nil {
 			args = req.Params.Arguments
 		}
-		text, isErr := g.call(ctx, a, t, args)
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}, IsError: isErr}, nil
+		text, imgs, isErr := g.call(ctx, a, t, args)
+		contents := make([]mcp.Content, 0, 1+len(imgs))
+		contents = append(contents, &mcp.TextContent{Text: text})
+		for _, img := range imgs {
+			contents = append(contents, &mcp.ImageContent{Data: img.Data, MIMEType: img.MIME})
+		}
+		return &mcp.CallToolResult{Content: contents, IsError: isErr}, nil
 	}
 }
 
 const maxArgsBytes = 16 << 10
 
-// call 是一次工具调用的公共流程（05 §7.2）。P1 的工具都是只读的，没有写入许可和撤回。
-func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.RawMessage) (string, bool) {
+type deliveredPayload struct {
+	text       string
+	images     []ImagePart
+	imgSources []string // 最终实际送出的图片项来源（用于写入 session_injections）
+	imgTokens  int64
+}
+
+// call 是一次工具调用的公共流程（05 §7.2、10 §6.1 / IMG-04）。
+func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.RawMessage) (string, []ImagePart, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := g.clock.Now()
 	s := a.spec
 	tc := store.ToolCall{ID: core.NewID("tc"), AttID: s.Att, WakID: s.Wak, Chat: s.Chat, Tool: t.Name, Args: clipArgs(args), Status: "ok",
 		Meta: map[string]any{}, VersionIDs: json.RawMessage(`[]`), StartedAt: now}
-	var text string
+	var payload deliveredPayload
 	isErr := false
-	record := func() (string, bool) {
+	record := func() (string, []ImagePart, bool) {
 		tc.EndedAt = g.clock.Now()
 		if err := g.db.Write(context.WithoutCancel(ctx), func(tx *store.Tx) error { return store.Insert(ctx, tx, &tc) }); err != nil {
 			g.log.Error("写入工具调用记录失败", "tc", tc.ID, "err", err)
 		}
-		return text, isErr
+		return payload.text, payload.images, isErr
 	}
 	if a.closing {
 		// 收尾之后又调用工具（00 §6.4）。P1 只拒绝并记录；进程由截止时间和轮数上限约束
-		tc.Status, tc.Reason, text, isErr = "denied", "TOOL_AFTER_CLOSING", controlText[CtlClosing], true
+		tc.Status, tc.Reason, payload.text, isErr = "denied", "TOOL_AFTER_CLOSING", controlText[CtlClosing], true
 		return record()
 	}
 	a.calls++
 	a.perTool[t.Name]++
 	if (s.MaxCalls > 0 && a.calls > s.MaxCalls) || (t.MaxPerAttempt > 0 && a.perTool[t.Name] > t.MaxPerAttempt) {
 		a.closing = true
-		tc.Status, tc.Reason, text, isErr = "denied", "TOOL_LIMIT", controlText[CtlLimit], true
-		return g.reserve(ctx, a, &tc, &text, &isErr, record)
+		tc.Status, tc.Reason, payload.text, isErr = "denied", "TOOL_LIMIT", controlText[CtlLimit], true
+		return g.reserveAndCommit(ctx, a, &tc, &payload, &isErr, record)
 	}
-	res, err := g.run(ctx, t, Call{ID: tc.ID, Att: s.Att, Wak: s.Wak, Ses: s.Ses, Manifest: s.Manifest, Chat: s.Chat, Kind: s.Kind, Args: args})
+	res, err := g.run(ctx, t, Call{ID: tc.ID, Att: s.Att, Wak: s.Wak, Ses: s.Ses, Manifest: s.Manifest, Chat: s.Chat, Kind: s.Kind, Args: args, VisionEnabled: s.VisionEnabled})
 	var ae ArgError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		tc.Status, tc.Reason, text, isErr = "timeout", "TOOL_TIMEOUT", controlText[CtlTimeout], true
+		tc.Status, tc.Reason, payload.text, isErr = "timeout", "TOOL_TIMEOUT", controlText[CtlTimeout], true
 	case errors.As(err, &ae):
-		tc.Status, tc.Reason, text, isErr = "error", "TOOL_BAD_ARGS", controlText[CtlBadArgs]+ae.Msg, true
+		tc.Status, tc.Reason, payload.text, isErr = "error", "TOOL_BAD_ARGS", controlText[CtlBadArgs]+ae.Msg, true
 	case err != nil:
 		g.log.Error("工具出错", "tool", t.Name, "tc", tc.ID, "err", err) // 内部细节只进日志，不告诉她
-		tc.Status, tc.Reason, text, isErr = "error", "TOOL_FAILED", controlText[CtlFailed], true
+		tc.Status, tc.Reason, payload.text, isErr = "error", "TOOL_FAILED", controlText[CtlFailed], true
 	default:
 		for k, v := range res.Meta {
 			tc.Meta[k] = v
@@ -304,41 +336,120 @@ func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.Raw
 		if res.Reason != "" {
 			tc.Reason = string(res.Reason)
 		}
-		var withheld int
-		text, withheld = render(res.Items)
-		if withheld > 0 {
-			tc.Meta["withheld_no_source"] = withheld
-			g.log.Error("工具返回的内容缺少来源，已删除", "tool", t.Name, "tc", tc.ID, "n", withheld)
+		var withheldNoSrc, withheldVis int
+		payload, withheldNoSrc, withheldVis = g.buildPayload(ctx, s, res.Items, t.MaxResultTokens, &tc)
+		if withheldNoSrc > 0 {
+			tc.Meta["withheld_no_source"] = withheldNoSrc
+			g.log.Error("工具返回的内容缺少来源，已删除", "tool", t.Name, "tc", tc.ID, "n", withheldNoSrc)
+		}
+		if withheldVis > 0 {
+			tc.Meta["withheld_not_visible"] = withheldVis
+			g.log.Error("工具返回的内容未通过可见性检查，已删除", "tool", t.Name, "tc", tc.ID, "n", withheldVis)
 		}
 		if res.IsError {
 			tc.Status, isErr = "error", true
 		}
-		if t.MaxResultTokens > 0 && tokens(text) > t.MaxResultTokens {
-			text = clip(text, t.MaxResultTokens) + "\n" + controlText[CtlTruncated]
-			tc.Status, tc.Reason = "truncated", "TOOL_RESULT_TRUNCATED"
-		}
 	}
-	return g.reserve(ctx, a, &tc, &text, &isErr, record)
+	return g.reserveAndCommit(ctx, a, &tc, &payload, &isErr, record)
 }
 
-// reserve 是第 7.2 节第 5 步：无论结果是什么，返回之前都为下一次请求追加预留。失败时第一次改为收尾文字。
-func (g *Gateway) reserve(ctx context.Context, a *attempt, tc *store.ToolCall, text *string, isErr *bool, record func() (string, bool)) (string, bool) {
-	est := int64(tokens(*text))
+var errVisibilityDenied = errors.New("visibility denied")
+
+func setSentImageMeta(meta map[string]any, imgs []ImagePart, imgTokens int64) {
+	meta["sent_images"] = len(imgs)
+	meta["sent_img_tokens"] = imgTokens
+	var totalBytes int
+	for _, im := range imgs {
+		totalBytes += len(im.Data)
+	}
+	meta["sent_bytes"] = totalBytes
+	if len(imgs) == 1 {
+		meta["sent_w"] = imgs[0].Width
+		meta["sent_h"] = imgs[0].Height
+		meta["sent_mime"] = imgs[0].MIME
+	} else {
+		delete(meta, "sent_w")
+		delete(meta, "sent_h")
+		delete(meta, "sent_mime")
+	}
+}
+
+// reserveAndCommit 在最终交付集上执行：全局预留 -> 预算收尾同步清空图片 -> 事务内撤回复查与会话级接触集持久化（IMG-04、V-C03、V-C04）。
+func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.ToolCall, payload *deliveredPayload, isErr *bool, record func() (string, []ImagePart, bool)) (string, []ImagePart, bool) {
+	est := int64(tokens(payload.text)) + payload.imgTokens
 	tc.Meta["est_tokens"] = est
-	if a.spec.Usage == nil {
-		return record()
-	}
-	if err := a.spec.Usage.ToolResult(ctx, est); err != nil {
-		closingText := controlText[CtlBudgetClosing]
-		if a.closing && tc.Status != "denied" {
-			g.log.Warn("收尾后预留仍失败", "tc", tc.ID, "err", err)
+	setSentImageMeta(tc.Meta, payload.images, payload.imgTokens)
+	if a.spec.Usage != nil {
+		if err := a.spec.Usage.ToolResult(ctx, est); err != nil {
+			closingText := controlText[CtlBudgetClosing]
+			if a.closing && tc.Status != "denied" {
+				g.log.Warn("收尾后预留仍失败", "tc", tc.ID, "err", err)
+			}
+			a.closing = true
+			tc.Status, tc.Reason, *isErr = "budget_closing", "TOOL_BUDGET_CLOSING", true
+			payload.text = closingText
+			payload.images = nil
+			payload.imgSources = nil
+			payload.imgTokens = 0
+			setSentImageMeta(tc.Meta, nil, 0)
+			tc.Meta["est_tokens"] = int64(tokens(closingText))
+			_ = a.spec.Usage.ToolResult(ctx, int64(tokens(closingText))) // 收尾文字很短，在收尾余量中
+			return record()
 		}
-		a.closing = true
-		tc.Status, tc.Reason, *text, *isErr = "budget_closing", "TOOL_BUDGET_CLOSING", closingText, true
-		_ = a.spec.Usage.ToolResult(ctx, int64(tokens(closingText))) // 收尾文字很短，在收尾余量中
-		return record()
+		tc.Reserved = est
 	}
-	tc.Reserved = est
+
+	// IMG-04 复核 & V-C03：在同一写事务内完成交付前撤回/归属复查与会话级接触集持久登记（session_injections）
+	needTx := len(payload.imgSources) > 0 && (a.spec.VisibilityTx != nil || a.spec.Ses != "")
+	if needTx {
+		now := g.clock.Now()
+		err := g.db.Write(ctx, func(tx *store.Tx) error {
+			if a.spec.VisibilityTx != nil {
+				if err := a.spec.VisibilityTx(ctx, tx, a.spec.Chat, payload.imgSources); err != nil {
+					return fmt.Errorf("%w: %v", errVisibilityDenied, err)
+				}
+			}
+			if a.spec.Ses == "" {
+				return nil
+			}
+			seen := make(map[string]bool, len(payload.imgSources))
+			for _, src := range payload.imgSources {
+				if src == "" || seen[src] {
+					continue
+				}
+				seen[src] = true
+				inj := store.Injection{
+					SesID:   a.spec.Ses,
+					Kind:    "tool_media",
+					Key:     src,
+					Ref:     tc.ID,
+					Outcome: "included",
+					AttID:   a.spec.Att,
+					At:      now,
+				}
+				if err := store.Insert(ctx, tx, &inj); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			payload.images = nil
+			payload.imgSources = nil
+			payload.imgTokens = 0
+			setSentImageMeta(tc.Meta, nil, 0)
+			if errors.Is(err, errVisibilityDenied) {
+				tc.Status, tc.Reason = "denied", "MEDIA_NOT_VISIBLE"
+				payload.text = controlText[CtlNotFound]
+				tc.Meta["withheld_not_visible"] = 1
+			} else {
+				g.log.Error("登记工具媒体接触集失败，中止图片交付", "tc", tc.ID, "ses", a.spec.Ses, "err", err)
+				tc.Status, tc.Reason, *isErr = "error", "TOOL_FAILED", true
+				payload.text = controlText[CtlFailed]
+			}
+			return record()
+		}
+	}
 	return record()
 }
 
@@ -371,30 +482,101 @@ func (g *Gateway) run(ctx context.Context, t ToolDef, c Call) (Result, error) {
 	}
 }
 
-// render 把返回项拼成文字。缺少来源的内容项删除（05 §7.2 第 4 步）。
-func render(items []Item) (string, int) {
-	var b strings.Builder
-	withheld := 0
+// buildPayload 按 10 §6.1（IMG-04）在同一批结构化项上依次执行：
+// 1. 来源非空检查（控制项禁止带图；内容项无论纯文字或图文，缺来源整项扣留）；
+// 2. 可选网关级可见性兜底检查；
+// 3. 单工具 MaxResultTokens 上限（纯文本按行截断；图片项不可字节截断，装不下则整项舍弃并追加控制提示）。
+func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item, maxResultTokens int, tc *store.ToolCall) (deliveredPayload, int, int) {
+	var textBuf strings.Builder
+	var imgs []ImagePart
+	var imgSources []string
+	var imgTokens int64
+	withheldNoSrc, withheldVis := 0, 0
+	imgDropped := false
+
+	type validItem struct {
+		text    string
+		image   *ImagePart
+		sources []string
+	}
+	valid := make([]validItem, 0, len(items))
 	for _, it := range items {
-		var s string
-		switch {
-		case it.Control != "":
-			s = controlText[it.Control]
-		case len(it.Sources) == 0:
-			withheld++
+		if it.Control != "" {
+			if it.Image != nil {
+				withheldNoSrc++
+				continue
+			}
+			valid = append(valid, validItem{text: controlText[it.Control]})
 			continue
-		default:
-			s = it.Text
 		}
-		if b.Len() > 0 {
-			b.WriteString("\n")
+		if len(it.Sources) == 0 {
+			withheldNoSrc++
+			continue
 		}
-		b.WriteString(s)
+		if spec.Visibility != nil {
+			if err := spec.Visibility(ctx, spec.Chat, it.Sources); err != nil {
+				withheldVis++
+				continue
+			}
+		}
+		valid = append(valid, validItem{text: it.Text, image: it.Image, sources: it.Sources})
 	}
-	if b.Len() == 0 {
-		return controlText[CtlNotFound], withheld
+
+	// 先拼入纯文字项（图文项的说明文字随图片一起受单工具额度原子控制，V-C04）
+	for _, it := range valid {
+		if it.image == nil && it.text != "" {
+			if textBuf.Len() > 0 {
+				textBuf.WriteString("\n")
+			}
+			textBuf.WriteString(it.text)
+		}
 	}
-	return b.String(), withheld
+
+	text := textBuf.String()
+	if maxResultTokens > 0 && tokens(text) > maxResultTokens {
+		text = clip(text, maxResultTokens) + "\n" + controlText[CtlTruncated]
+		tc.Status, tc.Reason = "truncated", "TOOL_RESULT_TRUNCATED"
+	}
+
+	// 图文项作为原子单元按剩余单工具额度决定是否纳入（装不下则图片与其说明文字一起舍弃，V-C04）
+	curTokens := int64(tokens(text))
+	for _, it := range valid {
+		if it.image == nil {
+			continue
+		}
+		est := it.image.EstTokens
+		if est <= 0 {
+			est = 200
+		}
+		captionTokens := int64(tokens(it.text))
+		if maxResultTokens > 0 && curTokens+captionTokens+est > int64(maxResultTokens) {
+			imgDropped = true
+			continue
+		}
+		if it.text != "" {
+			if text != "" {
+				text += "\n"
+			}
+			text += it.text
+		}
+		cp := *it.image
+		cp.EstTokens = est
+		imgs = append(imgs, cp)
+		imgSources = append(imgSources, it.sources...)
+		imgTokens += est
+		curTokens += captionTokens + est
+	}
+	if imgDropped {
+		if text != "" {
+			text += "\n"
+		}
+		text += controlText[CtlMediaTruncated]
+		tc.Status, tc.Reason = "truncated", "TOOL_RESULT_TRUNCATED"
+	}
+	if text == "" && len(imgs) == 0 {
+		text = controlText[CtlNotFound]
+	}
+	return deliveredPayload{text: text, images: imgs, imgSources: imgSources, imgTokens: imgTokens}, withheldNoSrc, withheldVis
 }
 
 // tokens 和 04 的估算一致：按字节数的一半（00 §6.4）。
