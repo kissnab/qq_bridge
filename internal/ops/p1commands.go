@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
@@ -414,6 +415,32 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 			default:
 				return "用法：/brain [status|use|model|reload]", nil
 			}
+		},
+	})
+}
+
+// RegisterRestart 注册仅限本机（EntryLocal）的优雅重启命令。
+// 先向控制套接字返回确认，再在短暂延迟后取消运行上下文，由容器编排的 restart: unless-stopped 重新拉起。
+func (o *Ops) RegisterRestart(trigger func()) {
+	if trigger == nil {
+		return
+	}
+	var once sync.Once
+	o.Register(&Command{
+		Name:  "restart",
+		Desc:  "优雅重启 bridge（仅本机控制接口可用）",
+		QQ:    false,
+		Local: true,
+		Run: func(_ context.Context, _ Request) (string, error) {
+			triggered := false
+			once.Do(func() {
+				triggered = true
+				time.AfterFunc(150*time.Millisecond, trigger)
+			})
+			if !triggered {
+				return "bridge 正在重启中，请稍候...", nil
+			}
+			return "正在优雅重启 bridge，预计 2~5 秒内恢复...", nil
 		},
 	})
 }

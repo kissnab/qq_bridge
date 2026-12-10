@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>qq_bridge · 系统设置</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="login-view" class="login-backdrop hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-badge">QQ</div>
+        <div>
+          <h1>qq_bridge 控制台</h1>
+          <p class="muted">请输入管理令牌登录系统设置</p>
+        </div>
+      </div>
+      <form id="login-form" class="stack">
+        <label class="field">
+          <span>管理令牌（Token）</span>
+          <input id="login-token" type="password" placeholder="粘贴 runtime/webui/admin.token 中的令牌" autocomplete="current-password" required />
+        </label>
+        <div id="login-error" class="alert alert-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block" id="login-btn">登录</button>
+      </form>
+      <p class="login-hint">可在服务器查看 <code>runtime/webui/admin.token</code> 或 <code>WEBUI_TOKEN</code>。</p>
+    </div>
+  </div>
+
+  <!-- 主界面 -->
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-row">
+          <div class="brand-badge">QQ</div>
+          <div>
+            <div class="brand-title">qq_bridge</div>
+            <div class="brand-sub" id="sidebar-bridge-badge">检测中...</div>
+          </div>
+        </div>
+        <button class="icon-btn mobile-only" id="close-sidebar-btn" aria-label="关闭菜单">✕</button>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="dashboard">
+          <span class="nav-icon">◉</span><span>控制台总览</span>
+        </button>
+        <button class="nav-item" data-tab="brain">
+          <span class="nav-icon">◈</span><span>大脑与 API</span>
+        </button>
+        <button class="nav-item" data-tab="system">
+          <span class="nav-icon">⚙</span><span>系统参数</span>
+        </button>
+        <button class="nav-item" data-tab="secrets">
+          <span class="nav-icon">⚿</span><span>凭证密钥 (.env)</span>
+        </button>
+        <button class="nav-item" data-tab="docs">
+          <span class="nav-icon">✎</span><span>身份与关系文档</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="btn btn-outline btn-sm btn-block" id="btn-logout">退出登录</button>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-only" id="open-sidebar-btn" aria-label="打开菜单">☰</button>
+          <h2 id="page-title">控制台总览</h2>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-outline btn-sm" id="btn-refresh-all">刷新</button>
+          <button class="btn btn-warning btn-sm" id="btn-restart-bridge">重启 bridge</button>
+        </div>
+      </header>
+
+      <!-- 待重启横幅 -->
+      <div id="restart-banner" class="banner banner-warn hidden">
+        <span>检测到 <code>config.toml</code> 或 <code>.env</code> 已更新，重启 <code>bridge</code> 后生效（身份与关系文档无需重启）。</span>
+        <button class="btn btn-warning btn-sm" id="btn-banner-restart">立即优雅重启</button>
+      </div>
+
+      <!-- 配置校验异常横幅 -->
+      <div id="config-err-banner" class="banner banner-error hidden">
+        <span id="config-err-banner-text"></span>
+      </div>
+
+      <!-- QQ / 通道离线告警横幅 -->
+      <div id="channel-err-banner" class="banner banner-error hidden">
+        <span id="channel-err-banner-text"></span>
+      </div>
+
+      <main class="content">
+        <!-- Tab 1: 控制台总览 -->
+        <section id="tab-dashboard" class="tab-panel active">
+          <div class="stat-grid" id="status-cards">
+            <div class="stat-card"><div class="stat-label">Bridge / 通道</div><div class="stat-value" id="st-channel">—</div><div class="stat-sub" id="st-channel-sub">—</div></div>
+            <div class="stat-card"><div class="stat-label">当前大脑</div><div class="stat-value" id="st-brain">—</div><div class="stat-sub" id="st-brain-sub">—</div></div>
+            <div class="stat-card"><div class="stat-label">积压概要</div><div class="stat-value" id="st-digest">—</div><div class="stat-sub" id="st-digest-sub">—</div></div>
+            <div class="stat-card"><div class="stat-label">今日消息 / 队列</div><div class="stat-value" id="st-today">—</div><div class="stat-sub" id="st-chats-sub">—</div></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>实时热操作</h3>
+                <span class="badge badge-green">即时生效</span>
+              </div>
+              <div class="stack">
+                <div class="inline-form">
+                  <label class="field grow">
+                    <span>热切换活动大脑</span>
+                    <select id="dash-switch-provider"></select>
+                  </label>
+                  <button class="btn btn-primary" id="btn-hot-switch">立即切换</button>
+                </div>
+                <div class="btn-row">
+                  <button class="btn btn-outline btn-sm" data-ctl="pause 30m">暂停 30 分钟</button>
+                  <button class="btn btn-outline btn-sm" data-ctl="pause 2h">暂停 2 小时</button>
+                  <button class="btn btn-outline btn-sm" data-ctl="pause">长期暂停</button>
+                  <button class="btn btn-success btn-sm" data-ctl="resume">恢复唤醒</button>
+                  <button class="btn btn-outline btn-sm" data-ctl="check">认证自检 (/check)</button>
+                </div>
+              </div>
+              <div class="sub-section">
+                <div class="sub-title">大脑运行态（/brain status）</div>
+                <pre class="code-box" id="dash-brain-text">加载中...</pre>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>快捷控制终端（本机 ctl）</h3>
+                <span class="muted small">支持 /status、/chats、/allow、/deny、/ack 等</span>
+              </div>
+              <form id="ctl-form" class="inline-form">
+                <input id="ctl-input" type="text" placeholder="输入命令，例如：chats 或 allow 1 或 ack 12" />
+                <button type="submit" class="btn btn-primary">执行</button>
+              </form>
+              <pre class="code-box ctl-output" id="ctl-output">执行结果将显示在这里。</pre>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>会话列表（/chats）</h3>
+                  <p class="muted small">点击下方任意会话选中后再操作</p>
+                </div>
+                <div class="inline-mini">
+                  <input id="chat-quick-id" type="text" placeholder="点击下方选中或输入" style="width:155px" />
+                  <button class="btn btn-success btn-sm" id="btn-chat-allow">准入</button>
+                  <button class="btn btn-outline btn-sm" id="btn-chat-mute">静音1h</button>
+                  <button class="btn btn-outline btn-sm" id="btn-chat-unmute">解禁</button>
+                  <button class="btn btn-outline btn-sm" id="btn-chat-reset" title="关闭当前会话，下次新建">重置</button>
+                  <button class="btn btn-danger btn-sm" id="btn-chat-deny">停用</button>
+                </div>
+              </div>
+              <div class="select-list" id="dash-chats-list"><div class="select-empty">加载中...</div></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>未解决告警（/alerts）</h3>
+                  <p class="muted small">点击任意告警选中后可确认或追溯</p>
+                </div>
+                <div class="inline-mini">
+                  <input id="alert-ack-id" type="text" placeholder="点击下方选中" style="width:155px" />
+                  <button class="btn btn-outline btn-sm" id="btn-alert-trace">追溯</button>
+                  <button class="btn btn-primary btn-sm" id="btn-alert-ack">确认 (/ack)</button>
+                </div>
+              </div>
+              <div class="select-list" id="dash-alerts-list"><div class="select-empty">加载中...</div></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: 大脑与 API -->
+        <section id="tab-brain" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>默认大脑与跨驱动积压概要</h3>
+                <p class="muted small">修改启动配置并保存到 config.toml；新增或改动 API 端点后需重启 bridge。</p>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-outline btn-sm" id="btn-brain-validate">校验配置</button>
+                <button class="btn btn-primary btn-sm" id="btn-brain-save">保存配置</button>
+              </div>
+            </div>
+            <div class="form-grid-3">
+              <label class="field">
+                <span>默认主驱动 (brain.provider)</span>
+                <select id="cfg-brain-provider"></select>
+              </label>
+              <label class="field">
+                <span>独立概要驱动 (brain.digest_provider)</span>
+                <select id="cfg-brain-digest-provider"></select>
+              </label>
+              <label class="field">
+                <span>覆盖概要模型 (brain.digest_model)</span>
+                <input id="cfg-brain-digest-model" type="text" placeholder="留空按目标驱动默认模型" />
+              </label>
+              <label class="field">
+                <span>并发槽位 (brain.slots)</span>
+                <input id="cfg-brain-slots" type="number" min="1" max="16" />
+              </label>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>Antigravity CLI 驱动</h3>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-outline btn-sm" id="btn-fetch-agy-models">拉取最新模型</button>
+                  <label class="switch-inline">
+                    <input type="checkbox" id="cfg-agy-allow-prod" />
+                    <span>允许用于生产 (allow_prod)</span>
+                  </label>
+                </div>
+              </div>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>可执行文件 (bin)</span>
+                  <input id="cfg-agy-bin" type="text" placeholder="agy" />
+                </label>
+                <label class="field">
+                  <span>认证模式 (auth_mode)</span>
+                  <select id="cfg-agy-auth-mode">
+                    <option value="oauth">oauth（默认）</option>
+                    <option value="api_key">api_key（使用 GEMINI_API_KEY）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>主聊天模型 (model_chat)</span>
+                  <input id="cfg-agy-model-chat" type="text" />
+                </label>
+                <label class="field">
+                  <span>低档模型 (model_chat_low)</span>
+                  <input id="cfg-agy-model-low" type="text" />
+                </label>
+                <label class="field">
+                  <span>概要模型 (model_digest)</span>
+                  <input id="cfg-agy-model-digest" type="text" />
+                </label>
+                <label class="field">
+                  <span>自检模型 (model_check)</span>
+                  <input id="cfg-agy-model-check" type="text" />
+                </label>
+                <label class="field span-2">
+                  <span>探测地址 (probe_url，可选)</span>
+                  <input id="cfg-agy-probe-url" type="text" placeholder="留空按默认" />
+                </label>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Claude Code CLI 驱动</h3>
+                <label class="switch-inline">
+                  <input type="checkbox" id="cfg-claude-allow-prod" />
+                  <span>允许用于生产 (allow_prod)</span>
+                </label>
+              </div>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>可执行文件 (bin)</span>
+                  <input id="cfg-claude-bin" type="text" placeholder="claude" />
+                </label>
+                <label class="field">
+                  <span>主聊天模型 (model_chat)</span>
+                  <input id="cfg-claude-model-chat" type="text" />
+                </label>
+                <label class="field">
+                  <span>低档模型 (model_chat_low)</span>
+                  <input id="cfg-claude-model-low" type="text" />
+                </label>
+                <label class="field">
+                  <span>概要模型 (model_digest)</span>
+                  <input id="cfg-claude-model-digest" type="text" />
+                </label>
+                <label class="field">
+                  <span>自检模型 (model_check)</span>
+                  <input id="cfg-claude-model-check" type="text" />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>OpenAI 兼容 API 端点（[brain.api.*]）</h3>
+                <p class="muted small">支持多端点并存、独立代理隔离、方言预设与细粒度 compat 覆盖。</p>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btn-add-api">+ 新增 API 端点</button>
+            </div>
+            <div id="api-list" class="api-grid"></div>
+          </div>
+        </section>
+
+        <!-- Tab 3: 系统参数 -->
+        <section id="tab-system" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>系统配置（config.toml）</h3>
+                <p class="muted small">支持表单模式与原始 TOML 模式；保存前均经过 Go 原生 <code>config.Validate()</code> 严格校验。</p>
+              </div>
+              <div class="btn-row">
+                <div class="seg-control">
+                  <button class="seg-btn active" id="mode-form-btn">表单模式</button>
+                  <button class="seg-btn" id="mode-raw-btn">原始 TOML</button>
+                </div>
+                <button class="btn btn-outline btn-sm" id="btn-sys-validate">校验</button>
+                <button class="btn btn-primary btn-sm" id="btn-sys-save">保存配置</button>
+              </div>
+            </div>
+
+            <div id="sys-form-wrap" class="stack-lg">
+              <div class="sub-card">
+                <h4>身份与点名（[identity]）</h4>
+                <div class="form-grid-3">
+                  <label class="field"><span>机器人 QQ 号 (self_qq)</span><input id="cfg-id-self" type="number" /></label>
+                  <label class="field"><span>维护者 QQ 号 (maintainer_qq)</span><input id="cfg-id-maint" type="number" /></label>
+                  <label class="field"><span>时区 (timezone)</span><input id="cfg-id-tz" type="text" value="Asia/Shanghai" /></label>
+                  <label class="field span-3"><span>点名别名（每行一个或用逗号分隔）</span><input id="cfg-id-names" type="text" placeholder="a小姐, A小姐" /></label>
+                </div>
+              </div>
+
+              <div class="sub-card">
+                <h4>QQ 协议端与路由（[onebot] / [router]）</h4>
+                <div class="form-grid-3">
+                  <label class="field span-2">
+                    <span>OneBot WebSocket 地址 (onebot.url)</span>
+                    <div class="input-with-chips">
+                      <input id="cfg-ob-url" type="text" placeholder="ws://llbot:3001" />
+                      <div class="chip-row">
+                        <button type="button" class="chip" data-fill-ob="ws://llbot:3001">LLBot</button>
+                        <button type="button" class="chip" data-fill-ob="ws://napcat:3001">NapCat</button>
+                      </div>
+                    </div>
+                  </label>
+                  <label class="field"><span>动作超时 (action_timeout)</span><input id="cfg-ob-timeout" type="text" placeholder="10s" /></label>
+                  <label class="field"><span>最小重连间隔 (reconnect_min)</span><input id="cfg-ob-rmin" type="text" placeholder="1s" /></label>
+                  <label class="field"><span>最大重连间隔 (reconnect_max)</span><input id="cfg-ob-rmax" type="text" placeholder="1m0s" /></label>
+                  <label class="field"><span>离线告警阈值 (down_alert_after)</span><input id="cfg-ob-down" type="text" placeholder="5m0s" /></label>
+                  <label class="field span-3"><span>忽略发送者 QQ（router.ignored_senders，逗号分隔）</span><input id="cfg-router-ignored" type="text" placeholder="例如其他机器人 QQ：123456, 789012" /></label>
+                </div>
+              </div>
+
+              <div class="sub-card">
+                <h4>网页搜索（[search]）</h4>
+                <div class="form-grid-3">
+                  <label class="field span-2">
+                    <span>搜索后台地址 (search.url，留空表示关闭)</span>
+                    <div class="input-with-chips">
+                      <input id="cfg-search-url" type="text" placeholder="http://websearch:3210" />
+                      <div class="chip-row">
+                        <button type="button" class="chip" data-fill-search="http://websearch:3210">启用容器 websearch</button>
+                        <button type="button" class="chip" data-fill-search="">关闭搜索</button>
+                      </div>
+                    </div>
+                  </label>
+                  <label class="field"><span>每日限额 (daily_limit)</span><input id="cfg-search-limit" type="number" min="0" /></label>
+                  <label class="field span-3"><span>搜索引擎优先级（逗号分隔）</span><input id="cfg-search-engines" type="text" placeholder="baidu, sogou, bing, duckduckgo" /></label>
+                </div>
+              </div>
+
+              <div class="sub-card">
+                <h4>补拉与发送限速（[backfill] / [send]）</h4>
+                <div class="form-grid-4">
+                  <label class="field"><span>单次补拉上限 (max_messages)</span><input id="cfg-bf-maxmsg" type="number" /></label>
+                  <label class="field"><span>补拉时间窗 (max_age)</span><input id="cfg-bf-maxage" type="text" placeholder="24h0m0s" /></label>
+                  <label class="field"><span>补拉分页 (page)</span><input id="cfg-bf-page" type="number" /></label>
+                  <label class="field"><span>补拉重叠 (overlap)</span><input id="cfg-bf-overlap" type="number" /></label>
+                  <label class="field"><span>最小发送间隔 (min_gap)</span><input id="cfg-send-gap" type="text" placeholder="1s" /></label>
+                  <label class="field"><span>单会话每分钟上限</span><input id="cfg-send-pm-chat" type="number" /></label>
+                  <label class="field"><span>全局每分钟上限</span><input id="cfg-send-pm-global" type="number" /></label>
+                  <label class="field"><span>状态文件刷新间隔 (ops)</span><input id="cfg-ops-interval" type="text" placeholder="30s" /></label>
+                </div>
+              </div>
+
+              <details class="sub-card">
+                <summary class="details-summary">高级参数（[paths] / [ingest] / [ops] / [send] 字体等）</summary>
+                <div class="form-grid-3" style="margin-top:12px">
+                  <label class="field"><span>数据目录 (paths.data，容器内路径)</span><input id="cfg-path-data" type="text" /></label>
+                  <label class="field"><span>身份文件路径 (paths.identity)</span><input id="cfg-path-id" type="text" /></label>
+                  <label class="field"><span>关系网目录 (paths.relations)</span><input id="cfg-path-rel" type="text" /></label>
+                  <label class="field"><span>单条文本上限 (ingest.text_max)</span><input id="cfg-ing-max" type="number" /></label>
+                  <label class="field"><span>保留头部字数 (text_keep_head)</span><input id="cfg-ing-head" type="number" /></label>
+                  <label class="field"><span>保留尾部字数 (text_keep_tail)</span><input id="cfg-ing-tail" type="number" /></label>
+                  <label class="field"><span>单条图片上限 (images_max)</span><input id="cfg-ing-img" type="number" /></label>
+                  <label class="field"><span>命令回复截断 (ops.reply_max)</span><input id="cfg-ops-reply" type="number" /></label>
+                  <label class="field"><span>确认码有效期 (ops.confirm_ttl)</span><input id="cfg-ops-ttl" type="text" /></label>
+                </div>
+              </details>
+            </div>
+
+            <div id="sys-raw-wrap" class="hidden">
+              <textarea id="cfg-raw-editor" class="code-editor" spellcheck="false" rows="26"></textarea>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 4: 凭证密钥 -->
+        <section id="tab-secrets" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>凭证密钥管理（runtime/bridge/.env）</h3>
+                <p class="muted small">所有敏感密钥只写不回显明文；文件始终原子写入并锁定为 <code>0600</code> 权限，且禁止写入 <code>ANTHROPIC_API_KEY</code>。</p>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btn-save-secrets">保存已填写的更改</button>
+            </div>
+            <div id="secrets-perm-warn" class="alert alert-warn hidden"></div>
+            <div id="secrets-list" class="secrets-list"></div>
+
+            <div class="sub-card" style="margin-top:16px">
+              <h4>添加新的自定义环境变量密钥</h4>
+              <div class="inline-form">
+                <input id="new-secret-key" type="text" placeholder="例如 DEEPSEEK_API_KEY" />
+                <input id="new-secret-val" type="password" placeholder="粘贴密钥值" autocomplete="new-password" />
+                <button class="btn btn-outline" id="btn-add-secret">写入 .env</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 5: 身份与关系文档 -->
+        <section id="tab-docs" class="tab-panel">
+          <div class="docs-layout">
+            <div class="card docs-sidebar">
+              <div class="card-header">
+                <h3>文档列表</h3>
+                <button class="btn btn-primary btn-sm" id="btn-new-doc">+ 新建关系</button>
+              </div>
+              <div id="docs-tree" class="docs-tree"></div>
+            </div>
+
+            <div class="card docs-editor-card">
+              <div class="card-header">
+                <div>
+                  <h3 id="doc-current-path">请选择文档</h3>
+                  <p class="muted small" id="doc-current-meta">身份与关系文件每次唤醒实时读取，保存后无需重启 bridge。</p>
+                </div>
+                <div class="btn-row">
+                  <div class="seg-control">
+                    <button class="seg-btn active" id="doc-edit-btn">编辑</button>
+                    <button class="seg-btn" id="doc-preview-btn">预览</button>
+                  </div>
+                  <button class="btn btn-danger btn-sm hidden" id="btn-delete-doc">删除</button>
+                  <button class="btn btn-primary btn-sm" id="btn-save-doc">保存文档</button>
+                </div>
+              </div>
+              <textarea id="doc-textarea" class="code-editor doc-textarea" spellcheck="false" placeholder="在这里编辑 Markdown 内容..."></textarea>
+              <div id="doc-preview" class="md-preview hidden"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 新增/编辑 API 端点弹窗 -->
+  <div id="api-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="api-modal-title">新增 API 端点</h3>
+        <button class="icon-btn" id="api-modal-close">✕</button>
+      </div>
+      <div class="modal-body stack">
+        <div class="form-grid-2">
+          <label class="field">
+            <span>端点名称（仅小写字母/数字/_/-）</span>
+            <input id="api-name" type="text" placeholder="如 deepseek、openrouter、relay" />
+          </label>
+          <label class="field">
+            <span>方言预设 (dialect)</span>
+            <select id="api-dialect"></select>
+          </label>
+          <label class="field span-2">
+            <span>API Base URL (base_url)</span>
+            <input id="api-base-url" type="text" placeholder="https://api.deepseek.com/v1" />
+          </label>
+          <label class="field">
+            <span>密钥环境变量名 (api_key_env)</span>
+            <input id="api-key-env" type="text" placeholder="DEEPSEEK_API_KEY" />
+          </label>
+          <label class="field">
+            <span>独立代理 (proxy)</span>
+            <select id="api-proxy-mode">
+              <option value="inherit">继承容器代理 (inherit) — 适合海外 API</option>
+              <option value="direct">直连不走代理 (direct) — 适合国内/局域网</option>
+              <option value="custom">自定义代理 URL...</option>
+            </select>
+            <input id="api-proxy-custom" type="text" class="hidden" style="margin-top:6px" placeholder="例如 http://host.docker.internal:7890 或 socks5://..." />
+          </label>
+          <div class="span-2" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:2px">
+            <span class="muted small">下方模型字段支持下拉选择或直接手填；填好地址和密钥后可一键拉取上游模型。</span>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-fetch-api-models">拉取上游模型 (/models)</button>
+          </div>
+          <label class="field">
+            <span>主聊天模型 (model_chat)</span>
+            <input id="api-model-chat" type="text" placeholder="deepseek-chat" />
+          </label>
+          <label class="field">
+            <span>低档模型 (model_chat_low)</span>
+            <input id="api-model-low" type="text" placeholder="留空复用 model_chat" />
+          </label>
+          <label class="field">
+            <span>概要模型 (model_digest)</span>
+            <input id="api-model-digest" type="text" placeholder="留空复用 model_chat" />
+          </label>
+          <label class="field">
+            <span>自检模型 (model_check)</span>
+            <input id="api-model-check" type="text" placeholder="留空复用 model_chat" />
+          </label>
+          <label class="field">
+            <span>输出上限 (max_output_tokens，0=默认4000)</span>
+            <input id="api-max-out" type="number" min="0" max="4000" value="0" />
+          </label>
+          <label class="field">
+            <span>健康探测地址 (probe_url，可选)</span>
+            <input id="api-probe-url" type="text" placeholder="留空使用 base_url" />
+          </label>
+        </div>
+
+        <label class="switch-inline">
+          <input type="checkbox" id="api-allow-prod" checked />
+          <span>允许用于正式聊天/概要 (allow_prod)</span>
+        </label>
+
+        <div class="sub-card">
+          <h4>顺手写入该端点的 API Key（可选，直接保存到 .env）</h4>
+          <input id="api-inline-secret" type="password" placeholder="留空表示不修改 .env 中已有的密钥" autocomplete="new-password" />
+        </div>
+
+        <div id="api-gemini-section" class="sub-card hidden">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+            <h4 style="margin:0">Gemini 原生专属选项（gemini-native）</h4>
+            <div class="btn-row">
+              <button type="button" class="btn btn-outline btn-sm" id="btn-gemini-safety-none">安全全设为不拦截</button>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-gemini-safety-reset">安全恢复默认</button>
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <label class="field">
+              <span>Media resolution（媒体分辨率）</span>
+              <select id="api-gem-media-res">
+                <option value="">默认（不传）</option>
+                <option value="MEDIA_RESOLUTION_LOW">低（MEDIA_RESOLUTION_LOW）</option>
+                <option value="MEDIA_RESOLUTION_MEDIUM">中（MEDIA_RESOLUTION_MEDIUM）</option>
+                <option value="MEDIA_RESOLUTION_HIGH">高（MEDIA_RESOLUTION_HIGH）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Thinking budget（思考预算，留空=默认，-1=动态，0=关闭）</span>
+              <input id="api-gem-thinking-budget" type="number" min="-1" placeholder="留空 / -1 / 0 / 如 1024" />
+            </label>
+            <label class="field span-2">
+              <span>Stop sequences（停止词，逗号分隔，最多 5 条）</span>
+              <input id="api-gem-stop-seq" type="text" placeholder="留空不传，例如 END, ###" />
+            </label>
+          </div>
+          <div style="margin-top:10px">
+            <div class="small muted" style="margin-bottom:6px;font-weight:600">Safety settings（安全过滤阈值）</div>
+            <div class="form-grid-2">
+              <label class="field">
+                <span>Harassment（骚扰）</span>
+                <select data-gem-safety="HARM_CATEGORY_HARASSMENT"></select>
+              </label>
+              <label class="field">
+                <span>Hate speech（仇恨言论）</span>
+                <select data-gem-safety="HARM_CATEGORY_HATE_SPEECH"></select>
+              </label>
+              <label class="field">
+                <span>Sexually explicit（色情内容）</span>
+                <select data-gem-safety="HARM_CATEGORY_SEXUALLY_EXPLICIT"></select>
+              </label>
+              <label class="field">
+                <span>Dangerous content（危险内容）</span>
+                <select data-gem-safety="HARM_CATEGORY_DANGEROUS_CONTENT"></select>
+              </label>
+              <label class="field">
+                <span>Civic integrity（公民诚信）</span>
+                <select data-gem-safety="HARM_CATEGORY_CIVIC_INTEGRITY"></select>
+              </label>
+              <div style="display:flex;align-items:flex-end;padding-bottom:6px">
+                <label class="switch-inline">
+                  <input type="checkbox" id="api-gem-include-thoughts" />
+                  <span>请求返回思考摘要（仍剥离不发 QQ）</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <details class="sub-card">
+          <summary class="details-summary">高级兼容选项（extra_headers / compat）</summary>
+          <div class="form-grid-2" style="margin-top:12px">
+            <label class="field">
+              <span>max_tokens_field</span>
+              <select id="api-compat-maxfield">
+                <option value="">按方言默认</option>
+                <option value="max_tokens">max_tokens</option>
+                <option value="max_completion_tokens">max_completion_tokens</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>system_role</span>
+              <select id="api-compat-sysrole">
+                <option value="">按方言默认</option>
+                <option value="system">system</option>
+                <option value="developer">developer</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>reasoning_effort</span>
+              <select id="api-compat-effort">
+                <option value="">不传</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </label>
+            <div class="stack-sm" style="justify-content:center">
+              <label class="switch-inline"><input type="checkbox" id="api-compat-stream-usage" checked /><span>stream_include_usage</span></label>
+              <label class="switch-inline"><input type="checkbox" id="api-compat-strip-reason" checked /><span>strip_reasoning_content</span></label>
+            </div>
+            <label class="field span-2">
+              <span>extra_headers（JSON 对象，例如 {"X-Title":"qq-bridge"}）</span>
+              <textarea id="api-extra-headers" class="code-editor" rows="2" placeholder="{}"></textarea>
+            </label>
+            <label class="field span-2">
+              <span>compat.extra_body（JSON 对象，禁止 model/messages/tools/stream/max_tokens/n）</span>
+              <textarea id="api-extra-body" class="code-editor" rows="2" placeholder="{}"></textarea>
+            </label>
+          </div>
+        </details>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="api-modal-cancel">取消</button>
+        <button class="btn btn-primary" id="api-modal-save">应用并保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 新建关系文档弹窗 -->
+  <div id="doc-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>新建关系笔记</h3>
+        <button class="icon-btn" id="doc-modal-close">✕</button>
+      </div>
+      <div class="modal-body stack">
+        <label class="field">
+          <span>类型</span>
+          <select id="new-doc-cat">
+            <option value="people">人物关系（relations/people/&lt;QQ号&gt;.md）</option>
+            <option value="groups">群聊关系（relations/groups/&lt;群号&gt;.md）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>QQ 号或群号（自动补 .md）</span>
+          <input id="new-doc-name" type="text" placeholder="例如 123456789" />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="doc-modal-cancel">取消</button>
+        <button class="btn btn-primary" id="doc-modal-create">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

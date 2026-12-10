@@ -124,3 +124,37 @@ services:
     restart: unless-stopped
     stop_grace_period: 60s   # 停止时等唤醒、发送收尾（最多 40 秒）再关通道（03 §9.1、06 §8）
     logging: *logging
+
+  # 独立 Web 设置端：复用 bridge 同镜像，仅用管理令牌鉴权，支持局域网访问。
+  # bridge 仍保持 config.toml/.env/identity/relations 只读挂载；仅 webui 挂载 runtime/bridge 可写并通过 ctl.sock 通信。
+  webui:
+    image: claude-bridge:local
+    command:
+      - "webui"
+      - "-listen"
+      - "0.0.0.0:${WEBUI_PORT:-18080}"
+      - "-root"
+      - "/srv/bridge"
+      - "-token-file"
+      - "/srv/webui/admin.token"
+    environment:
+      TZ: Asia/Shanghai
+      WEBUI_TOKEN: "${WEBUI_TOKEN:-}"
+      HTTPS_PROXY: http://host.docker.internal:${PROXY_PORT:?}
+      HTTP_PROXY: http://host.docker.internal:${PROXY_PORT:?}
+      NO_PROXY: 127.0.0.1,localhost,llbot,pmhq,napcat,websearch,embedding,voice,host.docker.internal
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    ports:
+      - "${WEBUI_BIND:-0.0.0.0}:${WEBUI_PORT:-18080}:${WEBUI_PORT:-18080}"
+    volumes:
+      - ./runtime/bridge:/srv/bridge
+      - ./runtime/webui:/srv/webui
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/bridge", "webui", "-health", "-listen", "127.0.0.1:${WEBUI_PORT:-18080}"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+    logging: *logging

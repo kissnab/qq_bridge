@@ -106,13 +106,13 @@ command -v docker >/dev/null || die "找不到 docker：请安装 Docker 或在 
 echo "通过"
 
 say "2. 目录"
-mkdir -p "$B/data" "$B/mind" "$B/identity" "$B/relations/people" "$B/relations/groups"
+mkdir -p "$B/data" "$B/mind" "$B/identity" "$B/relations/people" "$B/relations/groups" "$R/webui"
 if [ "$BACKEND" = "llbot" ]; then
   mkdir -p "$L/qq" "$L/data"
 else
   mkdir -p "$N/config" "$N/qq"
 fi
-chmod 700 "$B/data"
+chmod 700 "$B/data" "$R/webui"
 echo "通过"
 
 say "3. 配置"

@@ -18,6 +18,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/channel/onebot"
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/ops"
+	"github.com/kissnab/claude_bridge/internal/webui"
 )
 
 func usage() {
@@ -25,7 +26,8 @@ func usage() {
   bridge run    [-config config.toml] [-env .env]   运行
   bridge ctl    [-config config.toml] <命令> [参数]  把命令交给运行中的 bridge（12 §2.3）
   bridge doctor [-config config.toml] [-env .env]   自检（12 §5）
-  bridge health [-config config.toml]               容器健康检查：状态文件 2 分钟内更新过（12 §4.1）`)
+  bridge health [-config config.toml]               容器健康检查：状态文件 2 分钟内更新过（12 §4.1）
+  bridge webui  [-listen 0.0.0.0:18080] [-root /srv/bridge] [-token-file /srv/webui/admin.token]  独立 Web 设置端`)
 	os.Exit(2)
 }
 
@@ -34,6 +36,13 @@ func main() {
 		usage()
 	}
 	sub, args := os.Args[1], os.Args[2:]
+	if sub == "webui" {
+		if err := runWebUI(args); err != nil {
+			fmt.Fprintln(os.Stderr, "错误：", err)
+			os.Exit(1)
+		}
+		return
+	}
 	fs := flag.NewFlagSet(sub, flag.ExitOnError)
 	cfgPath := fs.String("config", "config.toml", "配置文件")
 	envPath := fs.String("env", ".env", "凭证文件")
@@ -118,17 +127,42 @@ func run(cfgPath, envPath string) error {
 		return err
 	}
 	defer lock.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	ctx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
 	a, err := app.Build(ctx, cfg, sec, log)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
+	a.Ops.RegisterRestart(cancelRun)
 	log.Info("bridge 已启动", "version", ops.Version)
 	a.Run(ctx) // 返回时收尾已经完成（或超过时限，由启动恢复处理）
 	log.Info("已停止")
 	return nil
+}
+
+func runWebUI(args []string) error {
+	fs := flag.NewFlagSet("webui", flag.ExitOnError)
+	listen := fs.String("listen", "0.0.0.0:18080", "HTTP 监听地址")
+	root := fs.String("root", "/srv/bridge", "bridge 运行目录（包含 config.toml/.env/identity/relations/data）")
+	tokenFile := fs.String("token-file", "/srv/webui/admin.token", "管理令牌文件路径（不存在时自动生成 0600）")
+	checkHealth := fs.Bool("health", false, "执行一次本机健康检查并退出")
+	_ = fs.Parse(args)
+	if *checkHealth {
+		return webui.HealthCheck(*listen)
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(log)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return webui.Run(ctx, webui.Options{
+		Listen:    *listen,
+		RootDir:   *root,
+		TokenFile: *tokenFile,
+		Log:       log,
+	})
 }
 
 func ctl(cfgPath string, args []string) error {
