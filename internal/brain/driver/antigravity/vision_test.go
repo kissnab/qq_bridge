@@ -100,6 +100,8 @@ func TestIsAllowedOffloadMediaPath(t *testing.T) {
 	}{
 		{"/srv/data/agy/auth_home/.gemini/antigravity-cli/brain/conv-123/.system_generated/steps/2/media_0.jpg", true},
 		{"/srv/data/agy/auth_home/.gemini/antigravity-cli/brain/conv-123/.system_generated/steps/12/media_1.PNG", true},
+		{"/srv/data/agy/auth_home/.gemini/antigravity-cli/mcp/bridge/view_image.json", true},
+		{"/srv/data/agy/auth_home/.gemini/antigravity-cli/mcp/other/secret.json", false},
 		{"/etc/hostname", false},
 		{"/srv/config.toml", false},
 		{"/srv/data/agy/auth_home/.gemini/antigravity-cli/brain/conv-123/.system_generated/logs/transcript.jsonl", false},

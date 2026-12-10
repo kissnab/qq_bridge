@@ -817,8 +817,9 @@ func sensitiveReadDenyRules(authHome string) []string {
 	return rules
 }
 
-// isAllowedOffloadMediaPath 严格校验 agy 读文件目标是否仅限于 MCP 卸载的临时图片文件：
-// <authHome>/.gemini/antigravity-cli/brain/<conv_id>/.system_generated/steps/<digits>/media_<name>.<img_ext>
+// isAllowedOffloadMediaPath 严格校验 agy 读文件目标是否仅限于：
+// 1. MCP 卸载的临时图片文件：<authHome>/.gemini/antigravity-cli/brain/<conv_id>/.system_generated/steps/<digits>/media_<name>.<img_ext>
+// 2. agy 自动生成的 bridge MCP 工具 schema：<authHome>/.gemini/antigravity-cli/mcp/bridge/<tool>.json
 func isAllowedOffloadMediaPath(authHome, target string) bool {
 	if target == "" || !filepath.IsAbs(target) {
 		return false
@@ -833,7 +834,16 @@ func isAllowedOffloadMediaPath(authHome, target string) bool {
 	if home == "" {
 		return false
 	}
-	brainRoot := filepath.Join(filepath.Clean(home), ".gemini", "antigravity-cli", "brain") + string(filepath.Separator)
+	cliRoot := filepath.Join(filepath.Clean(home), ".gemini", "antigravity-cli")
+
+	// 允许读取 agy 自身生成的 bridge MCP 工具 schema（如 view_image.json / history_search.json）
+	mcpBridgeRoot := filepath.Join(cliRoot, "mcp", "bridge") + string(filepath.Separator)
+	if strings.HasPrefix(target, mcpBridgeRoot) {
+		file := strings.TrimPrefix(target, mcpBridgeRoot)
+		return file != "" && !strings.Contains(file, string(filepath.Separator)) && strings.HasSuffix(strings.ToLower(file), ".json")
+	}
+
+	brainRoot := filepath.Join(cliRoot, "brain") + string(filepath.Separator)
 	if !strings.HasPrefix(target, brainRoot) {
 		return false
 	}
