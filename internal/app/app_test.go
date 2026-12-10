@@ -242,3 +242,46 @@ func TestAuthFailedAlert(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// LLBot 掉 QQ 后 OneBot WS 仍连通，但心跳 status.online=false：
+// bridge 应立刻切换为 account_offline、打开 channel_account_offline 告警、在 /status 显示原因，恢复后自动解除告警。
+func TestAccountOfflineHeartbeatAlertLifecycle(t *testing.T) {
+	e := start(t)
+
+	// 推送 QQ 离线心跳
+	e.fake.PushOnly(e.fake.Heartbeat(false, 30*time.Second))
+	e.wait(func() bool {
+		st, _, _, _ := e.a.DB.ChannelState(e.ctx)
+		if st != "account_offline" {
+			return false
+		}
+		as, _ := e.a.DB.OpenAlerts(e.ctx)
+		for _, a := range as {
+			if a.Type == "channel_account_offline" {
+				return true
+			}
+		}
+		return false
+	})
+
+	resp, err := ops.CallCtl(e.a.Paths.Sock, []string{"status"}, 2*time.Second)
+	if err != nil || !strings.Contains(resp.Text, "通道：account_offline") || !strings.Contains(resp.Text, "status.online=false") {
+		t.Fatalf("expected account_offline with reason in /status, got resp=%+v err=%v", resp, err)
+	}
+
+	// 推送 QQ 恢复在线心跳：状态回到 online 且告警自动解除
+	e.fake.PushOnly(e.fake.Heartbeat(true, 30*time.Second))
+	e.wait(func() bool {
+		st, _, _, _ := e.a.DB.ChannelState(e.ctx)
+		if st != "online" {
+			return false
+		}
+		as, _ := e.a.DB.OpenAlerts(e.ctx)
+		for _, a := range as {
+			if a.Type == "channel_account_offline" {
+				return false
+			}
+		}
+		return true
+	})
+}

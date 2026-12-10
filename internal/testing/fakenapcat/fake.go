@@ -43,6 +43,7 @@ type Fake struct {
 	forwards    map[string][]map[string]any
 	connCount   atomic.Int64
 	nextMsgID   atomic.Int64
+	online      atomic.Bool
 	EchoFirst   bool // 发送时先推回声再返回响应（E12：41/41 回声先到）
 	NoEcho      bool // 不推回声
 	sendHandler Handler
@@ -53,6 +54,7 @@ func New(token string, selfID int64) *Fake {
 	f := &Fake{Token: token, SelfID: selfID, conns: map[*websocket.Conn]context.CancelFunc{}, handlers: map[string]Handler{},
 		history: map[string][]map[string]any{}, forwards: map[string][]map[string]any{}, EchoFirst: true}
 	f.nextMsgID.Store(1_000_000)
+	f.online.Store(true)
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	return f
 }
@@ -169,6 +171,24 @@ func (f *Fake) DropAll() {
 	f.mu.Unlock()
 }
 
+// SetOnline 设置假后端的 QQ 账号在线态（供 get_status 返回）。
+func (f *Fake) SetOnline(v bool) { f.online.Store(v) }
+
+// Heartbeat 构造一条 OneBot 11 心跳 meta_event。
+func (f *Fake) Heartbeat(online bool, interval time.Duration) map[string]any {
+	return map[string]any{
+		"post_type":       "meta_event",
+		"meta_event_type": "heartbeat",
+		"time":            time.Now().Unix(),
+		"self_id":         f.SelfID,
+		"interval":        interval.Milliseconds(),
+		"status": map[string]any{
+			"online": online,
+			"good":   true,
+		},
+	}
+}
+
 // NextMessageID 分配一个平台消息 ID。
 func (f *Fake) NextMessageID() int64 { return f.nextMsgID.Add(1) }
 
@@ -269,6 +289,8 @@ func (f *Fake) builtin(action string, params map[string]any) (any, int) {
 	switch action {
 	case "get_login_info":
 		return map[string]any{"user_id": f.SelfID, "nickname": "c小姐"}, 0
+	case "get_status":
+		return map[string]any{"online": f.online.Load(), "good": true}, 0
 	case "send_private_msg", "send_group_msg", "send_private_forward_msg", "send_group_forward_msg":
 		return map[string]any{"message_id": f.NextMessageID()}, 0
 	case "get_group_msg_history", "get_friend_msg_history":

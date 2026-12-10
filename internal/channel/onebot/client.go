@@ -48,9 +48,10 @@ type Options struct {
 	ReconnectMin        time.Duration
 	ReconnectMax        time.Duration
 	ReconnectMaxOffline time.Duration
-	FrameLimit          int // 超过这个大小的帧不解析（01 §4 第 1 步）
+	FrameLimit          int           // 超过这个大小的帧不解析（01 §4 第 1 步）
 	PreauthBuffer       int
 	LateResponseKeep    time.Duration // 超时后还等多久的晚到响应
+	StatusCheckInterval time.Duration // 定时调用 get_status 核实真实 QQ 在线态的间隔；0 默认 30s，<0 关闭
 }
 
 // Hooks 是通道向外报告的回调。都在通道自己的 goroutine 中调用，不能阻塞太久。
@@ -92,6 +93,9 @@ func New(opt Options, hooks Hooks, log *slog.Logger) *Client {
 	}
 	if opt.LateResponseKeep == 0 {
 		opt.LateResponseKeep = 5 * time.Minute
+	}
+	if opt.StatusCheckInterval == 0 {
+		opt.StatusCheckInterval = 30 * time.Second
 	}
 	if log == nil {
 		log = slog.Default()
@@ -170,7 +174,12 @@ func (c *Client) session(ctx context.Context) (wasOnline bool, end State, reason
 	conn.SetReadLimit(limit)
 
 	sctx, scancel := context.WithCancel(ctx)
-	defer scancel()
+	var accountStateMu sync.Mutex
+	defer func() {
+		accountStateMu.Lock()
+		scancel()
+		accountStateMu.Unlock()
+	}()
 	c.mu.Lock()
 	c.conn = conn
 	c.mu.Unlock()
@@ -189,14 +198,15 @@ func (c *Client) session(ctx context.Context) (wasOnline bool, end State, reason
 	}()
 
 	var (
-		authed       atomic.Bool
-		authRejected atomic.Bool
-		offline      atomic.Bool
-		lastFrame    atomic.Int64
-		heartbeat    atomic.Int64
-		buf          []Event
-		bufDropped   int
-		bufMu        sync.Mutex
+		authed         atomic.Bool
+		authRejected   atomic.Bool
+		offline        atomic.Bool
+		probeInFlight  atomic.Bool
+		lastFrame      atomic.Int64
+		heartbeat      atomic.Int64
+		buf            []Event
+		bufDropped     int
+		bufMu          sync.Mutex
 	)
 	lastFrame.Store(time.Now().UnixMilli())
 	heartbeat.Store(int64(c.opt.DefaultHeartbeat / time.Millisecond))
@@ -204,6 +214,41 @@ func (c *Client) session(ctx context.Context) (wasOnline bool, end State, reason
 	// 认证完成前连接断开时，立即结束认证请求，不等超时
 	actx, acancel := context.WithTimeout(sctx, c.opt.AuthTimeout)
 	defer acancel()
+
+	// setAccountOnline 串行处理真实 QQ 在线态变化（来自心跳 status.online、get_status 巡检或 bot_offline）。
+	setAccountOnline := func(isOnline bool, reason string) {
+		accountStateMu.Lock()
+		defer accountStateMu.Unlock()
+		if sctx.Err() != nil {
+			return
+		}
+		if !authed.Load() {
+			if !isOnline {
+				offline.Store(true)
+			}
+			return
+		}
+		if !isOnline {
+			if offline.CompareAndSwap(false, true) {
+				c.setState(StateAccountOffline, reason)
+			}
+			return
+		}
+		if offline.CompareAndSwap(true, false) {
+			c.setState(StateOnline, "")
+			if c.hooks.OnOnline != nil {
+				go c.hooks.OnOnline(sctx)
+			}
+		}
+	}
+
+	dropPreauth := func() int {
+		bufMu.Lock()
+		dropped := len(buf) + bufDropped
+		buf = nil
+		bufMu.Unlock()
+		return dropped
+	}
 
 	go func() {
 		for {
@@ -249,17 +294,30 @@ func (c *Client) session(ctx context.Context) (wasOnline bool, end State, reason
 				continue
 			}
 			if e.IsMeta() {
-				if e.MetaType == "heartbeat" && e.Interval > 0 {
-					heartbeat.Store(e.Interval)
+				if e.MetaType == "heartbeat" {
+					if e.Interval > 0 {
+						heartbeat.Store(e.Interval)
+					}
+					if e.Status != nil && e.Status.Online != nil {
+						if !*e.Status.Online {
+							setAccountOnline(false, "心跳报告 QQ 账号离线（status.online=false）")
+						} else {
+							setAccountOnline(true, "")
+						}
+					}
 				}
 				continue
 			}
 			if e.IsBotOffline() {
-				offline.Store(true)
+				accountStateMu.Lock()
+				already := offline.Swap(true)
 				if c.hooks.OnBotOffline != nil {
 					c.hooks.OnBotOffline(e)
 				}
-				c.setState(StateAccountOffline, "bot_offline")
+				if !already && sctx.Err() == nil {
+					c.setState(StateAccountOffline, "bot_offline")
+				}
+				accountStateMu.Unlock()
 				continue
 			}
 			if !authed.Load() {
@@ -297,19 +355,61 @@ func (c *Client) session(ctx context.Context) (wasOnline bool, end State, reason
 	}
 	_ = json.Unmarshal(resp.Data, &info)
 	uid, _ := info.UserID.Int64()
-	if !resp.OK() || uid != c.opt.SelfQQ {
-		bufMu.Lock()
-		dropped := len(buf) + bufDropped
-		buf = nil
-		bufMu.Unlock()
+	if !resp.OK() {
+		dropped := dropPreauth()
+		msg := resp.Wording
+		if msg == "" {
+			msg = resp.Message
+		}
+		return false, StateAccountOffline, fmt.Sprintf("QQ 账号未就绪（get_login_info retcode=%d %s）；丢弃认证前的 %d 条事件", resp.Retcode, msg, dropped)
+	}
+	if uid == 0 {
+		dropped := dropPreauth()
+		return false, StateAccountOffline, fmt.Sprintf("QQ 账号未登录（user_id=0）；丢弃认证前的 %d 条事件", dropped)
+	}
+	if uid != c.opt.SelfQQ {
+		dropped := dropPreauth()
 		return false, StateWrongAccount, fmt.Sprintf("登录的账号与配置不同；丢弃认证前的 %d 条事件", dropped)
 	}
-	// 认证通过：按顺序交出缓冲中的事件
+
+	// 连接后核实真实 QQ 在线态（LLBot 掉 QQ 后 OneBot WS 仍保持连通，需要查 get_status）
+	statusSupported := false
+	stCtx, stCancel := context.WithTimeout(sctx, c.opt.AuthTimeout)
+	stResp, stErr := c.call(stCtx, "get_status", nil, nil)
+	stCancel()
+	if stErr != nil {
+		if ctx.Err() != nil {
+			return false, StateDisconnected, "stopped"
+		}
+		if errors.Is(stErr, ErrDisconnected) {
+			return false, StateDisconnected, "状态检查之前连接断开"
+		}
+		statusSupported = true
+		c.log.Warn("连接后 get_status 检查超时或出错，将在后续巡检重试", "err", stErr)
+	} else if stResp.OK() {
+		var st HeartbeatStatus
+		if json.Unmarshal(stResp.Data, &st) == nil && st.Online != nil {
+			statusSupported = true
+			if !*st.Online {
+				dropped := dropPreauth()
+				return false, StateAccountOffline, fmt.Sprintf("QQ 账号离线（get_status online=false）；丢弃认证前的 %d 条事件", dropped)
+			}
+		}
+	}
+	// 认证通过：在 accountStateMu 保护下原子检查离线态、开放事件并置 online，避免与心跳/巡检竞态覆盖状态
+	accountStateMu.Lock()
+	if offline.Load() {
+		accountStateMu.Unlock()
+		dropped := dropPreauth()
+		return false, StateAccountOffline, fmt.Sprintf("认证前检测到 QQ 账号离线；丢弃认证前的 %d 条事件", dropped)
+	}
 	bufMu.Lock()
 	pre := buf
 	buf = nil
 	authed.Store(true)
 	bufMu.Unlock()
+	c.setState(StateOnline, "")
+	accountStateMu.Unlock()
 	for _, e := range pre {
 		select {
 		case c.events <- e:
@@ -317,13 +417,19 @@ func (c *Client) session(ctx context.Context) (wasOnline bool, end State, reason
 			return true, StateDisconnected, "stopped"
 		}
 	}
-	c.setState(StateOnline, "")
 	if c.hooks.OnOnline != nil {
 		go c.hooks.OnOnline(sctx)
 	}
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	var statusTick *time.Ticker
+	var statusCh <-chan time.Time
+	if statusSupported && c.opt.StatusCheckInterval > 0 {
+		statusTick = time.NewTicker(c.opt.StatusCheckInterval)
+		defer statusTick.Stop()
+		statusCh = statusTick.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -333,6 +439,27 @@ func (c *Client) session(ctx context.Context) (wasOnline bool, end State, reason
 				return true, StateAccountOffline, "账号离线后断开"
 			}
 			return true, StateDisconnected, "read: " + err.Error()
+		case <-statusCh:
+			if probeInFlight.CompareAndSwap(false, true) {
+				go func() {
+					defer probeInFlight.Store(false)
+					pctx, pcancel := context.WithTimeout(sctx, c.opt.ActionTimeout)
+					defer pcancel()
+					r, err := c.call(pctx, "get_status", nil, nil)
+					if err != nil || !r.OK() {
+						return
+					}
+					var st HeartbeatStatus
+					if json.Unmarshal(r.Data, &st) != nil || st.Online == nil {
+						return
+					}
+					if !*st.Online {
+						setAccountOnline(false, "状态巡检报告 QQ 账号离线（get_status online=false）")
+					} else {
+						setAccountOnline(true, "")
+					}
+				}()
+			}
 		case <-tick.C:
 			hb := time.Duration(heartbeat.Load()) * time.Millisecond
 			if time.Since(time.UnixMilli(lastFrame.Load())) > hb*time.Duration(c.opt.HeartbeatMisses) {

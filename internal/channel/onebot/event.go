@@ -20,26 +20,33 @@ type Sender struct {
 	Card     string `json:"card"`
 }
 
+// HeartbeatStatus 是 OneBot 11 心跳事件与 get_status 返回的账号在线状态。
+type HeartbeatStatus struct {
+	Online *bool `json:"online,omitempty"`
+	Good   *bool `json:"good,omitempty"`
+}
+
 // Event 是解码后的事件。字段名按 NapCat 4.18.42 的实测（V0-结果 E08）。
 type Event struct {
-	PostType    string       `json:"post_type"`
-	MessageType string       `json:"message_type"`
-	SubType     string       `json:"sub_type"`
-	NoticeType  string       `json:"notice_type"`
-	RequestType string       `json:"request_type"`
-	MetaType    string       `json:"meta_event_type"`
-	Time        int64        `json:"time"`
-	SelfID      int64        `json:"self_id"`
-	UserID      int64        `json:"user_id"`
-	GroupID     int64        `json:"group_id"`
-	GroupName   string       `json:"group_name"`
-	TargetID    int64        `json:"target_id"`
-	OperatorID  int64        `json:"operator_id"`
-	MessageID   json.Number  `json:"message_id"`
-	Sender      Sender       `json:"sender"`
-	Message     []RawSegment `json:"message"`
-	Interval    int64        `json:"interval"` // 心跳间隔，毫秒
-	Tag         string       `json:"tag"`
+	PostType    string           `json:"post_type"`
+	MessageType string           `json:"message_type"`
+	SubType     string           `json:"sub_type"`
+	NoticeType  string           `json:"notice_type"`
+	RequestType string           `json:"request_type"`
+	MetaType    string           `json:"meta_event_type"`
+	Time        int64            `json:"time"`
+	SelfID      int64            `json:"self_id"`
+	UserID      int64            `json:"user_id"`
+	GroupID     int64            `json:"group_id"`
+	GroupName   string           `json:"group_name"`
+	TargetID    int64            `json:"target_id"`
+	OperatorID  int64            `json:"operator_id"`
+	MessageID   json.Number      `json:"message_id"`
+	Sender      Sender           `json:"sender"`
+	Message     []RawSegment     `json:"message"`
+	Interval    int64            `json:"interval"` // 心跳间隔，毫秒
+	Status      *HeartbeatStatus `json:"status,omitempty"`
+	Tag         string           `json:"tag"`
 
 	Raw  json.RawMessage `json:"-"` // 原样的事件
 	Size int             `json:"-"` // 帧大小

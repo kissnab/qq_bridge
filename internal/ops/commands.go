@@ -83,17 +83,25 @@ type Ops struct {
 	bg        sync.WaitGroup
 }
 
+// StartWork 同步登记工作层上下文并返回阻塞到收尾完成的函数，供 App.Run 在启动通道前调用以消除启动竞态。
+func (o *Ops) StartWork(ctx context.Context) func() {
+	o.bgMu.Lock()
+	o.bgCtx = ctx
+	o.bgStopped = false
+	o.bgMu.Unlock()
+	return func() {
+		<-ctx.Done()
+		o.bgMu.Lock()
+		o.bgStopped = true // 在同一把锁下：之后不会再有 bg.Add，Wait 是安全的
+		o.bgMu.Unlock()
+		o.bg.Wait()
+	}
+}
+
 // RunWork 运行到 ctx 取消：期间接受后台维护工作，取消后不再接受新的，等已经开始的结束再返回。
 // App 把它放在工作层，所以 App.Run 返回之前这些工作都已收尾。
 func (o *Ops) RunWork(ctx context.Context) {
-	o.bgMu.Lock()
-	o.bgCtx = ctx
-	o.bgMu.Unlock()
-	<-ctx.Done()
-	o.bgMu.Lock()
-	o.bgStopped = true // 在同一把锁下：之后不会再有 bg.Add，Wait 是安全的
-	o.bgMu.Unlock()
-	o.bg.Wait()
+	o.StartWork(ctx)()
 }
 
 // beginWork 占一个后台工作的位置。停止中或还没运行时返回 ok=false。done 必须调用一次。
@@ -281,7 +289,11 @@ func (o *Ops) help(_ context.Context, r Request) (string, error) {
 func (o *Ops) statusCmd(ctx context.Context, _ Request) (string, error) {
 	s := o.status.Snapshot(ctx)
 	var b strings.Builder
-	fmt.Fprintf(&b, "通道：%s（自 %s）\n", s.Channel.State, fmtTime(s.Channel.Since))
+	if s.Channel.State != "online" && s.Channel.Reason != "" {
+		fmt.Fprintf(&b, "通道：%s（自 %s，%s）\n", s.Channel.State, fmtTime(s.Channel.Since), s.Channel.Reason)
+	} else {
+		fmt.Fprintf(&b, "通道：%s（自 %s）\n", s.Channel.State, fmtTime(s.Channel.Since))
+	}
 	if s.Brain.Provider != "" {
 		fmt.Fprintf(&b, "大脑：%s（gen=%d，状态=%s，模型=%s）\n", s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat)
 	}

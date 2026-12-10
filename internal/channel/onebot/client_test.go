@@ -3,6 +3,7 @@ package onebot
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -147,4 +148,95 @@ func TestActionTimeoutAndLate(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("no late response")
 	}
+}
+
+func TestHeartbeatOfflineAndRecovery(t *testing.T) {
+	f := fakenapcat.New("tok", selfQQ)
+	defer f.Close()
+	o := opts(f.URL(), "tok")
+	o.DefaultHeartbeat = 5 * time.Second
+	o.StatusCheckInterval = -1 // 仅测心跳状态上报
+	var onlineCount atomic.Int32
+	c := New(o, Hooks{OnOnline: func(context.Context) { onlineCount.Add(1) }}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	waitFor(t, func() bool { return c.State() == StateOnline && onlineCount.Load() == 1 })
+
+	// LLBot 掉 QQ 后推送 status.online=false 心跳
+	f.PushOnly(f.Heartbeat(false, 5*time.Second))
+	waitFor(t, func() bool { return c.State() == StateAccountOffline })
+	if _, err := c.Do(ctx, "send_group_msg", nil); err != ErrChannelDown {
+		t.Fatalf("offline Do err=%v, want ErrChannelDown", err)
+	}
+
+	// QQ 恢复在线后推送 status.online=true 心跳：应回到 online 并再次触发 OnOnline 补齐
+	f.PushOnly(f.Heartbeat(true, 5*time.Second))
+	waitFor(t, func() bool { return c.State() == StateOnline && onlineCount.Load() == 2 })
+}
+
+func TestStatusPollOfflineAndRecovery(t *testing.T) {
+	f := fakenapcat.New("tok", selfQQ)
+	defer f.Close()
+	o := opts(f.URL(), "tok")
+	o.DefaultHeartbeat = 5 * time.Second
+	o.StatusCheckInterval = 40 * time.Millisecond
+	var onlineCount atomic.Int32
+	c := New(o, Hooks{OnOnline: func(context.Context) { onlineCount.Add(1) }}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	waitFor(t, func() bool { return c.State() == StateOnline && onlineCount.Load() == 1 })
+
+	// 即使不推心跳，主动 get_status 巡检也应检出 QQ 离线与恢复
+	f.SetOnline(false)
+	waitFor(t, func() bool { return c.State() == StateAccountOffline })
+
+	f.SetOnline(true)
+	waitFor(t, func() bool { return c.State() == StateOnline && onlineCount.Load() == 2 })
+}
+
+func TestConnectWhileAccountOffline(t *testing.T) {
+	f := fakenapcat.New("tok", selfQQ)
+	defer f.Close()
+	f.SetOnline(false)
+	st := &states{}
+	c := New(opts(f.URL(), "tok"), Hooks{OnState: st.add}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	waitFor(t, func() bool { return st.has(StateAccountOffline) })
+	if st.has(StateOnline) {
+		t.Fatal("must not enter StateOnline when get_status reports online=false")
+	}
+}
+
+func TestConnectWhileNotLoggedInZeroUID(t *testing.T) {
+	f := fakenapcat.New("tok", 0)
+	defer f.Close()
+	st := &states{}
+	c := New(opts(f.URL(), "tok"), Hooks{OnState: st.add}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	waitFor(t, func() bool { return st.has(StateAccountOffline) })
+	if st.has(StateWrongAccount) {
+		t.Fatal("user_id=0 must report account_offline instead of wrong_account")
+	}
+}
+
+func TestGetStatusUnsupportedFallback(t *testing.T) {
+	f := fakenapcat.New("tok", selfQQ)
+	defer f.Close()
+	f.Handle("get_status", func(map[string]any) (any, int, time.Duration, bool) {
+		return nil, 1404, 0, false
+	})
+	o := opts(f.URL(), "tok")
+	o.DefaultHeartbeat = 5 * time.Second
+	o.StatusCheckInterval = 30 * time.Millisecond
+	c := New(o, Hooks{}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	waitFor(t, func() bool { return c.State() == StateOnline })
 }

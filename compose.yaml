@@ -38,6 +38,14 @@ services:
       PMHQ_HOST: pmhq
       PMHQ_PORT: "13000"
       PMHQ_AUTH_TOKEN: "${PMHQ_AUTH_TOKEN:-}"
+      # 签名线路默认 cf（实测 china 线路 llbot-api-auth.wumiao.wang 证书不可信，待上游修复后可在 runtime/compose.env 覆盖为 china）
+      NTQQ_SIGN_CDN: "${LLBOT_SIGN_CDN:-cf}"
+      # LLBot 不走容器代理环境变量（与 napcat 一致）；Windows 下若开启代理客户端，建议关闭 TUN 或放行 QQ 与签名域名直连
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      ALL_PROXY: ""
     ports:
       - 127.0.0.1:3080:3080             # LLBot WebUI，只绑定回环；OneBot 端口不发布
     volumes:
@@ -45,6 +53,12 @@ services:
       - ./runtime/llbot/qq:/root/.config/QQ
     depends_on:
       - pmhq
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3080/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     restart: unless-stopped
     logging: *logging
 

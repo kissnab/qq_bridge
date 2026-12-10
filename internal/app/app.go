@@ -474,6 +474,7 @@ func (a *App) Run(ctx context.Context) {
 		wg.Add(1)
 		go func() { defer wg.Done(); f() }()
 	}
+	waitOpsWork := a.Ops.StartWork(ctx)
 	// 收尾层
 	start(&tail, func() { a.Client.Run(late) })
 	start(&tail, func() {
@@ -505,7 +506,7 @@ func (a *App) Run(ctx context.Context) {
 	start(&work, func() { a.Sched.Run(ctx) })
 	start(&work, func() { a.Wake.BrainStates().RunRecovery(ctx, a.recoveryChecks()) })
 	start(&work, func() { a.Router.Rescan(ctx) })
-	start(&work, func() { a.Ops.RunWork(ctx) })
+	start(&work, waitOpsWork)
 	start(&work, func() { a.Media.Run(ctx) })
 	<-ctx.Done()
 	if !waitTimeout(&work, func() { a.Replay.Wait() }, stopWork) {

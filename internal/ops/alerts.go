@@ -40,8 +40,8 @@ func NewAlerter(db *store.DB, n Notifier, clock core.Clock, log *slog.Logger) *A
 var alertText = map[string]string{
 	"channel_auth_failed":     "OneBot 令牌错误。检查 .env 中的 ONEBOT_TOKEN 与 NapCat 配置是否一致",
 	"channel_wrong_account":   "NapCat 登录的不是她的账号。确认登录的 QQ 号后重新扫码",
-	"channel_account_offline": "QQ 账号离线（登录失效）。先等一段时间再扫码，掉线后立刻重试可能卡在登录之前",
-	"channel_down":            "与 NapCat 的连接已断开超过 5 分钟",
+	"channel_account_offline": "QQ 账号离线（登录失效或协议断连）。若使用 LLBot 且网络已恢复仍未上线，可先重启 llbot 容器尝试免扫码恢复；仍无效再等待片刻后重新扫码",
+	"channel_down":            "与 OneBot 后端（NapCat/LLBot）的连接已断开超过 5 分钟",
 	"chat_left":               "她被移出了一个群或被删除好友，会话已标为 left",
 	"request":                 "有新的好友申请或进群邀请。P1 请在手机上处理",
 	"brain_config_error":      "大脑配置错误，需要模型的唤醒都已暂停。修复后重启 bridge。如果原因是基础身份文件不存在，说明还没有放入确认过的身份",
