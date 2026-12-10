@@ -23,15 +23,21 @@ type initPayload struct {
 	Agent          string   `json:"agent,omitempty"`
 }
 
+type toolInfoPayload struct {
+	Name       string         `json:"name,omitempty"`
+	Parameters map[string]any `json:"parameters,omitempty"`
+}
+
 type stepPayload struct {
-	ConversationID  string      `json:"conversation_id,omitempty"`
-	StepIndex       int         `json:"step_index"`
-	State           string      `json:"state"`
-	StepType        string      `json:"step_type"`
-	ToolName        string      `json:"tool_name,omitempty"`
-	TextDelta       string      `json:"text_delta,omitempty"`
-	DurationSeconds float64     `json:"duration_seconds,omitempty"`
-	Usage           *usageBlock `json:"usage,omitempty"`
+	ConversationID  string           `json:"conversation_id,omitempty"`
+	StepIndex       int              `json:"step_index"`
+	State           string           `json:"state"`
+	StepType        string           `json:"step_type"`
+	ToolName        string           `json:"tool_name,omitempty"`
+	ToolInfo        *toolInfoPayload `json:"tool_info,omitempty"`
+	TextDelta       string           `json:"text_delta,omitempty"`
+	DurationSeconds float64          `json:"duration_seconds,omitempty"`
+	Usage           *usageBlock      `json:"usage,omitempty"`
 }
 
 type resultPayload struct {

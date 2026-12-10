@@ -226,13 +226,14 @@ func (d *Driver) spawnWorker(req brain.InvokeRequest, authHome string, promptHas
 		}
 	}()
 
-	if err := writeAgentFile(dir, req.SystemPrompt); err != nil {
+	tools := normalizeTools(req.AllowedTools)
+	allowVisionRead := req.Kind != "format_fix" && hasViewImageTool(tools)
+	if err := writeAgentFile(dir, req.SystemPrompt, allowVisionRead); err != nil {
 		return nil, fmt.Errorf("agent_file: %w", err)
 	}
 
-	tools := normalizeTools(req.AllowedTools)
 	settingsPath := filepath.Join(dir, "agy-settings.json")
-	if err := d.writeSettingsForTools(settingsPath, tools); err != nil {
+	if err := d.writeSettingsForTools(settingsPath, authHome, tools); err != nil {
 		return nil, fmt.Errorf("agy_settings: %w", err)
 	}
 
@@ -696,7 +697,9 @@ func PrepareIsolatedAuthHome(srcHome, dstHome string) error {
 	return nil
 }
 
-func writeAgentFile(workDir string, systemPrompt []byte) error {
+const agyOffloadVisionHint = "\n\n（看图补充：当你调用 view_image 后，如果工具返回了 `[Resource offloaded to file:///...]` 路径，请立刻调用 `view_file` 查看该路径以读取图片内容；严禁使用 `view_file` 读取其他任何本地文件。）\n"
+
+func writeAgentFile(workDir string, systemPrompt []byte, allowOffloadImageRead bool) error {
 	dir := filepath.Join(workDir, ".agents", "agents", agentName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -708,6 +711,9 @@ func writeAgentFile(workDir string, systemPrompt []byte) error {
 	buf.Write(systemPrompt)
 	if len(systemPrompt) > 0 && systemPrompt[len(systemPrompt)-1] != '\n' {
 		buf.WriteByte('\n')
+	}
+	if allowOffloadImageRead {
+		buf.WriteString(agyOffloadVisionHint)
 	}
 	return os.WriteFile(filepath.Join(dir, "agent.md"), buf.Bytes(), 0o600)
 }

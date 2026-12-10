@@ -171,7 +171,7 @@ func TestWriteSettingsPermissions(t *testing.T) {
 	drv := New(Config{Bin: "agy"})
 	defer drv.Close()
 	p := filepath.Join(t.TempDir(), "s.json")
-	if err := drv.writeSettings(p, brain.InvokeRequest{AllowedTools: []string{"history_search", "web_search"}}); err != nil {
+	if err := drv.writeSettings(p, "", brain.InvokeRequest{AllowedTools: []string{"history_search", "web_search"}}); err != nil {
 		t.Fatal(err)
 	}
 	var got map[string]any

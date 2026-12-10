@@ -436,7 +436,7 @@ func (d *Driver) invokePersistent(ctx context.Context, req brain.InvokeRequest, 
 				}
 				st.markActivity()
 				fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(ev.data))
-				d.handle(req, ev.data, st, sink, stopWith)
+				d.handle(req, authHome, ev.data, st, sink, stopWith)
 				if st.hasStop() || st.hasResult() {
 					break turnLoop
 				}
@@ -457,7 +457,7 @@ func (d *Driver) invokePersistent(ctx context.Context, req brain.InvokeRequest, 
 		for ev := range w.lines {
 			if ev.err == nil && len(ev.data) > 0 {
 				fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(ev.data))
-				d.handle(req, ev.data, st, sink, stopWith)
+				d.handle(req, authHome, ev.data, st, sink, stopWith)
 			}
 		}
 		<-w.done
@@ -500,12 +500,13 @@ func (d *Driver) invokeOneShot(ctx context.Context, req brain.InvokeRequest, sin
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return fail(brain.ErrConfig, "work_dir: "+err.Error())
 	}
-	if err := writeAgentFile(workDir, req.SystemPrompt); err != nil {
+	allowVisionRead := req.Kind != "format_fix" && hasViewImageTool(normalizeTools(req.AllowedTools))
+	if err := writeAgentFile(workDir, req.SystemPrompt, allowVisionRead); err != nil {
 		return fail(brain.ErrConfig, "agent_file: "+err.Error())
 	}
 
 	settingsPath := filepath.Join(req.AttemptDir, fmt.Sprintf("r%d.agy-settings.json", req.RunNo))
-	if err := d.writeSettings(settingsPath, req); err != nil {
+	if err := d.writeSettings(settingsPath, authHome, req); err != nil {
 		return fail(brain.ErrConfig, "agy_settings: "+err.Error())
 	}
 	defer os.Remove(settingsPath)
@@ -612,7 +613,7 @@ func (d *Driver) invokeOneShot(ctx context.Context, req brain.InvokeRequest, sin
 		if len(line) > 0 {
 			st.markActivity()
 			fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(line))
-			d.handle(req, line, st, sink, stopWith)
+			d.handle(req, authHome, line, st, sink, stopWith)
 		}
 		if errors.Is(rerr, errLineTooLong) {
 			stopWith("line_too_long", brain.ErrCrash)
@@ -714,22 +715,39 @@ func (d *Driver) finalizeResult(ctx context.Context, out *brain.InvokeResult, st
 	out.UsageKnown = false
 }
 
-func (d *Driver) writeSettings(path string, req brain.InvokeRequest) error {
+func hasViewImageTool(tools []string) bool {
+	for _, t := range tools {
+		if t == "view_image" || t == "mcp__bridge__view_image" {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Driver) writeSettings(path, authHome string, req brain.InvokeRequest) error {
 	var tools []string
 	if req.Kind != "format_fix" {
 		tools = normalizeTools(req.AllowedTools)
 	}
-	return d.writeSettingsForTools(path, tools)
+	return d.writeSettingsForTools(path, authHome, tools)
 }
 
-func (d *Driver) writeSettingsForTools(path string, tools []string) error {
+func (d *Driver) writeSettingsForTools(path, authHome string, tools []string) error {
 	deny := []string{
 		"command(*)",
-		"read_file(*)",
 		"write_file(*)",
 		"read_url(*)",
 		"execute_url(*)",
 		"download_url(*)",
+	}
+	// agy 1.5.25 会把 MCP view_image 返回的 ImageContent offload 到
+	// <authHome>/.gemini/antigravity-cli/brain/<conv>/.system_generated/steps/<n>/media_*.jpg，
+	// 仅在启用 view_image 时为该路径放行 read_file，同时用显式 deny 封死系统与业务敏感目录，
+	// 并在 handle() 中做实时路径白名单校验（双重防护）。纯文本模式仍维持全局 read_file(*) 禁令。
+	if hasViewImageTool(tools) {
+		deny = append(deny, sensitiveReadDenyRules(authHome)...)
+	} else {
+		deny = append(deny, "read_file(*)")
 	}
 	perms := map[string]any{"deny": deny}
 	if len(tools) > 0 {
@@ -759,6 +777,109 @@ func (d *Driver) writeSettingsForTools(path string, tools []string) error {
 		return err
 	}
 	return os.WriteFile(path, b, 0o600)
+}
+
+func sensitiveReadDenyRules(authHome string) []string {
+	dirs := []string{
+		"/etc", "/proc", "/sys", "/root", "/home", "/var", "/usr", "/opt", "/bin", "/sbin", "/lib", "/dev", "/boot", "/tmp",
+		"/srv/identity", "/srv/relations", "/srv/data/wakes", "/srv/data/media", "/srv/data/claude", "/srv/data/run", "/srv/data/ws",
+	}
+	files := []string{
+		"/srv/config.toml", "/srv/.env", "/srv/data/status.json",
+		"/srv/data/agent.db", "/srv/data/agent.db-wal", "/srv/data/agent.db-shm",
+	}
+	home := strings.TrimSpace(authHome)
+	if home == "" {
+		home = strings.TrimSpace(os.Getenv("HOME"))
+	}
+	if home != "" {
+		home = filepath.Clean(home)
+		dirs = append(dirs,
+			filepath.Join(home, ".config"),
+			filepath.Join(home, ".cache"),
+			filepath.Join(home, ".local"),
+			filepath.Join(home, ".gemini", "antigravity-cli", "conversations"),
+		)
+		files = append(files,
+			filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"),
+			filepath.Join(home, ".gemini", "antigravity-cli", "mcp_config.json"),
+			filepath.Join(home, ".gemini", "antigravity-cli", "oauth*"),
+			filepath.Join(home, ".gemini", "antigravity-cli", "credentials*"),
+		)
+	}
+	rules := make([]string, 0, len(dirs)*2+len(files))
+	for _, dir := range dirs {
+		rules = append(rules, "read_file("+dir+")", "read_file("+dir+"/*)")
+	}
+	for _, f := range files {
+		rules = append(rules, "read_file("+f+")")
+	}
+	return rules
+}
+
+// isAllowedOffloadMediaPath 严格校验 agy 读文件目标是否仅限于 MCP 卸载的临时图片文件：
+// <authHome>/.gemini/antigravity-cli/brain/<conv_id>/.system_generated/steps/<digits>/media_<name>.<img_ext>
+func isAllowedOffloadMediaPath(authHome, target string) bool {
+	if target == "" || !filepath.IsAbs(target) {
+		return false
+	}
+	if filepath.Clean(target) != target {
+		return false
+	}
+	home := strings.TrimSpace(authHome)
+	if home == "" {
+		home = strings.TrimSpace(os.Getenv("HOME"))
+	}
+	if home == "" {
+		return false
+	}
+	brainRoot := filepath.Join(filepath.Clean(home), ".gemini", "antigravity-cli", "brain") + string(filepath.Separator)
+	if !strings.HasPrefix(target, brainRoot) {
+		return false
+	}
+	rel := strings.TrimPrefix(target, brainRoot)
+	parts := strings.Split(rel, string(filepath.Separator))
+	// 精确 5 段：<conv_id> / .system_generated / steps / <step_num> / media_<name>.<ext>
+	if len(parts) != 5 {
+		return false
+	}
+	if parts[0] == "" || parts[0] == "." || parts[0] == ".." {
+		return false
+	}
+	if parts[1] != ".system_generated" || parts[2] != "steps" {
+		return false
+	}
+	if parts[3] == "" {
+		return false
+	}
+	for _, r := range parts[3] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	file := parts[4]
+	if !strings.HasPrefix(file, "media_") {
+		return false
+	}
+	ext := strings.ToLower(filepath.Ext(file))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractReadFilePath(info *toolInfoPayload) string {
+	if info == nil || len(info.Parameters) == 0 {
+		return ""
+	}
+	for _, k := range []string{"Path", "path", "AbsolutePath", "file_path"} {
+		if v, ok := info.Parameters[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func (d *Driver) writeMCP(path string, req brain.InvokeRequest) error {
@@ -801,7 +922,7 @@ func (d *Driver) args(req brain.InvokeRequest, settingsPath string) []string {
 	return a
 }
 
-func (d *Driver) handle(req brain.InvokeRequest, line []byte, st *runState, sink brain.InvokeSink, stop func(string, brain.ErrorClass)) {
+func (d *Driver) handle(req brain.InvokeRequest, authHome string, line []byte, st *runState, sink brain.InvokeSink, stop func(string, brain.ErrorClass)) {
 	var e agyEvent
 	if json.Unmarshal(line, &e) != nil {
 		d.cfg.Log.Warn("无法解析 agy 输出行", "module", "05", "run", req.RunNo)
@@ -865,6 +986,13 @@ func (d *Driver) handle(req brain.InvokeRequest, line []byte, st *runState, sink
 			if req.Kind == "format_fix" {
 				stop("tool_in_format_fix", brain.ErrInvalidOutput)
 				return
+			}
+			if su.ToolName == "read_file" || su.ToolName == "view_file" {
+				target := extractReadFilePath(su.ToolInfo)
+				if !hasViewImageTool(normalizeTools(req.AllowedTools)) || !isAllowedOffloadMediaPath(authHome, target) {
+					stop("unallowed_read_file", brain.ErrInvalidOutput)
+					return
+				}
 			}
 		}
 		if exceeded {
