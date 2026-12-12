@@ -51,13 +51,14 @@ services:
     volumes:
       - ./runtime/llbot/data:/app/llbot/data
       - ./runtime/llbot/qq:/root/.config/QQ
+      - ./deploy/llbot/healthcheck.mjs:/usr/local/bin/llbot-healthcheck.mjs:ro
     depends_on:
       - pmhq
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3080/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "/usr/local/bin/llbot-healthcheck.mjs"]
       interval: 30s
-      timeout: 5s
-      start_period: 15s
+      timeout: 8s
+      start_period: 45s
       retries: 3
     restart: unless-stopped
     logging: *logging
