@@ -3,6 +3,7 @@ package openai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -149,6 +150,68 @@ func (d *Driver) effectiveMaxOutputTokens(reqMax int) int {
 	return d.cfg.DefaultMaxOutputTokens
 }
 
+// retry503Backoffs 定义上游返回 HTTP 503（如 Google AI Studio 瞬时 high demand 拥堵）时的短退避重试间隔。
+var retry503Backoffs = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second}
+
+func (d *Driver) doPostWith503Retry(ctx, runCtx context.Context, callIdx int, endpoint string, payload []byte, logf *os.File) (*http.Response, context.CancelFunc, bool, error) {
+	maxAttempts := 1 + len(retry503Backoffs)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		callCtx, cancelCall := context.WithCancel(runCtx)
+		// 仅在能够确定未向对端连接写入任何请求字节（如拨号/DNS/TLS/代理握手失败）时
+		// 才允许保持 callDelivered=false 并撤销交付登记；一旦进入 HTTP 写入阶段（哪怕中途出错）
+		// 都不能证明零交付，必须保留交付登记并按未知用量保守收尾（C10 / §6.2）。
+		var writeStarted atomic.Bool
+		trace := &httptrace.ClientTrace{
+			WroteHeaderField: func(string, []string) { writeStarted.Store(true) },
+			WroteHeaders:     func() { writeStarted.Store(true) },
+			WroteRequest:     func(httptrace.WroteRequestInfo) { writeStarted.Store(true) },
+		}
+		httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(callCtx, trace), http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			cancelCall()
+			return nil, nil, false, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream, application/json")
+		d.codec.ApplyAuth(httpReq, d.cfg.APIKey)
+		for k, v := range d.cfg.ExtraHeaders {
+			if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "x-goog-api-key") {
+				continue
+			}
+			httpReq.Header.Set(k, v)
+		}
+
+		resp, doErr := d.client.Do(httpReq)
+		if doErr != nil {
+			cancelCall()
+			return nil, nil, writeStarted.Load(), doErr
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable && attempt < len(retry503Backoffs) {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			cancelCall()
+			wait := retry503Backoffs[attempt]
+			writeAuditLog(logf, "http_retry", map[string]any{
+				"call":          callIdx,
+				"status":        resp.StatusCode,
+				"retry_attempt": attempt + 1,
+				"backoff_ms":    wait.Milliseconds(),
+				"body_bytes":    len(errBody),
+			})
+			timer := time.NewTimer(wait)
+			select {
+			case <-runCtx.Done():
+				timer.Stop()
+				return nil, nil, true, runCtx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		return resp, cancelCall, true, nil
+	}
+	return nil, nil, true, errors.New("503 retry exhausted")
+}
+
 func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain.InvokeSink) brain.InvokeResult {
 	logPath := filepath.Join(req.AttemptDir, fmt.Sprintf("r%d.stream.jsonl", req.RunNo))
 	out := brain.InvokeResult{LogPath: logPath}
@@ -190,10 +253,20 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 			Content: string(req.SystemPrompt),
 		})
 	}
-	msgs = append(msgs, wireMessage{
+	userMsg := wireMessage{
 		Role:    "user",
 		Content: string(req.Prompt),
-	})
+	}
+	for _, im := range req.InlineImages {
+		if len(im.Data) == 0 || im.MIME == "" {
+			continue
+		}
+		userMsg.Images = append(userMsg.Images, mcpImage{
+			MIME: im.MIME,
+			Data: base64.StdEncoding.EncodeToString(im.Data),
+		})
+	}
+	msgs = append(msgs, userMsg)
 
 	maxTurns := req.MaxTurns
 	if maxTurns <= 0 {
@@ -267,36 +340,8 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 			"max_output": maxOut,
 		})
 
-		callCtx, cancelCall := context.WithCancel(runCtx)
-		// 仅在能够确定未向对端连接写入任何请求字节（如拨号/DNS/TLS/代理握手失败）时
-		// 才允许保持 callDelivered=false 并撤销交付登记；一旦进入 HTTP 写入阶段（哪怕中途出错）
-		// 都不能证明零交付，必须保留交付登记并按未知用量保守收尾（C10 / §6.2）。
-		var writeStarted atomic.Bool
-		trace := &httptrace.ClientTrace{
-			WroteHeaderField: func(string, []string) { writeStarted.Store(true) },
-			WroteHeaders:     func() { writeStarted.Store(true) },
-			WroteRequest:     func(httptrace.WroteRequestInfo) { writeStarted.Store(true) },
-		}
-		httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(callCtx, trace), http.MethodPost, endpoint, bytes.NewReader(payload))
-		if err != nil {
-			cancelCall()
-			out.ErrorClass, out.LocalStop = brain.ErrConfig, "http_req: "+err.Error()
-			break
-		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("Accept", "text/event-stream, application/json")
-		d.codec.ApplyAuth(httpReq, d.cfg.APIKey)
-		for k, v := range d.cfg.ExtraHeaders {
-			if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "x-goog-api-key") {
-				continue
-			}
-			httpReq.Header.Set(k, v)
-		}
-
-		resp, doErr := d.client.Do(httpReq)
+		resp, cancelCall, callDelivered, doErr := d.doPostWith503Retry(ctx, runCtx, callIdx, endpoint, payload, logf)
 		if doErr != nil {
-			cancelCall()
-			callDelivered := writeStarted.Load()
 			if callDelivered {
 				deliveredAny = true
 				deliveredCalls++

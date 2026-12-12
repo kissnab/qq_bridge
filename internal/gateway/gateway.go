@@ -22,6 +22,7 @@ import (
 
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/visibility"
 )
 
 // ToolDef 是一个工具的登记项（05 §7.3）。
@@ -46,11 +47,15 @@ type Call struct {
 	ID            string // tc_id
 	Att, Wak      string
 	Ses           string
+	BatID         string
 	Manifest      string
 	Chat          core.ChatKey
 	Kind          string
 	Args          json.RawMessage
-	VisionEnabled bool // 当前唤醒/候选是否支持看图（供 history_search 等共享渲染，IMG-06）
+	VisionEnabled bool                // 当前唤醒/候选是否支持看图（供 history_search 等共享渲染，IMG-06）
+	Audience      visibility.Audience // 当前受众与边界上下文（07 §5.1）
+	CanWriteBatch bool                // format_fix / 只读检查为 false
+	WriteFence    func(ctx context.Context, tx *store.Tx, tcID string) error
 }
 
 // ImagePart 是工具返回的一张已压缩图片（10 §6）。
@@ -62,12 +67,20 @@ type ImagePart struct {
 	EstTokens int64 // 按 00 §6.4 估算
 }
 
+// DeliveredMemory 表示工具最终实际交付给模型的单条记忆元数据，用于交付边界复查与接触集登记（M-C03 / M-C04）。
+type DeliveredMemory struct {
+	MemID              string
+	VerID              string
+	IsPrivateInjection bool
+}
+
 // Item 是返回内容的一项。内容项（含图片）必须有来源；Control 项只能引用登记表中的固定文字且不得带图片（05 §7.3、10 §6）。
 type Item struct {
 	Text    string
 	Image   *ImagePart
 	Sources []string
 	Control ControlID
+	Memory  *DeliveredMemory
 }
 
 // VisibilityChecker 是可选的网关级来源可见性兜底检查（IMG-04）。
@@ -75,6 +88,12 @@ type VisibilityChecker func(ctx context.Context, chat core.ChatKey, sources []st
 
 // TxVisibilityChecker 在交付前的写事务内复查来源可见性（例如复查撤回与会话归属，V-C03）。
 type TxVisibilityChecker func(ctx context.Context, tx *store.Tx, chat core.ChatKey, sources []string) error
+
+// ErrMemoryVisibilityDenied 表示记忆交付前复查未通过可见性或撤回检查（M-C03）。
+var ErrMemoryVisibilityDenied = errors.New("memory visibility denied")
+
+// TxMemoryCommitter 在工具结果最终交付的同一写事务内复查记忆可见性并登记接触集（M-C03 / M-C04）。
+type TxMemoryCommitter func(ctx context.Context, tx *store.Tx, sesID, attID string, aud visibility.Audience, batID string, delivered []DeliveredMemory, now time.Time) error
 
 // Result 是工具的返回。
 type Result struct {
@@ -97,14 +116,20 @@ type Reserver interface {
 // OpenSpec 是一次尝试的工具范围。
 type OpenSpec struct {
 	Att, Wak, Ses, Manifest string
+	BatID                   string
 	Chat                    core.ChatKey
 	Kind                    string
 	Allowed                 []string // 唤醒类型允许的工具名
 	MaxCalls                int      // 整次尝试的工具调用上限（05 §10：聊天 4 次）
-	Usage         Reserver
-	Visibility    VisibilityChecker   // 可选：网关层来源可见性兜底检查（IMG-04）
-	VisibilityTx  TxVisibilityChecker // 可选：交付前写事务内复查（防解码期间撤回，V-C03）
-	VisionEnabled bool                // 当前唤醒/候选是否支持看图（IMG-06）
+	Usage                   Reserver
+	Visibility              VisibilityChecker   // 可选：网关层来源可见性兜底检查（IMG-04）
+	VisibilityTx            TxVisibilityChecker // 可选：交付前写事务内复查（防解码期间撤回，V-C03）
+	CommitMemoriesTx        TxMemoryCommitter   // 可选：工具交付前写事务内复查记忆可见性并登记接触集（M-C03 / M-C04）
+	VisionEnabled           bool                // 当前唤醒/候选是否支持看图（IMG-06）
+	Audience                visibility.Audience // 可选：记忆与可见性受众上下文（07 §5.1）
+	CanWriteBatch           bool                // 是否允许写批次（format_fix 等只读运行为 false）
+	WriteFence              func(ctx context.Context, tx *store.Tx, tcID string) error
+	RollbackToolCall        func(ctx context.Context, tx *store.Tx, batID, tcID string) error
 }
 
 type attempt struct {
@@ -286,7 +311,8 @@ const maxArgsBytes = 16 << 10
 type deliveredPayload struct {
 	text       string
 	images     []ImagePart
-	imgSources []string // 最终实际送出的图片项来源（用于写入 session_injections）
+	imgSources []string          // 最终实际送出的图片项来源（用于写入 session_injections）
+	memories   []DeliveredMemory // 最终实际送出的记忆项（用于写入 session_injections，M-C03/M-C04）
 	imgTokens  int64
 }
 
@@ -300,9 +326,41 @@ func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.Raw
 		Meta: map[string]any{}, VersionIDs: json.RawMessage(`[]`), StartedAt: now}
 	var payload deliveredPayload
 	isErr := false
+	preInserted := false
+	needRollback := false
 	record := func() (string, []ImagePart, bool) {
 		tc.EndedAt = g.clock.Now()
-		if err := g.db.Write(context.WithoutCancel(ctx), func(tx *store.Tx) error { return store.Insert(ctx, tx, &tc) }); err != nil {
+		recCtx := context.WithoutCancel(ctx)
+		if len(tc.VersionIDs) == 0 {
+			tc.VersionIDs = json.RawMessage(`[]`)
+		}
+		if err := g.db.Write(recCtx, func(tx *store.Tx) error {
+			if preInserted {
+				metaJSON, _ := json.Marshal(tc.Meta)
+				if _, err := store.Update[store.ToolCall](recCtx, tx, map[string]any{
+					"status":           tc.Status,
+					"reason_code":      tc.Reason,
+					"result_meta_json": string(metaJSON),
+					"version_ids":      []byte(tc.VersionIDs),
+					"writer_state":     tc.Writer,
+					"reserved_bound":   tc.Reserved,
+					"ended_at":         store.Ms(tc.EndedAt),
+				}, "tc_id = ?", tc.ID); err != nil {
+					return err
+				}
+			} else {
+				if err := store.Insert(recCtx, tx, &tc); err != nil {
+					return err
+				}
+			}
+			// MR-03：超时/报错/预算收尾时，与更新 tool_calls.status 同一写事务内精确回滚该次调用的暂存
+			if needRollback && s.RollbackToolCall != nil && s.BatID != "" {
+				if err := s.RollbackToolCall(recCtx, tx, s.BatID, tc.ID); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
 			g.log.Error("写入工具调用记录失败", "tc", tc.ID, "err", err)
 		}
 		return payload.text, payload.images, isErr
@@ -317,18 +375,40 @@ func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.Raw
 	if (s.MaxCalls > 0 && a.calls > s.MaxCalls) || (t.MaxPerAttempt > 0 && a.perTool[t.Name] > t.MaxPerAttempt) {
 		a.closing = true
 		tc.Status, tc.Reason, payload.text, isErr = "denied", "TOOL_LIMIT", controlText[CtlLimit], true
-		return g.reserveAndCommit(ctx, a, &tc, &payload, &isErr, record)
+		return g.reserveAndCommit(ctx, a, &tc, &payload, &isErr, &needRollback, record)
 	}
-	res, err := g.run(ctx, t, Call{ID: tc.ID, Att: s.Att, Wak: s.Wak, Ses: s.Ses, Manifest: s.Manifest, Chat: s.Chat, Kind: s.Kind, Args: args, VisionEnabled: s.VisionEnabled})
+	// MR-03：若启用了写栅栏，执行前先将 tool_calls 登记为 running，供单写事务内 WriteFence 校验
+	if s.WriteFence != nil {
+		tc.Status = "running"
+		preCtx := context.WithoutCancel(ctx)
+		if err := g.db.Write(preCtx, func(tx *store.Tx) error { return store.Insert(preCtx, tx, &tc) }); err != nil {
+			g.log.Error("预写入工具调用记录失败", "tc", tc.ID, "err", err)
+			tc.Status, tc.Reason, payload.text, isErr = "error", "TOOL_FAILED", controlText[CtlFailed], true
+			return payload.text, nil, true
+		}
+		preInserted = true
+		tc.Status = "ok"
+	}
+	res, err := g.run(ctx, t, Call{
+		ID: tc.ID, Att: s.Att, Wak: s.Wak, Ses: s.Ses, BatID: s.BatID, Manifest: s.Manifest,
+		Chat: s.Chat, Kind: s.Kind, Args: args, VisionEnabled: s.VisionEnabled,
+		Audience: s.Audience, CanWriteBatch: s.CanWriteBatch, WriteFence: s.WriteFence,
+	})
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	var ae ArgError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		tc.Status, tc.Reason, payload.text, isErr = "timeout", "TOOL_TIMEOUT", controlText[CtlTimeout], true
+		needRollback = true
 	case errors.As(err, &ae):
 		tc.Status, tc.Reason, payload.text, isErr = "error", "TOOL_BAD_ARGS", controlText[CtlBadArgs]+ae.Msg, true
+		needRollback = true
 	case err != nil:
 		g.log.Error("工具出错", "tool", t.Name, "tc", tc.ID, "err", err) // 内部细节只进日志，不告诉她
 		tc.Status, tc.Reason, payload.text, isErr = "error", "TOOL_FAILED", controlText[CtlFailed], true
+		needRollback = true
 	default:
 		for k, v := range res.Meta {
 			tc.Meta[k] = v
@@ -348,9 +428,10 @@ func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.Raw
 		}
 		if res.IsError {
 			tc.Status, isErr = "error", true
+			needRollback = true
 		}
 	}
-	return g.reserveAndCommit(ctx, a, &tc, &payload, &isErr, record)
+	return g.reserveAndCommit(ctx, a, &tc, &payload, &isErr, &needRollback, record)
 }
 
 var errVisibilityDenied = errors.New("visibility denied")
@@ -375,7 +456,7 @@ func setSentImageMeta(meta map[string]any, imgs []ImagePart, imgTokens int64) {
 }
 
 // reserveAndCommit 在最终交付集上执行：全局预留 -> 预算收尾同步清空图片 -> 事务内撤回复查与会话级接触集持久化（IMG-04、V-C03、V-C04）。
-func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.ToolCall, payload *deliveredPayload, isErr *bool, record func() (string, []ImagePart, bool)) (string, []ImagePart, bool) {
+func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.ToolCall, payload *deliveredPayload, isErr *bool, needRollback *bool, record func() (string, []ImagePart, bool)) (string, []ImagePart, bool) {
 	est := int64(tokens(payload.text)) + payload.imgTokens
 	tc.Meta["est_tokens"] = est
 	setSentImageMeta(tc.Meta, payload.images, payload.imgTokens)
@@ -386,10 +467,12 @@ func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.To
 				g.log.Warn("收尾后预留仍失败", "tc", tc.ID, "err", err)
 			}
 			a.closing = true
+			*needRollback = true
 			tc.Status, tc.Reason, *isErr = "budget_closing", "TOOL_BUDGET_CLOSING", true
 			payload.text = closingText
 			payload.images = nil
 			payload.imgSources = nil
+			payload.memories = nil
 			payload.imgTokens = 0
 			setSentImageMeta(tc.Meta, nil, 0)
 			tc.Meta["est_tokens"] = int64(tokens(closingText))
@@ -399,36 +482,73 @@ func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.To
 		tc.Reserved = est
 	}
 
-	// IMG-04 复核 & V-C03：在同一写事务内完成交付前撤回/归属复查与会话级接触集持久登记（session_injections）
-	needTx := len(payload.imgSources) > 0 && (a.spec.VisibilityTx != nil || a.spec.Ses != "")
-	if needTx {
+	// IMG-04 复核 & V-C03 & M-C03/M-C04：在同一写事务内完成交付前撤回/归属复查与会话级接触集持久登记（session_injections）
+	needImgTx := len(payload.imgSources) > 0 && (a.spec.VisibilityTx != nil || a.spec.Ses != "")
+	needMemTx := len(payload.memories) > 0 && (a.spec.CommitMemoriesTx != nil || a.spec.Ses != "")
+	if needImgTx || needMemTx {
 		now := g.clock.Now()
 		err := g.db.Write(ctx, func(tx *store.Tx) error {
-			if a.spec.VisibilityTx != nil {
-				if err := a.spec.VisibilityTx(ctx, tx, a.spec.Chat, payload.imgSources); err != nil {
-					return fmt.Errorf("%w: %v", errVisibilityDenied, err)
+			if needImgTx {
+				if a.spec.VisibilityTx != nil {
+					if err := a.spec.VisibilityTx(ctx, tx, a.spec.Chat, payload.imgSources); err != nil {
+						return fmt.Errorf("%w: %v", errVisibilityDenied, err)
+					}
+				}
+				if a.spec.Ses != "" {
+					seen := make(map[string]bool, len(payload.imgSources))
+					for _, src := range payload.imgSources {
+						if src == "" || seen[src] {
+							continue
+						}
+						seen[src] = true
+						inj := store.Injection{
+							SesID:   a.spec.Ses,
+							Kind:    "tool_media",
+							Key:     src,
+							Ref:     tc.ID,
+							Outcome: "included",
+							AttID:   a.spec.Att,
+							At:      now,
+						}
+						if err := store.Insert(ctx, tx, &inj); err != nil {
+							return err
+						}
+					}
 				}
 			}
-			if a.spec.Ses == "" {
-				return nil
-			}
-			seen := make(map[string]bool, len(payload.imgSources))
-			for _, src := range payload.imgSources {
-				if src == "" || seen[src] {
-					continue
-				}
-				seen[src] = true
-				inj := store.Injection{
-					SesID:   a.spec.Ses,
-					Kind:    "tool_media",
-					Key:     src,
-					Ref:     tc.ID,
-					Outcome: "included",
-					AttID:   a.spec.Att,
-					At:      now,
-				}
-				if err := store.Insert(ctx, tx, &inj); err != nil {
-					return err
+			if needMemTx {
+				if a.spec.CommitMemoriesTx != nil {
+					if err := a.spec.CommitMemoriesTx(ctx, tx, a.spec.Ses, a.spec.Att, a.spec.Audience, a.spec.BatID, payload.memories, now); err != nil {
+						return err
+					}
+				} else if a.spec.Ses != "" {
+					hasPriv := false
+					for _, dm := range payload.memories {
+						kind := "memory"
+						if dm.IsPrivateInjection {
+							kind = "private_memory"
+							hasPriv = true
+						}
+						inj := store.Injection{
+							SesID:   a.spec.Ses,
+							Kind:    kind,
+							Key:     dm.MemID,
+							Ref:     dm.VerID,
+							Outcome: "included",
+							AttID:   a.spec.Att,
+							At:      now,
+						}
+						if err := store.Insert(ctx, tx, &inj); err != nil {
+							return err
+						}
+					}
+					if hasPriv {
+						if _, err := store.Update[store.Session](ctx, tx,
+							map[string]any{"first_private_injection_at": store.Ms(now)},
+							"ses_id = ? AND first_private_injection_at = 0", a.spec.Ses); err != nil {
+							return err
+						}
+					}
 				}
 			}
 			return nil
@@ -436,14 +556,20 @@ func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.To
 		if err != nil {
 			payload.images = nil
 			payload.imgSources = nil
+			payload.memories = nil
 			payload.imgTokens = 0
 			setSentImageMeta(tc.Meta, nil, 0)
-			if errors.Is(err, errVisibilityDenied) {
+			switch {
+			case errors.Is(err, errVisibilityDenied):
 				tc.Status, tc.Reason = "denied", "MEDIA_NOT_VISIBLE"
 				payload.text = controlText[CtlNotFound]
 				tc.Meta["withheld_not_visible"] = 1
-			} else {
-				g.log.Error("登记工具媒体接触集失败，中止图片交付", "tc", tc.ID, "ses", a.spec.Ses, "err", err)
+			case errors.Is(err, ErrMemoryVisibilityDenied):
+				tc.Status, tc.Reason = "denied", "MEM_NOT_VISIBLE"
+				payload.text = controlText[CtlNotFound]
+				tc.Meta["withheld_not_visible"] = 1
+			default:
+				g.log.Error("登记工具接触集失败，中止内容交付", "tc", tc.ID, "ses", a.spec.Ses, "err", err)
 				tc.Status, tc.Reason, *isErr = "error", "TOOL_FAILED", true
 				payload.text = controlText[CtlFailed]
 			}
@@ -498,6 +624,7 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 		text    string
 		image   *ImagePart
 		sources []string
+		memory  *DeliveredMemory
 	}
 	valid := make([]validItem, 0, len(items))
 	for _, it := range items {
@@ -519,22 +646,42 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 				continue
 			}
 		}
-		valid = append(valid, validItem{text: it.Text, image: it.Image, sources: it.Sources})
+		valid = append(valid, validItem{text: it.Text, image: it.Image, sources: it.Sources, memory: it.Memory})
 	}
 
-	// 先拼入纯文字项（图文项的说明文字随图片一起受单工具额度原子控制，V-C04）
+	// 先逐条拼入纯文字项，精确跟踪未被 maxResultTokens 截断淘汰的记忆交付集（M-C03）
+	var memories []DeliveredMemory
+	truncated := false
 	for _, it := range valid {
-		if it.image == nil && it.text != "" {
-			if textBuf.Len() > 0 {
-				textBuf.WriteString("\n")
+		if it.image != nil || it.text == "" {
+			continue
+		}
+		candidate := it.text
+		if textBuf.Len() > 0 {
+			candidate = "\n" + candidate
+		}
+		if maxResultTokens > 0 && tokens(textBuf.String()+candidate) > maxResultTokens {
+			truncated = true
+			if textBuf.Len() == 0 {
+				textBuf.WriteString(clip(it.text, maxResultTokens))
+				if it.memory != nil {
+					memories = append(memories, *it.memory)
+				}
 			}
-			textBuf.WriteString(it.text)
+			break
+		}
+		textBuf.WriteString(candidate)
+		if it.memory != nil {
+			memories = append(memories, *it.memory)
 		}
 	}
 
 	text := textBuf.String()
-	if maxResultTokens > 0 && tokens(text) > maxResultTokens {
-		text = clip(text, maxResultTokens) + "\n" + controlText[CtlTruncated]
+	if truncated {
+		if text != "" {
+			text += "\n"
+		}
+		text += controlText[CtlTruncated]
 		tc.Status, tc.Reason = "truncated", "TOOL_RESULT_TRUNCATED"
 	}
 
@@ -576,7 +723,7 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 	if text == "" && len(imgs) == 0 {
 		text = controlText[CtlNotFound]
 	}
-	return deliveredPayload{text: text, images: imgs, imgSources: imgSources, imgTokens: imgTokens}, withheldNoSrc, withheldVis
+	return deliveredPayload{text: text, images: imgs, imgSources: imgSources, memories: memories, imgTokens: imgTokens}, withheldNoSrc, withheldVis
 }
 
 // tokens 和 04 的估算一致：按字节数的一半（00 §6.4）。

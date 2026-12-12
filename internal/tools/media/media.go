@@ -45,7 +45,7 @@ func (p Provider) Tools() []gateway.ToolDef {
 		InputSchema:     json.RawMessage(schema),
 		Kinds:           p.Kinds,
 		Timeout:         10 * time.Second,
-		MaxPerAttempt:   3,
+		MaxPerAttempt:   6,
 		MaxResultTokens: 2400,
 		Handler:         p.run,
 	}}

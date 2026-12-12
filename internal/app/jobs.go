@@ -64,3 +64,21 @@ func (a *App) sessionSweep() scheduler.Handler {
 		return a.Wake.SweepSessions(ctx)
 	}}
 }
+
+// vectorSync 是 vector_sync 后台任务（07 §4.2），每 5 分钟为新发布记忆补建向量。
+func (a *App) vectorSync() scheduler.Handler {
+	return scheduler.Handler{Kind: "vector_sync", Every: 5 * time.Minute, Timeout: 5 * time.Minute, Run: func(ctx context.Context, _ store.Job) error {
+		if a.Memory == nil {
+			return nil
+		}
+		n, err := a.Memory.SyncVectors(ctx)
+		if err != nil {
+			a.log.Warn("后台补建记忆向量失败（检索自动退回纯 FTS5）", "module", "07", "err", err)
+			return nil
+		}
+		if n > 0 {
+			a.log.Info("后台补建记忆向量完成", "module", "07", "count", n)
+		}
+		return nil
+	}}
+}

@@ -890,3 +890,40 @@ func TestOpenAIDeliveryAttributionDialWriteHeader(t *testing.T) {
 		}
 	})
 }
+
+func TestDriverRetries503AndSucceeds(t *testing.T) {
+	orig := retry503Backoffs
+	retry503Backoffs = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
+	defer func() { retry503Backoffs = orig }()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","choices":[{"message":{"role":"assistant","content":"终于通了"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+	}))
+	defer srv.Close()
+
+	d := New(Config{
+		Name: "test", Dialect: "openai", BaseURL: srv.URL + "/v1", APIKey: "sk-test",
+		Proxy: "direct", MaxOutputTokens: 256,
+	})
+	res := d.Invoke(context.Background(), brain.InvokeRequest{
+		Model: "gpt-4o-mini", Prompt: []byte("hi"), AttemptDir: t.TempDir(), MaxTurns: 2,
+		Deadline: time.Now().Add(5 * time.Second),
+	}, nil)
+	if res.ErrorClass != "" || res.Text != "终于通了" {
+		t.Fatalf("expected retry success, got err=%q text=%q local=%q", res.ErrorClass, res.Text, res.LocalStop)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected 3 HTTP attempts (2x503 + 1x200), got %d", hits.Load())
+	}
+	if !res.UsageKnown || res.Usage.Input != 10 || res.Usage.Output != 5 {
+		t.Fatalf("expected UsageKnown=true after 503 retry recovery, got known=%v usage=%+v", res.UsageKnown, res.Usage)
+	}
+}

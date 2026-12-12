@@ -16,6 +16,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ingest"
+	"github.com/kissnab/claude_bridge/internal/memory"
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
@@ -430,6 +431,12 @@ func (s *Sender) link(ctx context.Context, tx *store.Tx, seq int64, outID, sourc
 		}
 		if m.Kind == core.KindSystemSuspect {
 			if err := s.releaseToChat(ctx, tx, m.Chat, seq, outID); err != nil {
+				return err
+			}
+		}
+		// 07 §5.2（MR-02 / M-C01）：按包含匹配确认码的具体已发送问句逐单绑定 confirm_msg_seq
+		if ob, ok, err := store.Get[store.Outbox](ctx, tx, "out_id = ?", outID); err == nil && ok && ob.AttID != "" {
+			if err := memory.BindConfirmMessageSeqTx(ctx, tx, ob.AttID, m.Chat, seq, m.Text); err != nil {
 				return err
 			}
 		}

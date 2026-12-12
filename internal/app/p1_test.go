@@ -215,7 +215,10 @@ func TestP1HistorySearch(t *testing.T) {
 	if !strings.Contains(string(args), "--mcp-config") {
 		t.Fatalf("args: %s", args)
 	}
-	tcs, _ := store.List[store.ToolCall](e.ctx, e.a.DB, "started_at", 0, "tool = ?", "history_search")
+	tcs, err := store.List[store.ToolCall](e.ctx, e.a.DB, "started_at", 0, "tool = ?", "history_search")
+	if err != nil {
+		t.Fatalf("list tool_calls: %v", err)
+	}
 	if len(tcs) != 2 || tcs[0].Status != "ok" || tcs[1].Reason != "TOOL_BAD_ARGS" || tcs[0].Reserved == 0 {
 		t.Fatalf("tool_calls %+v", tcs)
 	}

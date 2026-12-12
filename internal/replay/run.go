@@ -20,11 +20,14 @@ import (
 	"github.com/kissnab/claude_bridge/internal/digest"
 	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/media"
+	"github.com/kissnab/claude_bridge/internal/memory"
 	"github.com/kissnab/claude_bridge/internal/relations"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/tools/history"
 	toolmedia "github.com/kissnab/claude_bridge/internal/tools/media"
+	toolmemory "github.com/kissnab/claude_bridge/internal/tools/memory"
 	"github.com/kissnab/claude_bridge/internal/usage"
+	"github.com/kissnab/claude_bridge/internal/visibility"
 )
 
 // Brain 是 05 的运行器。
@@ -674,6 +677,12 @@ func (s *Service) build(ctx context.Context, dir string, p point) (*space, strin
 		return nil, "", err
 	}
 	sp.at, sp.cut = msgs[len(msgs)-1].At, seqOf[p.seq]
+	// M-C07：只读快照复制正式库中的记忆版本链到隔离回放库（只读 s.db，绝不写正式库），
+	// 供回放按 CutoffPublishedAt 还原判断点前后版本并隔离执行写入与授权。
+	if err := s.copyMemorySnapshot(ctx, db); err != nil {
+		db.Close()
+		return nil, "", err
+	}
 	// 共同基线哈希（11 §5.2）：回放空间中的消息、关系网快照（群说明）、样例的内容
 	h := sha256.New()
 	all, err := store.List[store.Message](ctx, db, "msg_seq", 0, "")
@@ -718,6 +727,7 @@ type prepared struct {
 	cdir    string
 	sp      *space
 	b       *ctxbuild.Builder
+	mem     *memory.Service
 	plan    *ctxbuild.Plan
 	sys     []byte
 	tracker *usage.Tracker
@@ -761,9 +771,12 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 	}
 	ccfg := s.run.Ctx
 	ccfg.IdentityPath = c.Identity
-	pr.b = ctxbuild.New(sp.db, ccfg, spaceIdentity, fixedClock{sp.at.Add(time.Minute)})
+	spClock := fixedClock{sp.at.Add(time.Minute)}
+	pr.mem = memory.New(sp.db, memory.DefaultConfig(), nil, spClock, s.log)
+	pr.b = ctxbuild.New(sp.db, ccfg, spaceIdentity, spClock)
 	pr.b.SetRelations(relations.New(filepath.Join(pr.cdir, "relations"), nil, nil))
 	pr.b.SetMediaStatus(sp.mediaSource)
+	pr.b.SetMemory(pr.mem)
 	visionEnabled := s.run.SupportsVision != nil && s.run.SupportsVision(c.Provider, c.Model)
 	if !c.NoDigest {
 		// 概要用冻结驱动的配置目录；运行记录写在回放空间里，用量只在“回放”范围
@@ -789,7 +802,8 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 		from = 0
 	}
 	pr.plan, err = pr.b.Plan(ctx, ctxbuild.BuildSpec{Att: pr.it.AttID, Ses: "ses_replay", NewSession: true, Provider: digestProv, DigestModel: digestModel, Chat: spaceChat, Kind: replayKind,
-		FromSeq: from, ToSeq: sp.cut, Triggers: trig, VisionEnabled: visionEnabled})
+		FromSeq: from, ToSeq: sp.cut, Triggers: trig, VisionEnabled: visionEnabled,
+		Cutoff: sp.cut, CutoffTime: sp.at, CutoffPublishedAt: core.Millis(sp.at)})
 	if err != nil {
 		pr.it.ErrorClass, pr.final = "ctx", true
 		return pr, ""
@@ -819,10 +833,19 @@ func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.R
 		it.BaseHash = hex.EncodeToString(bh[:])
 	}
 	// 工具：回放空间自己的网关，查的是回放空间（截止位置之后的消息不存在）；按候选视觉能力决定是否开放 view_image（IMG-02）
+	// 同时接入回放库自己的记忆服务与隔离批次（M-C07 / AC-7），所有写入与授权仅落在回放库，正式库零变更。
 	visionEnabled := s.run.SupportsVision != nil && s.run.SupportsVision(c.Provider, c.Model)
-	gw := gateway.New(sp.db, nil, s.log)
+	batID := core.NewID("bat")
+	_ = sp.db.Write(ctx, func(tx *store.Tx) error {
+		return store.Insert(ctx, tx, &store.Batch{ID: batID, AttID: att, State: "open", CreatedAt: sp.at})
+	})
+	gw := gateway.New(sp.db, fixedClock{sp.at.Add(time.Minute)}, s.log)
 	gw.Register(history.Provider{S: b, Kinds: []string{replayKind}})
 	allowedTools := []string{"history_search"}
+	if pr.mem != nil {
+		gw.Register(toolmemory.Provider{Svc: pr.mem, Kinds: []string{replayKind}})
+		allowedTools = append(allowedTools, "memory_search", "memory_save", "memory_grant_request", "memory_grant_confirm", "memory_grant_revoke", "note_save")
+	}
 	if visionEnabled && sp.mediaSource != nil {
 		gw.Register(toolmedia.Provider{V: sp.mediaSource, Kinds: []string{replayKind}})
 		allowedTools = append(allowedTools, "view_image")
@@ -834,8 +857,32 @@ func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.R
 	gctx, stop := context.WithCancel(ctx)
 	defer stop()
 	go func() { _ = gw.Serve(gctx, ln) }()
-	tok, tools := gw.Open(gateway.OpenSpec{Att: att, Wak: "replay", Ses: ses, Manifest: built.ManifestID, Chat: spaceChat, Kind: replayKind,
-		Allowed: allowedTools, MaxCalls: 4, Usage: tracker, VisionEnabled: visionEnabled})
+	replayAud := buildReplayAudience(ctx, sp.db, ses, sp.cut, sp.at)
+	var commitMemTx gateway.TxMemoryCommitter
+	if pr.mem != nil {
+		commitMemTx = func(ctx context.Context, tx *store.Tx, sesID, attID string, a visibility.Audience, bID string, delivered []gateway.DeliveredMemory, now time.Time) error {
+			ms := make([]memory.DeliveredMemory, len(delivered))
+			for i, d := range delivered {
+				ms[i] = memory.DeliveredMemory{MemID: d.MemID, VerID: d.VerID, IsPrivateInjection: d.IsPrivateInjection}
+			}
+			if err := pr.mem.CommitDeliveredMemoriesTx(ctx, tx, sesID, attID, a, bID, ms, now); err != nil {
+				if errors.Is(err, memory.ErrVisibilityDenied) {
+					return fmt.Errorf("%w: %v", gateway.ErrMemoryVisibilityDenied, err)
+				}
+				return err
+			}
+			return nil
+		}
+	}
+	tok, tools := gw.Open(gateway.OpenSpec{
+		Att: att, Wak: "replay", Ses: ses, BatID: batID, Manifest: built.ManifestID, Chat: spaceChat, Kind: replayKind,
+		Allowed: allowedTools, MaxCalls: 4, Usage: tracker, VisionEnabled: visionEnabled,
+		Audience:         replayAud,
+		CanWriteBatch:    true,
+		WriteFence:       memory.DefaultWriteFence(batID),
+		RollbackToolCall: memory.RollbackToolCallTx,
+		CommitMemoriesTx: commitMemTx,
+	})
 	defer gw.Close(att)
 	beforeFix := s.run.FixGate
 	if s.run.FixGateFor != nil {
@@ -918,4 +965,105 @@ func sortItems(its []store.ReplayItem) {
 		}
 		return its[i].Candidate < its[j].Candidate
 	})
+}
+
+// copyMemorySnapshot 只读复制正式库中的记忆版本链到隔离回放库（只读 s.db，绝不修改正式库，M-C07）。
+func (s *Service) copyMemorySnapshot(ctx context.Context, dst *store.DB) error {
+	if s.db == nil {
+		return nil
+	}
+	pubs, err := store.List[store.EntityPublish](ctx, s.db, "pub_seq ASC", 0, "entity_type = ?", "memory")
+	if err != nil || len(pubs) == 0 {
+		return err
+	}
+	heads, err := store.List[store.EntityHead](ctx, s.db, "", 0, "entity_type = ?", "memory")
+	if err != nil {
+		return err
+	}
+	mvs, err := store.List[store.MemoryVersion](ctx, s.db, "", 0, "")
+	if err != nil {
+		return err
+	}
+	mems, err := store.List[store.Memory](ctx, s.db, "", 0, "")
+	if err != nil {
+		return err
+	}
+	lks, err := store.List[store.SourceLink](ctx, s.db, "", 0, "owner_type = ?", "memory_ver")
+	if err != nil {
+		return err
+	}
+	grants, err := store.List[store.Grant](ctx, s.db, "", 0, "")
+	if err != nil {
+		return err
+	}
+	return dst.Write(ctx, func(tx *store.Tx) error {
+		for i := range heads {
+			if err := store.Insert(ctx, tx, &heads[i]); err != nil {
+				return err
+			}
+		}
+		for i := range mvs {
+			if err := store.Insert(ctx, tx, &mvs[i]); err != nil {
+				return err
+			}
+		}
+		for i := range mems {
+			if err := store.Insert(ctx, tx, &mems[i]); err != nil {
+				return err
+			}
+			if !mems[i].Deleted {
+				doc := strings.TrimSpace(mems[i].Title + " " + mems[i].Content + " " + strings.Join(mems[i].Tags, " "))
+				if err := tx.IndexMemoryText(ctx, mems[i].MemID, doc); err != nil {
+					return err
+				}
+			}
+		}
+		for i := range lks {
+			if err := store.Insert(ctx, tx, &lks[i]); err != nil {
+				return err
+			}
+		}
+		for i := range pubs {
+			pubs[i].PubSeq = 0
+			if err := store.Insert(ctx, tx, &pubs[i]); err != nil {
+				return err
+			}
+		}
+		for i := range grants {
+			if err := store.Insert(ctx, tx, &grants[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func buildReplayAudience(ctx context.Context, db *store.DB, sesID string, cut int64, cutTime time.Time) visibility.Audience {
+	speakerTexts := map[core.PersonKey]string{}
+	var newSeqs []int64
+	if ms, err := store.List[store.Message](ctx, db, "msg_seq ASC", 0, "chat = ? AND msg_seq <= ? AND kind = ?", string(spaceChat), cut, string(core.KindChat)); err == nil {
+		for _, m := range ms {
+			if m.FromSelf || !m.RecalledAt.IsZero() || m.Sender == "" {
+				continue
+			}
+			newSeqs = append(newSeqs, m.Seq)
+			if txt := strings.TrimSpace(m.Text); txt != "" {
+				if prev := speakerTexts[m.Sender]; prev != "" {
+					speakerTexts[m.Sender] = prev + " " + txt
+				} else {
+					speakerTexts[m.Sender] = txt
+				}
+			}
+		}
+	}
+	return visibility.Audience{
+		Chat:              spaceChat,
+		Kind:              "group",
+		SessionID:         sesID,
+		SpeakerTexts:      speakerTexts,
+		VisibleNewMsgSeqs: newSeqs,
+		Cutoff:            cut,
+		CutoffTime:        cutTime,
+		CutoffPublishedAt: core.Millis(cutTime),
+	}
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/ingest"
 	"github.com/kissnab/claude_bridge/internal/media"
+	"github.com/kissnab/claude_bridge/internal/memory"
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/output"
 	"github.com/kissnab/claude_bridge/internal/relations"
@@ -75,6 +76,8 @@ type App struct {
 	Digest *digest.Service
 	// Media 保存收到的图片（10）
 	Media *media.Service
+	// Memory 是长期记忆与公开授权（07）
+	Memory *memory.Service
 	// Replay 是回放评估（11）
 	Replay    *replay.Service
 	Relations *relations.Store
@@ -216,9 +219,14 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 			return nil, err
 		}
 	}
+	// 07：记忆与向量（embedding 默认关闭，纯 FTS5 降级可用）
+	embKey := sec.APIKey(cfg.Embedding.APIKeyEnv).Value()
+	embClient := memory.NewEmbedClient(cfg.Embedding, embKey)
+	a.Memory = memory.New(db, memory.ConfigFromEmbedding(cfg.Embedding), embClient, nil, log)
+	a.Builder.SetMemory(a.Memory)
 	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
 	a.Gateway = gateway.New(db, nil, log)
-	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: wake.ChatKinds(), Web: searcher(cfg, db, a.Alerter), Media: a.Media})...)
+	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: wake.ChatKinds(), Web: searcher(cfg, db, a.Alerter), Media: a.Media, Memory: a.Memory})...)
 	var gwURL string
 	if a.gwLn, gwURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
 		db.Close()
@@ -293,7 +301,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		a.Alerter.Open(context.Background(), "digest_disabled", "digest_disabled", "normal", map[string]any{"reason": class})
 	}
 	a.Builder.SetDigester(a.Digest)
-	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Identity: id, Config: wcfg, Log: log})
+	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Memory: a.Memory, Media: a.Media, Identity: id, Config: wcfg, Log: log})
 	a.Digest.AllowProd = a.Runtime.AllowProd
 	a.Digest.State = a.Wake.BrainStates()
 	a.Runtime.SetHooks(func(_, to wake.RuntimeSnapshot) {
@@ -312,6 +320,9 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Sched.Register(a.Router.DelayedHandler())
 	a.Sched.Register(a.sessionSweep())
 	a.Sched.Register(a.retention())
+	if embClient.Enabled() {
+		a.Sched.Register(a.vectorSync())
+	}
 	if initSnap.Provider == "claude" || sec.ClaudeToken.Present() {
 		a.Sched.Register(ops.TokenReminder(a.Alerter, sec.ClaudeIssuedAt, nil))
 	}
@@ -321,6 +332,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Ops.RegisterWake(a.Wake)
 	a.Ops.RegisterCheck(a.Wake.StartCheck)
 	a.Ops.RegisterBrain(a.Wake)
+	a.Ops.RegisterMemory(a.Memory)
 	a.Status.SetBrain(func(ctx context.Context) (string, int64, string, string) {
 		snap := a.Runtime.Snapshot()
 		st := ""

@@ -30,6 +30,7 @@ type RunSpec struct {
 	Baseline       ModelUsage // 恢复会话时上一段结束时的 modelUsage
 	SystemPrompt   []byte
 	Prompt         []byte
+	InlineImages   []InlineImage // 可选：随首轮 user 消息直接附带的已压缩图片（原生视觉 API 驱动）
 	Deadline       time.Time
 	MaxTurns       int
 	Tools          []string // 本次允许的网关工具名（不含前缀）
@@ -320,6 +321,10 @@ func (e *Engine) runSegment(ctx context.Context, drv Driver, spec RunSpec, dir s
 		return nil
 	}
 
+	var inlineImgs []InlineImage
+	if kind == "main" {
+		inlineImgs = spec.InlineImages
+	}
 	req := InvokeRequest{
 		AttemptDir:        dir,
 		RunNo:             runNo,
@@ -329,6 +334,7 @@ func (e *Engine) runSegment(ctx context.Context, drv Driver, spec RunSpec, dir s
 		BaselineUsage:     base,
 		SystemPrompt:      spec.SystemPrompt,
 		Prompt:            prompt,
+		InlineImages:      inlineImgs,
 		Deadline:          spec.Deadline,
 		MaxTurns:          turns,
 		MaxOutputTokens:   spec.MaxOutputTokens,

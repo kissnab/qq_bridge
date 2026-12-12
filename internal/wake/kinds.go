@@ -19,8 +19,11 @@ type Kind struct {
 	Tools       []string
 }
 
-// chatTools 是聊天唤醒开放的工具（05 §7.4）。没有登记的工具（例如没有配置搜索后台时的 web_search）不会开放。
-var chatTools = []string{"history_search", "web_search", "view_image"}
+// chatTools 是聊天唤醒开放的工具（05 §7.4、07 §5.2）。没有登记的工具不会开放。
+var chatTools = []string{
+	"history_search", "web_search", "view_image",
+	"memory_search", "memory_save", "memory_grant_request", "memory_grant_confirm", "memory_grant_revoke", "note_save",
+}
 
 // ChatKinds 是聊天唤醒的类型名，工具登记时用。
 func ChatKinds() []string { return []string{KindPrivate.Name, KindMention.Name, KindFollowUp.Name} }

@@ -15,8 +15,11 @@ import (
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
 	"github.com/kissnab/claude_bridge/internal/gateway"
+	"github.com/kissnab/claude_bridge/internal/media"
+	"github.com/kissnab/claude_bridge/internal/memory"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/usage"
+	"github.com/kissnab/claude_bridge/internal/visibility"
 )
 
 // outcome 是一次尝试的结果，决定唤醒接下来怎么走（03 §8）。
@@ -297,10 +300,12 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		o.endAttempt(ctx, att, bat, "", "ctx_error", false, false)
 		return outDefer, string(brain.ErrConfig), 0
 	}
+	// 原生视觉 API 驱动首轮自动内联直接发给她的图片（私聊新消息图 / 群聊触发消息及所引用消息图，最多 2 张），省去 1 次 view_image 往返
+	inlineImgs, inlineImgTokens := o.collectInlineImages(ctx, w, triggers, snap.Provider, visionEnabled)
 	// 第 5 步：主运行预留。在积压概要之前，所以概要不会挤掉主回复的额度
-	est := plan.EstTokens + int64(len(sys)/2) + 500
+	est := plan.EstTokens + inlineImgTokens + int64(len(sys)/2) + 500
 	if !newSes {
-		est = ses.ContextTokens + o.d.Ledger.OutCap() + plan.EstTokens
+		est = ses.ContextTokens + o.d.Ledger.OutCap() + plan.EstTokens + inlineImgTokens
 	}
 	tracker, err := o.d.Ledger.BeginFor(ctx, snap.Provider, att.ID, k.Scope, est, newSes)
 	if err != nil {
@@ -381,13 +386,49 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 			}
 			allowed = append(allowed, t)
 		}
-		token, tools = o.d.Gateway.Open(gateway.OpenSpec{Att: att.ID, Wak: w.ID, Ses: ses.ID, Manifest: built.ManifestID, Chat: w.Chat, Kind: w.Kind,
+		aud := o.buildAudience(ctx, w, ses.ID)
+		var commitMemoriesTx gateway.TxMemoryCommitter
+		type memoryCommitter interface {
+			CommitDeliveredMemoriesTx(ctx context.Context, tx *store.Tx, sesID, attID string, aud visibility.Audience, batchID string, delivered []memory.DeliveredMemory, now time.Time) error
+		}
+		if mc, ok := o.d.Memory.(memoryCommitter); ok {
+			commitMemoriesTx = func(ctx context.Context, tx *store.Tx, sesID, attID string, a visibility.Audience, batID string, delivered []gateway.DeliveredMemory, now time.Time) error {
+				ms := make([]memory.DeliveredMemory, len(delivered))
+				for i, d := range delivered {
+					ms[i] = memory.DeliveredMemory{MemID: d.MemID, VerID: d.VerID, IsPrivateInjection: d.IsPrivateInjection}
+				}
+				if err := mc.CommitDeliveredMemoriesTx(ctx, tx, sesID, attID, a, batID, ms, now); err != nil {
+					if errors.Is(err, memory.ErrVisibilityDenied) {
+						return fmt.Errorf("%w: %v", gateway.ErrMemoryVisibilityDenied, err)
+					}
+					return err
+				}
+				return nil
+			}
+		}
+		token, tools = o.d.Gateway.Open(gateway.OpenSpec{
+			Att: att.ID, Wak: w.ID, Ses: ses.ID, BatID: bat.ID, Manifest: built.ManifestID, Chat: w.Chat, Kind: w.Kind,
 			Allowed: allowed, MaxCalls: o.d.Config.MaxToolCalls, Usage: tracker, VisionEnabled: visionEnabled,
-			VisibilityTx: checkChatMessageSources})
+			VisibilityTx:     checkChatMessageSources,
+			CommitMemoriesTx: commitMemoriesTx,
+			Audience:         aud,
+			CanWriteBatch:    true,
+			WriteFence:       memory.DefaultWriteFence(bat.ID),
+			RollbackToolCall: memory.RollbackToolCallTx,
+		})
 		defer o.d.Gateway.Close(att.ID)
 	}
+	promptBytes := built.Prompt
+	if len(inlineImgs) > 0 {
+		refs := make([]string, len(inlineImgs))
+		for i, im := range inlineImgs {
+			refs[i] = im.Ref
+		}
+		note := fmt.Sprintf("\n<system_notice>\n以下本轮图片已随消息直接附带，你已经看到画面，无需再调用 view_image 重复查看：%s\n</system_notice>\n", strings.Join(refs, "、"))
+		promptBytes = append(append([]byte(nil), promptBytes...), []byte(note)...)
+	}
 	res := o.d.Brain.Run(ctx, brain.RunSpec{Wak: w.ID, Att: att.ID, Provider: snap.Provider, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
-		Prompt: built.Prompt, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: tools, Token: token,
+		Prompt: promptBytes, InlineImages: inlineImgs, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: tools, Token: token,
 		Refs: o.d.Builder.NewResolver(ctx, att.ID, ses.ID, w.Chat, built.ManifestID), ChineseContext: built.Chinese, Usage: tracker,
 		BeforeFix: func(ctx context.Context) error { return o.fixGateFor(ctx, snap.Provider, att.ID) },
 		BeforeDeliver: func(ctx context.Context, run int) error {
@@ -396,7 +437,25 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 					if _, err := store.Update[store.Attempt](ctx, tx, map[string]any{"delivery": "intended"}, "att_id = ? AND delivery = ?", att.ID, "none"); err != nil {
 						return err
 					}
-					return o.d.Builder.MarkSubmitted(ctx, tx, built.ManifestID, o.d.Clock.Now())
+					nowDel := o.d.Clock.Now()
+					if err := o.d.Builder.MarkSubmitted(ctx, tx, built.ManifestID, nowDel); err != nil {
+						return err
+					}
+					for _, im := range inlineImgs {
+						inj := store.Injection{
+							SesID:   ses.ID,
+							Kind:    "tool_media",
+							Key:     "msg:" + strconv.FormatInt(im.MsgSeq, 10),
+							Ref:     "inline:" + att.ID,
+							Outcome: "included",
+							AttID:   att.ID,
+							At:      nowDel,
+						}
+						if err := store.Insert(ctx, tx, &inj); err != nil {
+							return err
+						}
+					}
+					return nil
 				}
 				_, ok, err := store.Get[store.Attempt](ctx, tx, "att_id = ? AND delivery <> ?", att.ID, "none") // 校正运行之前只确认登记仍在
 				if err == nil && !ok {
@@ -408,8 +467,22 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	o.recordRuns(ctx, att.ID, res)
 	if res.OK {
 		if err := o.publish(ctx, w, att, bat, ses, res, built, triggerAt); err != nil {
+			var ce *memory.ConflictError
+			if errors.As(err, &ce) {
+				// 00 §5.5 / M-C05：并发版本冲突不进入 publish_failed 卡住闸门，
+				// 记录冲突双方批次，丢弃整批并失效旧会话，随后自动重跑本次唤醒
+				o.d.Log.Warn("发布遇到并发版本冲突，丢弃批次与旧会话后自动重试", "wake", w.ID, "bat", bat.ID, "conflicts", len(ce.Items))
+				_ = o.d.DB.Write(context.WithoutCancel(ctx), func(tx *store.Tx) error {
+					return o.decide(ctx, tx, "batch", bat.ID, "conflict", "MEM_PUBLISH_CONFLICT", map[string]any{
+						"wake": w.ID, "att": att.ID, "conflicts": ce.Items,
+					})
+				})
+				o.endAttempt(ctx, att, bat, "publish_conflict", "MEM_PUBLISH_CONFLICT", true, true)
+				_ = tracker.Settle(context.WithoutCancel(ctx))
+				return outRetryNow, "publish_conflict", 0
+			}
 			o.d.Log.Error("发布失败", "wake", w.ID, "err", err)
-			// P1：发布只做本地操作，失败多半是数据库问题；按 publish_failed 挡住这个会话，等维护者处理（03 §9.2）
+			// 非版本冲突（如数据库故障）：按 publish_failed 挡住这个会话，等维护者处理（03 §9.2）
 			o.publishFailed(ctx, w, att, bat)
 		}
 		_ = tracker.Settle(context.WithoutCancel(ctx))
@@ -485,6 +558,11 @@ func (o *Orchestrator) publish(ctx context.Context, w store.Wake, att store.Atte
 			return err
 		}
 		hasMessages = n > 0
+		if o.d.Memory != nil {
+			if _, err := o.d.Memory.PublishBatchTx(ctx, tx, bat.ID, now); err != nil {
+				return err
+			}
+		}
 		if _, err := store.Update[store.Batch](ctx, tx, map[string]any{"state": "published", "committed_at": store.Ms(now), "published_at": store.Ms(now)},
 			"bat_id = ? AND state = ?", bat.ID, "open"); err != nil {
 			return err
@@ -751,6 +829,141 @@ func (o *Orchestrator) reportClass(ctx context.Context, provider string, gen int
 		return o.brain.ReportProvider(ctx, tx, provider, bstate, string(class), retryAt)
 	})
 	return out, bstate, delay
+}
+
+const maxAutoInlineImages = 6
+
+// collectInlineImages 为原生视觉 API 驱动挑选最多 6 张应首轮直出附带的压缩图片：
+// - 私聊：对方在本轮新消息中发出的图片（取最新最多 6 张）；
+// - 群聊：仅触发消息（@她/引用她/点名她）及其所引用的消息中的图片（群里普通闲聊图仍按需走 view_image）。
+func (o *Orchestrator) collectInlineImages(ctx context.Context, w store.Wake, triggers []int64, provider string, visionEnabled bool) ([]brain.InlineImage, int64) {
+	if !visionEnabled || o.d.Media == nil || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(provider)), "api:") {
+		return nil, 0
+	}
+	if w.RangeToSeq <= w.RangeFromSeq {
+		return nil, 0
+	}
+	typ, _, err := core.ParseChat(w.Chat)
+	if err != nil {
+		return nil, 0
+	}
+	ms, err := store.List[store.Message](ctx, o.d.DB, "msg_seq DESC", 0,
+		"chat = ? AND msg_seq > ? AND msg_seq <= ? AND kind = ?",
+		string(w.Chat), w.RangeFromSeq, w.RangeToSeq, string(core.KindChat))
+	if err != nil || len(ms) == 0 {
+		return nil, 0
+	}
+	trigSet := make(map[int64]bool, len(triggers))
+	for _, s := range triggers {
+		trigSet[s] = true
+	}
+
+	var candMsgs []store.Message
+	seenMsg := map[int64]bool{}
+	addMsg := func(m store.Message) {
+		if m.Seq == 0 || seenMsg[m.Seq] || m.Chat != w.Chat || m.Kind != core.KindChat || !m.RecalledAt.IsZero() {
+			return
+		}
+		seenMsg[m.Seq] = true
+		candMsgs = append(candMsgs, m)
+	}
+	for _, m := range ms {
+		if m.FromSelf || !m.RecalledAt.IsZero() {
+			continue
+		}
+		if typ == core.ChatPrivate {
+			addMsg(m)
+		} else if trigSet[m.Seq] {
+			addMsg(m)
+			if m.ReplyToSeq > 0 {
+				if qm, ok, err := store.Get[store.Message](ctx, o.d.DB, "msg_seq = ?", m.ReplyToSeq); err == nil && ok {
+					addMsg(qm)
+				}
+			}
+		}
+	}
+
+	var refs []string
+	for _, m := range candMsgs {
+		for idx, seg := range m.Segments {
+			if seg.Type != "image" {
+				continue
+			}
+			refs = append(refs, fmt.Sprintf("m%d#%d", m.Seq, idx))
+			if len(refs) >= maxAutoInlineImages {
+				break
+			}
+		}
+		if len(refs) >= maxAutoInlineImages {
+			break
+		}
+	}
+	if len(refs) == 0 {
+		return nil, 0
+	}
+
+	var imgs []brain.InlineImage
+	var totalTokens int64
+	for _, ref := range refs {
+		res, err := o.d.Media.View(ctx, media.ViewSpec{Chat: w.Chat, Ref: ref})
+		if err != nil || res.Image == nil {
+			continue
+		}
+		est := res.Image.EstTokens
+		if est <= 0 {
+			est = 200
+		}
+		imgs = append(imgs, brain.InlineImage{
+			Ref:       ref,
+			MsgSeq:    res.MsgSeq,
+			MedID:     res.MedID,
+			MIME:      res.Image.MIME,
+			Data:      res.Image.Data,
+			EstTokens: est,
+		})
+		totalTokens += est
+	}
+	return imgs, totalTokens
+}
+
+// buildAudience 构造本次尝试的记忆可见性受众（含 MR-01 按发送者分组的本批消息纯文本）。
+func (o *Orchestrator) buildAudience(ctx context.Context, w store.Wake, sesID string) visibility.Audience {
+	kind := "group"
+	if o.d.Identity.IsMaintainerChat(w.Chat) {
+		kind = "maintainer"
+	} else if typ, _, err := core.ParseChat(w.Chat); err == nil && typ == core.ChatPrivate {
+		kind = "private"
+	}
+	speakerTexts := map[core.PersonKey]string{}
+	var newMsgSeqs []int64
+	if w.RangeToSeq > w.RangeFromSeq {
+		if ms, err := store.List[store.Message](ctx, o.d.DB, "msg_seq", 0,
+			"chat = ? AND msg_seq > ? AND msg_seq <= ? AND kind = ?",
+			string(w.Chat), w.RangeFromSeq, w.RangeToSeq, string(core.KindChat)); err == nil {
+			for _, m := range ms {
+				if m.FromSelf || !m.RecalledAt.IsZero() || m.Sender == "" {
+					continue
+				}
+				newMsgSeqs = append(newMsgSeqs, m.Seq)
+				txt := strings.TrimSpace(m.Text)
+				if txt == "" {
+					continue
+				}
+				if prev := speakerTexts[m.Sender]; prev != "" {
+					speakerTexts[m.Sender] = prev + " " + txt
+				} else {
+					speakerTexts[m.Sender] = txt
+				}
+			}
+		}
+	}
+	return visibility.Audience{
+		Chat:              w.Chat,
+		Kind:              kind,
+		SessionID:         sesID,
+		SpeakerTexts:      speakerTexts,
+		VisibleNewMsgSeqs: newMsgSeqs,
+	}
 }
 
 // jsonObj 序列化为 JSON 对象；空值写成 {}（列不允许为空）。

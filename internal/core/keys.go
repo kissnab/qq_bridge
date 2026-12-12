@@ -49,6 +49,19 @@ type PersonKey string
 // QQPerson 返回人员键。
 func QQPerson(qq int64) PersonKey { return PersonKey("qq:" + strconv.FormatInt(qq, 10)) }
 
+// ParsePerson 解析人员键，返回 QQ 号。
+func ParsePerson(k PersonKey) (int64, error) {
+	raw, ok := strings.CutPrefix(string(k), "qq:")
+	if !ok {
+		return 0, fmt.Errorf("人员键格式不对：%q", string(k))
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("人员键中的编号不对：%q", string(k))
+	}
+	return id, nil
+}
+
 // Identity 是程序判断身份所需的固定信息。是不是维护者只按 QQ 号判断，不经过模型，
 // 也不写入数据库（概要设计 §2 第 4 条、01 §5.1）。
 type Identity struct {

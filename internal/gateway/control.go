@@ -25,6 +25,14 @@ const (
 	CtlMediaUnavailable    ControlID = "media_unavailable"
 	CtlMediaTooLarge       ControlID = "media_too_large"
 	CtlMediaTruncated      ControlID = "media_truncated"
+	// 记忆与授权（07 §5.2）
+	CtlWriteNotAllowed       ControlID = "write_not_allowed"
+	CtlMemTargetForbidden    ControlID = "mem_target_forbidden"
+	CtlGrantChatForbidden    ControlID = "grant_chat_forbidden"
+	CtlGrantNotConfirmed     ControlID = "grant_not_confirmed"
+	CtlGrantInvalidEvidence  ControlID = "grant_invalid_evidence"
+	CtlGrantCancelled        ControlID = "grant_cancelled"
+	CtlGrantAlreadyConfirmed ControlID = "grant_already_confirmed"
 )
 
 var controlText = map[ControlID]string{
@@ -45,8 +53,15 @@ var controlText = map[ControlID]string{
 	CtlMediaPending:     "这张图还在保存中，稍后再试。",
 	CtlMediaExpired:     "这张图已经过期清理，看不到了。",
 	CtlMediaUnavailable: "这张图当时没保存下来，看不到了。",
-	CtlMediaTooLarge:    "这张图尺寸或体积过大，无法读取。",
-	CtlMediaTruncated:   "（图片超出单次工具额度，已省略）",
+	CtlMediaTooLarge:         "这张图尺寸或体积过大，无法读取。",
+	CtlMediaTruncated:        "（图片超出单次工具额度，已省略）",
+	CtlWriteNotAllowed:       "当前状态不允许写入记忆或便签。",
+	CtlMemTargetForbidden:    "当前会话无权修改或删除这条记忆。",
+	CtlGrantChatForbidden:    "不能在这个会话里发起公开确认；私聊记忆只能在与提供者的私聊里确认。",
+	CtlGrantNotConfirmed:     "提供者还没有发送带匹配确认码的明确同意指令，未授予公开权限。",
+	CtlGrantInvalidEvidence:  "引用的消息无效或不是记忆提供者本人发送的，操作未生效。",
+	CtlGrantCancelled:        "提供者已明确拒绝公开，已取消该确认单。",
+	CtlGrantAlreadyConfirmed: "这条公开授权已经生效了，无需重复确认。",
 }
 
 // Text 返回固定文字，供工具在说明中引用。

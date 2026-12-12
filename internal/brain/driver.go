@@ -64,6 +64,16 @@ type RateLimitReport struct {
 	Raw         json.RawMessage
 }
 
+// InlineImage 是随首轮 user 提示词直接附带的已压缩图片（用于原生视觉 API 驱动减少 view_image 往返）。
+type InlineImage struct {
+	Ref       string // 如 m4501#0
+	MsgSeq    int64
+	MedID     string
+	MIME      string
+	Data      []byte
+	EstTokens int64
+}
+
 // InvokeRequest 是 Engine 交给具体 Driver 的单段运行参数。
 type InvokeRequest struct {
 	AttemptDir        string
@@ -74,6 +84,7 @@ type InvokeRequest struct {
 	BaselineUsage     ModelUsage
 	SystemPrompt      []byte
 	Prompt            []byte
+	InlineImages      []InlineImage // 仅 main 且原生视觉 API 驱动消费
 	Deadline          time.Time
 	MaxTurns          int
 	MaxOutputTokens   int

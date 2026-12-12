@@ -12,12 +12,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/memory"
 	"github.com/kissnab/claude_bridge/internal/relations"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/visibility"
 )
 
 // CtxGuideV3 是“上下文的读法”（04 §3），上线前定稿。v2 加入 <people>，v3 加入 <digest>。
@@ -46,9 +49,9 @@ var ErrNoIdentity = errors.New("基础身份文件不存在")
 // Config 是组装的参数 [初始值，04 §5.1、§11]。
 type Config struct {
 	IdentityPath                                 string
-	EarlierPrivate, EarlierGroup                 int
-	NewMessages, Triggers, TriggerEach           int
-	Earlier, Quoted, QuotedEach, Sending, People int
+	EarlierPrivate, EarlierGroup                           int
+	NewMessages, Triggers, TriggerEach                     int
+	Earlier, Quoted, QuotedEach, Sending, People, Memories int
 	// 积压概要（04 §4.7）：区段上限；门槛（条数或 token）；交给模型的输入上限；有效输出的最少字数；模型
 	Digest, DigestMinMsgs, DigestMinTokens, DigestInputMax, DigestMinRunes int
 	DigestModel                                                            string
@@ -59,15 +62,15 @@ type Config struct {
 
 // DefaultConfig 是初始值。
 func DefaultConfig() Config {
-	return Config{EarlierPrivate: 8, EarlierGroup: 12, NewMessages: 4000, Triggers: 3000, TriggerEach: 600, Earlier: 1000, Quoted: 600, People: 800,
-		QuotedEach: 300, Sending: 600, SendingEach: 150, Notice: 300, Context: 300, Total: 8600,
+	return Config{EarlierPrivate: 8, EarlierGroup: 12, NewMessages: 4000, Triggers: 3000, TriggerEach: 600, Earlier: 1000, Quoted: 600, People: 800, Memories: 1000,
+		QuotedEach: 300, Sending: 600, SendingEach: 150, Notice: 300, Context: 300, Total: 9600,
 		Digest: 600, DigestMinMsgs: 30, DigestMinTokens: 2000, DigestInputMax: 30000, DigestMinRunes: 20, DigestModel: "claude-haiku-5-5", AttrMax: 20, ForwardNodes: 10,
 		QuoteExcerpt: 30, MinPartial: 50, HeldEchoWait: 15 * time.Second}
 }
 
 // Validate 是启动时的预算配置校验（04 §5.4）。
 func (c Config) Validate() error {
-	sum := c.NewMessages + c.Earlier + c.Quoted + c.Sending + c.Notice + c.Context + c.People + c.Digest
+	sum := c.NewMessages + c.Earlier + c.Quoted + c.Sending + c.Notice + c.Context + c.People + c.Memories + c.Digest
 	switch {
 	case sum > c.Total:
 		return fmt.Errorf("CTX_BUDGET_CONFIG：各区段上限之和 %d 超过总上限 %d", sum, c.Total)
@@ -87,9 +90,13 @@ type Builder struct {
 	cfg   Config
 	id    core.Identity
 	clock core.Clock
-	rel   *relations.Store
-	dig   Digester          // 为空时不做积压概要
-	media MediaStatusSource // 为空时默认查 b.db 的 media_refs
+	rel           *relations.Store
+	dig           Digester            // 为空时不做积压概要
+	media         MediaStatusSource   // 为空时默认查 b.db 的 media_refs
+	mem           MemorySearcher      // 为空时不做记忆自动召回（07 §5.3）
+	selfAwareness SelfAwarenessSource // 为空时不注入 <self_awareness>
+	memMu         sync.Mutex
+	memAuds       map[string]visibility.Audience // manifest_id -> 自动召回时的受众，供 MarkSubmitted 交付复查（M-C03）
 }
 
 // SetMediaStatus 覆盖媒体状态查询源（回放空间用于注入样例媒体映射，IMG-02）。
@@ -138,7 +145,28 @@ func (b *Builder) SystemFor(visionEnabled bool) ([]byte, string, map[string]stri
 	}
 	guide := []byte(guideText)
 	parts := map[string]string{"identity": hash(ident), "format": brain.FormatV2a + ":" + hash(format), "ctxguide": guideTag + ":" + hash(guide)}
-	sys := strings.TrimSpace(string(ident)) + "\n\n" + string(format) + "\n\n" + string(guide) + "\n"
+	var sysBld strings.Builder
+	sysBld.WriteString(strings.TrimSpace(string(ident)))
+	if b.selfAwareness != nil {
+		if sa, err := b.selfAwareness(); err == nil {
+			sa = strings.TrimSpace(sa)
+			if sa != "" {
+				if Tokens(sa) > selfAwarenessBudgetTokens {
+					sa = truncateTokens(sa, selfAwarenessBudgetTokens)
+				}
+				parts["self_awareness"] = hash([]byte(sa))
+				sysBld.WriteString("\n\n<self_awareness>\n")
+				sysBld.WriteString(sa)
+				sysBld.WriteString("\n</self_awareness>")
+			}
+		}
+	}
+	sysBld.WriteString("\n\n")
+	sysBld.WriteString(string(format))
+	sysBld.WriteString("\n\n")
+	sysBld.WriteString(string(guide))
+	sysBld.WriteString("\n")
+	sys := sysBld.String()
 	return []byte(sys), hash([]byte(sys)), parts, nil
 }
 
@@ -156,7 +184,10 @@ type BuildSpec struct {
 	FromSeq           int64  // 处理位置（不含）
 	ToSeq             int64  // 范围末尾（含）
 	Triggers          []int64
-	VisionEnabled     bool // 当前活动大脑/候选是否支持看图（10 §4.2、§7.1）
+	VisionEnabled     bool      // 当前活动大脑/候选是否支持看图（10 §4.2、§7.1）
+	Cutoff            int64     // 可选：回放历史截止消息序号
+	CutoffTime        time.Time // 可选：回放历史截止时间
+	CutoffPublishedAt int64     // 可选：回放历史截止发布时间戳 UTC ms（MR-07 / M-C07）
 }
 
 // BuildResult 是组装的结果。
@@ -499,6 +530,13 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 	}
 	items = append(items, peopleItems...)
 
+	// <memories>：按需自动召回长期记忆（07 §5.3）
+	memText, memItems, memAud, err := b.recallMemories(ctx, spec, msgs)
+	if err != nil {
+		return nil, err
+	}
+	items = append(items, memItems...)
+
 	// <earlier>：新建会话时带处理位置之前最近的几条（04 §4.1）
 	var earlier strings.Builder
 	if spec.NewSession {
@@ -586,7 +624,7 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 	items = append(items, noticeItems...)
 	items = append(items, depItems...)
 	pl := &Plan{spec: spec, now: now, ctxText: ctxText.String(), noticeText: noticeText, preNotes: peopleNotes, omitNotes: omitNotes, postNotes: notes,
-		omittedN: omitted + floodN, peopleText: peopleText, earlier: earlier.String(), quoted: quoted.String(), newMessages: nm.String(), sendText: sendText,
+		omittedN: omitted + floodN, peopleText: peopleText, memoriesText: memText, memAud: memAud, earlier: earlier.String(), quoted: quoted.String(), newMessages: nm.String(), sendText: sendText,
 		items: items, held: held}
 	b.planDigest(pl, r, omittedMsgs, injected)
 	pl.EstTokens = int64(Tokens(pl.render("", true)))
@@ -821,15 +859,67 @@ func (b *Builder) Deps(ctx context.Context, q store.Querier, manifest string) ([
 	return out, err
 }
 
-// MarkSubmitted 在 03 的交付登记事务中调用（04 §2、03 §5 第 6 步）：清单标为已提交。
-// P1 的上下文中只有当前会话自己的内容和关系网，没有跨会话的受限来源，所以接触集不需要登记（00 §8.5，P2 的记忆起才有）。
+// MarkSubmitted 在 03 的交付登记事务中调用（04 §2、03 §5 第 6 步）：清单标为已提交，
+// 并在同一写事务内对实际进入上下文（outcome='included'）的记忆完成来源复查、接触集登记与私聊注入标记（M-C03 / M-C04）。
 func (b *Builder) MarkSubmitted(ctx context.Context, tx *store.Tx, manifest string, at time.Time) error {
-	_, err := store.Update[store.Manifest](ctx, tx, map[string]any{"delivery": "submitted", "submitted_at": store.Ms(at)}, "manifest_id = ? AND delivery = ?", manifest, "built")
-	return err
+	if _, err := store.Update[store.Manifest](ctx, tx, map[string]any{"delivery": "submitted", "submitted_at": store.Ms(at)}, "manifest_id = ? AND delivery = ?", manifest, "built"); err != nil {
+		return err
+	}
+	m, ok, err := store.Get[store.Manifest](ctx, tx, "manifest_id = ?", manifest)
+	if err != nil || !ok {
+		return err
+	}
+	its, err := store.List[store.ManifestItem](ctx, tx, "idx", 0, "manifest_id = ? AND item_kind IN ? AND outcome = ?", manifest, []string{"memory", "private_memory"}, "included")
+	if err != nil {
+		return err
+	}
+	if len(its) == 0 {
+		return nil
+	}
+	delivered := make([]memory.DeliveredMemory, 0, len(its))
+	for _, it := range its {
+		delivered = append(delivered, memory.DeliveredMemory{
+			MemID:              it.Key,
+			VerID:              it.Ref,
+			IsPrivateInjection: it.Kind == "private_memory",
+		})
+	}
+	if mc, ok := b.mem.(MemoryCommitter); ok {
+		b.memMu.Lock()
+		aud := b.memAuds[manifest]
+		b.memMu.Unlock()
+		if err := mc.CommitDeliveredMemoriesTx(ctx, tx, m.SesID, m.AttID, aud, "", delivered, at); err != nil {
+			return err
+		}
+		return nil
+	}
+	// 兜底：若测试注入的 mock 未实现 MemoryCommitter，仍落库接触集
+	hasPriv := false
+	for _, d := range delivered {
+		kind := "memory"
+		if d.IsPrivateInjection {
+			kind = "private_memory"
+			hasPriv = true
+		}
+		if err := store.Insert(ctx, tx, &store.Injection{SesID: m.SesID, Kind: kind, Key: d.MemID, Ref: d.VerID, Outcome: "included", AttID: m.AttID, At: at}); err != nil {
+			return err
+		}
+	}
+	if hasPriv && m.SesID != "" {
+		if _, err := store.Update[store.Session](ctx, tx,
+			map[string]any{"first_private_injection_at": store.Ms(at)},
+			"ses_id = ? AND first_private_injection_at = 0", m.SesID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Settle 在尝试结束时调用（04 §2）：成功时写入会话已带入的内容和确认的说明，删除已补入的暂缓回声。
 func (b *Builder) Settle(ctx context.Context, tx *store.Tx, manifest string, succeeded bool) error {
+	b.memMu.Lock()
+	delete(b.memAuds, manifest)
+	b.memMu.Unlock()
 	m, ok, err := store.Get[store.Manifest](ctx, tx, "manifest_id = ?", manifest)
 	if err != nil || !ok {
 		return err
@@ -873,6 +963,8 @@ func (b *Builder) Settle(ctx context.Context, tx *store.Tx, manifest string, suc
 			if err := store.Insert(ctx, tx, &store.Injection{SesID: m.SesID, Kind: "digest", Key: it.Key, Ref: it.Ref, Outcome: it.Outcome, AttID: m.AttID, At: now}); err != nil {
 				return err
 			}
+		case it.Kind == "memory" || it.Kind == "private_memory":
+			// 记忆接触集已在 MarkSubmitted 交付登记事务内落库（M-C03 / M-C04），此处不重复写入
 		case it.Kind == "notice" && it.Outcome == "included":
 			ver, _ := strconv.Atoi(it.Ref[strings.LastIndex(it.Ref, "@")+1:])
 			if _, err := store.Delete[store.NoticeAck](ctx, tx, "ses_id = ? AND out_id = ?", m.SesID, it.Key); err != nil {

@@ -182,6 +182,30 @@ func encodeMessages(msgs []wireMessage) []map[string]any {
 				obj["tool_calls"] = m.ToolCalls
 			}
 			out = append(out, obj)
+		case "user":
+			if len(m.Images) > 0 {
+				parts := make([]map[string]any, 0, 1+len(m.Images))
+				if m.Content != "" {
+					parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+				}
+				for _, im := range m.Images {
+					parts = append(parts, map[string]any{
+						"type": "image_url",
+						"image_url": map[string]any{
+							"url": fmt.Sprintf("data:%s;base64,%s", im.MIME, im.Data),
+						},
+					})
+				}
+				out = append(out, map[string]any{
+					"role":    "user",
+					"content": parts,
+				})
+			} else {
+				out = append(out, map[string]any{
+					"role":    "user",
+					"content": m.Content,
+				})
+			}
 		default:
 			out = append(out, map[string]any{"role": m.Role, "content": m.Content})
 		}

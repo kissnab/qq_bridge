@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -333,6 +334,23 @@ type Config struct {
 		MaxEdge     int      `toml:"max_edge" json:"max_edge"`
 		JPEGQuality int      `toml:"jpeg_quality" json:"jpeg_quality"`
 	} `toml:"media" json:"media"`
+
+	Embedding EmbeddingConfig `toml:"embedding" json:"embedding"`
+}
+
+// EmbeddingConfig 是本地/内网 OpenAI 兼容 embedding 服务配置（07 §4.2 / P-18 / T-65）。
+type EmbeddingConfig struct {
+	Enabled                  bool     `toml:"enabled" json:"enabled"`
+	BaseURL                  string   `toml:"base_url" json:"base_url"`
+	AllowRemote              bool     `toml:"allow_remote" json:"allow_remote"`
+	APIKeyEnv                string   `toml:"api_key_env" json:"api_key_env"`
+	Model                    string   `toml:"model" json:"model"`
+	Timeout                  Duration `toml:"timeout" json:"timeout"`
+	FTSThreshold             float64  `toml:"fts_threshold" json:"fts_threshold"`
+	VecThreshold             float64  `toml:"vec_threshold" json:"vec_threshold"`
+	SpeakerTopicFTSThreshold float64  `toml:"speaker_topic_fts_threshold" json:"speaker_topic_fts_threshold"`
+	SpeakerTopicVecThreshold float64  `toml:"speaker_topic_vec_threshold" json:"speaker_topic_vec_threshold"`
+	BatchSize                int      `toml:"batch_size" json:"batch_size"`
 }
 
 // Defaults 返回所有初始值。config.toml 中没写的项保持这些值。
@@ -393,6 +411,15 @@ func Defaults() Config {
 	c.Media.MaxDiskMB = 1024
 	c.Media.MaxEdge = 1024
 	c.Media.JPEGQuality = 82
+	c.Embedding.Enabled = false
+	c.Embedding.AllowRemote = false
+	c.Embedding.Model = "bge-m3"
+	c.Embedding.Timeout = dur(3 * time.Second)
+	c.Embedding.FTSThreshold = 0.15
+	c.Embedding.VecThreshold = 0.58
+	c.Embedding.SpeakerTopicFTSThreshold = 0.22
+	c.Embedding.SpeakerTopicVecThreshold = 0.62
+	c.Embedding.BatchSize = 32
 	return c
 }
 
@@ -538,7 +565,69 @@ func (c Config) Validate() error {
 			bad("brain.digest_provider 不支持 %q", c.Brain.DigestProvider)
 		}
 	}
+	if c.Embedding.Timeout.Duration <= 0 {
+		bad("embedding.timeout 必须大于 0")
+	}
+	if c.Embedding.FTSThreshold < 0 || c.Embedding.FTSThreshold > 1 {
+		bad("embedding.fts_threshold 必须在 0..1 之间")
+	}
+	if c.Embedding.VecThreshold < 0 || c.Embedding.VecThreshold > 1 {
+		bad("embedding.vec_threshold 必须在 0..1 之间")
+	}
+	if c.Embedding.SpeakerTopicFTSThreshold < 0 || c.Embedding.SpeakerTopicFTSThreshold > 1 {
+		bad("embedding.speaker_topic_fts_threshold 必须在 0..1 之间")
+	}
+	if c.Embedding.SpeakerTopicVecThreshold < 0 || c.Embedding.SpeakerTopicVecThreshold > 1 {
+		bad("embedding.speaker_topic_vec_threshold 必须在 0..1 之间")
+	}
+	if c.Embedding.BatchSize <= 0 || c.Embedding.BatchSize > 256 {
+		bad("embedding.batch_size 必须在 1..256 之间")
+	}
+	if c.Embedding.Enabled {
+		if err := validateHTTPURL(c.Embedding.BaseURL); err != nil {
+			bad("embedding.base_url 非法：%v", err)
+		} else if !c.Embedding.AllowRemote && !IsLocalOrIntranetURL(c.Embedding.BaseURL) {
+			bad("embedding.base_url 必须是本地回环或内网地址（P-18）；如确需访问公网请显式设置 embedding.allow_remote = true")
+		}
+		if strings.TrimSpace(c.Embedding.Model) == "" {
+			bad("embedding.model 不能为空")
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// IsLocalOrIntranetIP 判断 IP 是否属于本地回环、RFC1918/ULA 私网或链路本地单播地址（P-18）。
+func IsLocalOrIntranetIP(ip net.IP) bool {
+	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+// IsLocalOrIntranetURL 判断 URL 主机名是否属于本地/内网地址或 Docker 同网服务名（P-18）。
+func IsLocalOrIntranetURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return IsLocalOrIntranetIP(ip)
+	}
+	// Docker Compose 同网络服务名（不含点号的单标签主机名，如 embedding、ollama）
+	return !strings.Contains(h, ".")
 }
 
 func validateHTTPURL(raw string) error {

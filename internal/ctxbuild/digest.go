@@ -11,6 +11,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/visibility"
 )
 
 // 组装分三步（04 §4.7.2）：Plan（取舍，只读）→ 需要时 Digest（积压概要，可能调用一次便宜模型）→ Compose（成文、写清单）。
@@ -78,8 +79,10 @@ type Plan struct {
 	omitNotes   []string // “省略了 N 条”“有人连续发了很多消息”
 	postNotes   []string
 	omittedN    int
-	peopleText  string
-	earlier     string
+	peopleText   string
+	memoriesText string
+	memAud       visibility.Audience
+	earlier      string
 	quoted      string
 	newMessages string
 	sendText    string
@@ -310,6 +313,7 @@ func (pl *Plan) render(digest string, withOmit bool) string {
 	sec("context", pl.ctxText)
 	sec("system_notice", strings.Join(notice, "\n"))
 	sec("people", pl.peopleText)
+	sec("memories", pl.memoriesText)
 	sec("earlier", pl.earlier)
 	p.WriteString(digest)
 	sec("quoted", pl.quoted)
@@ -378,6 +382,14 @@ func (b *Builder) Compose(ctx context.Context, pl *Plan) (BuildResult, error) {
 		}
 		return nil
 	})
+	if err == nil && pl.memAud.Chat != "" {
+		b.memMu.Lock()
+		if b.memAuds == nil {
+			b.memAuds = map[string]visibility.Audience{}
+		}
+		b.memAuds[res.ManifestID] = pl.memAud
+		b.memMu.Unlock()
+	}
 	return res, err
 }
 

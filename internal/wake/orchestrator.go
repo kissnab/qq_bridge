@@ -13,6 +13,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
 	"github.com/kissnab/claude_bridge/internal/gateway"
+	"github.com/kissnab/claude_bridge/internal/media"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/usage"
 )
@@ -48,6 +49,11 @@ type Notifier interface {
 	OnPublished(ctx context.Context, chat core.ChatKey, wak, kind string)
 }
 
+// BatchPublisher 是 07 的批次发布接口：在发布事务内原子发布本批暂存记忆与想法便签。
+type BatchPublisher interface {
+	PublishBatchTx(ctx context.Context, tx *store.Tx, batID string, now time.Time) (int, error)
+}
+
 // Config 是编排的参数 [初始值]。
 type Config struct {
 	Slots          int
@@ -70,7 +76,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{Slots: 2, MaxAttempts: 2, MaxTurns: 8, AttemptTimeout: 120 * time.Second, ModelChat: "claude-opus-5-5", ModelChatLow: "claude-sonnet-5-5",
 		BackoffDefault: 5 * time.Second, BackoffServer: 30 * time.Second, DeliveryRetry: 30 * time.Second, StopWait: 30 * time.Second,
-		IdleCache: 55 * time.Minute, IdleLong: 6 * time.Hour, IdleCacheTokens: 20000, TooLongToken: 40000, MaxToolCalls: 4}
+		IdleCache: 55 * time.Minute, IdleLong: 6 * time.Hour, IdleCacheTokens: 20000, TooLongToken: 40000, MaxToolCalls: 6}
 }
 
 // Deps 是编排器的依赖。
@@ -82,6 +88,8 @@ type Deps struct {
 	Ledger   *usage.Ledger
 	Stager   Stager
 	Gateway  ToolGateway // 为空时不开放工具
+	Memory   BatchPublisher
+	Media    media.Viewer // 可选：原生视觉 API 驱动首轮自动内联直接发给她的图片
 	Notifier Notifier
 	Identity core.Identity
 	Config   Config

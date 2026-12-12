@@ -60,9 +60,21 @@ func (geminiCodec) EncodeRequest(in wireRequest) ([]byte, error) {
 				sysParts = append(sysParts, map[string]any{"text": m.Content})
 			}
 		case "user":
+			parts := make([]map[string]any, 0, 1+len(m.Images))
+			if m.Content != "" || len(m.Images) == 0 {
+				parts = append(parts, map[string]any{"text": m.Content})
+			}
+			for _, im := range m.Images {
+				parts = append(parts, map[string]any{
+					"inlineData": map[string]any{
+						"mimeType": im.MIME,
+						"data":     im.Data,
+					},
+				})
+			}
 			contents = append(contents, map[string]any{
 				"role":  "user",
-				"parts": []map[string]any{{"text": m.Content}},
+				"parts": parts,
 			})
 		case "assistant":
 			parts := make([]map[string]any, 0, 1+len(m.ToolCalls))
