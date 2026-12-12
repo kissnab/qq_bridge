@@ -882,7 +882,12 @@ async function validateOrSaveConfig(save, forceMode = null) {
     state.rawToml = res.raw;
     renderConfigToUI();
     updateBanners(res.restart_needed, true, '');
-    toast('config.toml 已保存，重启 bridge 后生效', 'ok');
+    if (res.brain_reloaded) {
+      toast('config.toml 已保存，并已自动热重载大脑模型配置 ✓', 'ok', 4500);
+      refreshStatus(false);
+    } else {
+      toast('config.toml 已保存，重启 bridge 后生效', 'ok');
+    }
     return true;
   } catch (e) {
     toast(e.message, 'err', 6000);

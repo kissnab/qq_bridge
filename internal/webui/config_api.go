@@ -13,6 +13,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/kissnab/claude_bridge/internal/config"
+	"github.com/kissnab/claude_bridge/internal/ops"
 )
 
 // DialectPreset 为前端提供开箱即用的方言模板，不改变后端校验逻辑。
@@ -255,27 +256,40 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.fileMu.Lock()
-	defer s.fileMu.Unlock()
-
 	cfgPath := s.configPath()
 	// 写前备份一份 .bak，方便必要时手动回退
 	if old, rerr := os.ReadFile(cfgPath); rerr == nil && len(old) > 0 {
 		_ = atomicWriteFile(cfgPath+".bak", old, 0o644)
 	}
 	if err := writePreservingInode(cfgPath, tomlBytes, 0o644); err != nil {
+		s.fileMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "写入 config.toml 失败："+err.Error())
 		return
 	}
+	s.fileMu.Unlock()
 	s.log.Info("已保存 config.toml", "mode", req.Mode, "provider", cfg.Brain.Provider, "api_count", len(cfg.Brain.API))
+
+	// 若 bridge 正在运行，顺手触发一次 /brain reload 同步数据库 brain_runtime 中的驱动与模型；
+	// 失败不阻断保存（例如 bridge 未启动，或新增了需重启才注册的新 API 端点）。
+	brainReloaded := false
+	brainReloadMsg := ""
+	if resp, rerr := ops.CallCtl(s.sockPath(), []string{"brain", "reload"}, 3*time.Second); rerr == nil {
+		brainReloadMsg = strings.TrimSpace(resp.Text)
+		if strings.HasPrefix(brainReloadMsg, "已按 config.toml 重载大脑") {
+			brainReloaded = true
+		}
+	}
 
 	if cfg.Brain.API == nil {
 		cfg.Brain.API = map[string]config.APIBrainConfig{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"config":         cfg,
-		"raw":            string(tomlBytes),
-		"restart_needed": s.isRestartNeeded(),
+		"ok":               true,
+		"config":           cfg,
+		"raw":              string(tomlBytes),
+		"restart_needed":   s.isRestartNeeded(),
+		"brain_reloaded":   brainReloaded,
+		"brain_reload_msg": brainReloadMsg,
 	})
 }
 
