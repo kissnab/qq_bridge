@@ -30,7 +30,7 @@ type BrainStates struct {
 	clock    core.Clock
 	rt       *RuntimeStore
 	ledger   *usage.Ledger
-	onChange func(from, to, reason string) // 12：状态变化时告警
+	onChange func(context.Context, string, string, string) // 12：状态变化时告警
 
 	// probeMu 保护按 provider 维度的独立概要内存探测表（R2-a）。
 	// 统一锁序：SQLite 单写事务 db.Write -> probeMu，严禁在持 probeMu 时开启 db.Write。
@@ -189,7 +189,7 @@ func (b *BrainStates) FinishDigestGate(ctx context.Context, lease DigestGateLeas
 				return err
 			}
 			if prov == b.activeProvider() {
-				b.changed(BrainLimited, BrainHealthy, "digest_probe")
+				b.changed(ctx, BrainLimited, BrainHealthy, "digest_probe")
 			}
 			return tx.InsertDecision(wctx, store.Decision{
 				At: now, Module: "05", SubjectType: "brain", SubjectID: "brain:" + prov,
@@ -233,11 +233,11 @@ func (b *BrainStates) resolveLimitedRetryAtTx(ctx context.Context, tx *store.Tx,
 }
 
 // OnChange 设置状态变化的回调（在写入之后调用）。
-func (b *BrainStates) OnChange(f func(from, to, reason string)) { b.onChange = f }
+func (b *BrainStates) OnChange(f func(context.Context, string, string, string)) { b.onChange = f }
 
-func (b *BrainStates) changed(from, to, reason string) {
+func (b *BrainStates) changed(ctx context.Context, from, to, reason string) {
 	if b.onChange != nil && from != to {
-		go b.onChange(from, to, reason)
+		go b.onChange(context.WithoutCancel(ctx), from, to, reason)
 	}
 }
 
@@ -268,7 +268,7 @@ func (b *BrainStates) ResetConfigErrorOnStart(ctx context.Context) error {
 				return err
 			}
 			if ok {
-				b.changed(BrainConfigError, BrainHealthy, "restart")
+				b.changed(ctx, BrainConfigError, BrainHealthy, "restart")
 			}
 		}
 		ps, err := store.List[store.BrainProviderState](ctx, tx, "", 0, "state = ?", BrainConfigError)
@@ -281,7 +281,7 @@ func (b *BrainStates) ResetConfigErrorOnStart(ctx context.Context) error {
 				return err
 			}
 			if ok && p.Provider == b.activeProvider() {
-				b.changed(BrainConfigError, BrainHealthy, "restart")
+				b.changed(ctx, BrainConfigError, BrainHealthy, "restart")
 			}
 		}
 		return nil
@@ -390,7 +390,7 @@ func (b *BrainStates) ReportShared(ctx context.Context, tx *store.Tx, state, rea
 		return err
 	}
 	if cur.State != state {
-		b.changed(cur.State, state, reason)
+		b.changed(ctx, cur.State, state, reason)
 		return tx.InsertDecision(ctx, store.Decision{At: now, Module: "05", SubjectType: "brain", SubjectID: "brain", Outcome: state, Reason: "BRAIN_STATE",
 			Detail: map[string]any{"scope": "shared", "from": cur.State, "reason": reason}})
 	}
@@ -426,7 +426,7 @@ func (b *BrainStates) ReportProvider(ctx context.Context, tx *store.Tx, provider
 	}
 	if cur.State != state {
 		if provider == b.activeProvider() {
-			b.changed(cur.State, state, reason)
+			b.changed(ctx, cur.State, state, reason)
 		}
 		return tx.InsertDecision(ctx, store.Decision{At: now, Module: "05", SubjectType: "brain", SubjectID: "brain:" + provider, Outcome: state, Reason: "BRAIN_STATE",
 			Detail: map[string]any{"provider": provider, "from": cur.State, "reason": reason}})
@@ -454,7 +454,7 @@ func (b *BrainStates) RecoverShared(ctx context.Context, tx *store.Tx, from stri
 	if err != nil || n == 0 {
 		return false, err
 	}
-	b.changed(from, BrainHealthy, "recovered")
+	b.changed(ctx, from, BrainHealthy, "recovered")
 	return true, tx.InsertDecision(ctx, store.Decision{At: b.clock.Now(), Module: "05", SubjectType: "brain", SubjectID: "brain", Outcome: BrainHealthy, Reason: "BRAIN_STATE",
 		Detail: map[string]any{"scope": "shared", "from": from}})
 }
@@ -477,7 +477,7 @@ func (b *BrainStates) RecoverProvider(ctx context.Context, tx *store.Tx, provide
 		return false, err
 	}
 	if provider == b.activeProvider() {
-		b.changed(from, toState, "recovered")
+		b.changed(ctx, from, toState, "recovered")
 	}
 	return true, tx.InsertDecision(ctx, store.Decision{At: b.clock.Now(), Module: "05", SubjectType: "brain", SubjectID: "brain:" + provider, Outcome: toState, Reason: "BRAIN_STATE",
 		Detail: map[string]any{"provider": provider, "from": from}})
@@ -670,7 +670,7 @@ func (b *BrainStates) endProbe(ctx context.Context, provider, att string, r prob
 		}
 		if recovered {
 			if provider == b.activeProvider() {
-				b.changed(BrainLimited, BrainHealthy, "probe")
+				b.changed(ctx, BrainLimited, BrainHealthy, "probe")
 			}
 			return tx.InsertDecision(ctx, store.Decision{At: now, Module: "05", SubjectType: "brain", SubjectID: "brain:" + provider, Outcome: BrainHealthy, Reason: "BRAIN_STATE",
 				Detail: map[string]any{"provider": provider, "from": BrainLimited, "via": "probe", "att": att}})

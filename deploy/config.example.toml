@@ -74,3 +74,11 @@ url = "ws://llbot:3001"    # 默认对接 llbot；若用 napcat 改为 ws://napc
 # [backfill]
 # max_messages = 300
 # max_age = "24h"
+
+# [reflect]
+# enabled = true
+# cutoff_time = "04:00"    # Asia/Shanghai
+# min_episode_msgs = 4
+# max_episodes_in_ctx = 3
+# max_self_chars = 2000
+# export_dir = "mind"      # 相对 data 目录，目录切换要求同一文件系统，不能独立挂载

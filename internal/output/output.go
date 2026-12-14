@@ -73,6 +73,9 @@ func (s *Sender) kick() {
 
 // SendSystem 写一行系统消息（06 §2.1）：不进入批次，没有唤醒、尝试和会话，只发往维护者私聊。
 func (s *Sender) SendSystem(ctx context.Context, text string) (string, error) {
+	if core.QQForbidden(ctx) {
+		return "", errors.New("内部任务禁止 QQ 外发")
+	}
 	now := s.clock.Now()
 	o := store.Outbox{ID: core.NewID("out"), Source: "system", Chat: s.id.MaintainerChat(), Kind: "text", Text: text,
 		State: store.OutPending, PublishedAt: now, ExpiresAt: now.Add(s.cfg.Send.ExpireSystem.Duration)}

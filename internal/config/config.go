@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -243,8 +244,19 @@ func (d Duration) MarshalText() ([]byte, error) { return []byte(d.Duration.Strin
 
 func dur(d time.Duration) Duration { return Duration{d} }
 
+// ReflectConfig 控制阶段摘要、每日复盘与阅读版导出。
+type ReflectConfig struct {
+	Enabled          bool   `toml:"enabled" json:"enabled"`
+	CutoffTime       string `toml:"cutoff_time" json:"cutoff_time"`
+	MinEpisodeMsgs   int    `toml:"min_episode_msgs" json:"min_episode_msgs"`
+	MaxEpisodesInCtx int    `toml:"max_episodes_in_ctx" json:"max_episodes_in_ctx"`
+	MaxSelfChars     int    `toml:"max_self_chars" json:"max_self_chars"`
+	ExportDir        string `toml:"export_dir" json:"export_dir"`
+}
+
 // Config 是 config.toml 的全部内容。字段的初始值见各模块文件的“配置”一节。
 type Config struct {
+	Reflect ReflectConfig `toml:"reflect" json:"reflect"`
 	Identity struct {
 		SelfQQ       int64    `toml:"self_qq" json:"self_qq"`
 		MaintainerQQ int64    `toml:"maintainer_qq" json:"maintainer_qq"`
@@ -411,6 +423,7 @@ func Defaults() Config {
 	c.Media.MaxDiskMB = 1024
 	c.Media.MaxEdge = 1024
 	c.Media.JPEGQuality = 82
+	c.Reflect = ReflectConfig{Enabled: true, CutoffTime: "04:00", MinEpisodeMsgs: 4, MaxEpisodesInCtx: 3, MaxSelfChars: 2000, ExportDir: "mind"}
 	c.Embedding.Enabled = false
 	c.Embedding.AllowRemote = false
 	c.Embedding.Model = "bge-m3"
@@ -564,6 +577,20 @@ func (c Config) Validate() error {
 		if _, ok := c.BrainProfileFor(c.Brain.DigestProvider); !ok {
 			bad("brain.digest_provider 不支持 %q", c.Brain.DigestProvider)
 		}
+	}
+	r := c.Reflect
+	if _, err := time.Parse("15:04", r.CutoffTime); err != nil || len(r.CutoffTime) != 5 {
+		bad("reflect.cutoff_time 必须为 HH:MM")
+	}
+	if r.MinEpisodeMsgs < 1 || r.MaxEpisodesInCtx < 0 || r.MaxSelfChars < 1 || r.MaxSelfChars > 2000 {
+		bad("reflect 摘要门槛须为正，注入数量不能为负，自我认知长度限 1..2000")
+	}
+	if !filepath.IsLocal(r.ExportDir) || filepath.Clean(r.ExportDir) != r.ExportDir || strings.TrimSpace(r.ExportDir) == "" || r.ExportDir == "." {
+		bad("reflect.export_dir 必须是 data 下的相对目录")
+	}
+	switch strings.Split(r.ExportDir, string(filepath.Separator))[0] {
+	case "run", "agent.db", "wakes", "ws", "claude", "agy", "media", "replay", "status.json":
+		bad("reflect.export_dir 与程序数据目录冲突")
 	}
 	if c.Embedding.Timeout.Duration <= 0 {
 		bad("embedding.timeout 必须大于 0")

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"unicode"
+	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
 )
@@ -30,6 +31,16 @@ func (t *Tx) unindexText(ctx context.Context, seq int64, text string) error {
 
 // SearchText 全文搜索一个会话的聊天消息（只有 kind=chat 在索引中），返回消息序号，新的在前。
 func (db *DB) SearchText(ctx context.Context, chat core.ChatKey, query string, limit int) ([]int64, error) {
+	return db.SearchHistory(ctx, chat, query, limit, HistoryWindow{})
+}
+
+type HistoryWindow struct {
+	Reflection bool
+	Cutoff, CutoffAt, Ref int64
+	Before time.Time
+}
+
+func (db *DB) SearchHistory(ctx context.Context, chat core.ChatKey, query string, limit int, w HistoryWindow) ([]int64, error) {
 	terms := strings.Fields(Bigrams(query))
 	if len(terms) == 0 {
 		return nil, nil
@@ -38,9 +49,22 @@ func (db *DB) SearchText(ctx context.Context, chat core.ChatKey, query string, l
 		terms[i] = `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 	}
 	var out []int64
-	err := db.read(ctx).Raw(`SELECT m.msg_seq FROM messages_fts f JOIN messages m ON m.msg_seq = f.rowid
-		WHERE messages_fts MATCH ? AND m.chat = ? AND m.kind = 'chat' ORDER BY m.msg_seq DESC LIMIT ?`,
-		strings.Join(terms, " AND "), string(chat), limit).Scan(&out).Error
+	sql := `SELECT m.msg_seq FROM messages_fts f JOIN messages m ON m.msg_seq = f.rowid
+		WHERE messages_fts MATCH ? AND m.chat = ? AND m.kind = 'chat' AND m.recalled_at=0`
+	args := []any{strings.Join(terms, " AND "), string(chat)}
+	if w.Reflection {
+		sql += " AND m.msg_seq<=? AND m.received_at<?"
+		args = append(args, w.Cutoff, w.CutoffAt)
+		if w.Ref > 0 {
+			sql += " AND m.msg_seq=?"
+			args = append(args, w.Ref)
+		}
+	}
+	if !w.Before.IsZero() {
+		sql += " AND m.platform_time<?"
+		args = append(args, Ms(w.Before))
+	}
+	err := db.read(ctx).Raw(sql+" ORDER BY m.msg_seq DESC LIMIT ?", append(args, limit)...).Scan(&out).Error
 	return out, err
 }
 

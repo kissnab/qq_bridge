@@ -4,6 +4,8 @@ package gateway
 type ControlID string
 
 const (
+	CtlAfterCutoff ControlID = "after_cutoff"
+	CtlPrivateSource ControlID = "private_source"
 	CtlNotFound      ControlID = "not_found"
 	CtlLimit         ControlID = "limit"
 	CtlBudgetClosing ControlID = "budget_closing"
@@ -36,6 +38,8 @@ const (
 )
 
 var controlText = map[ControlID]string{
+	CtlAfterCutoff: "HIST_AFTER_CUTOFF",
+	CtlPrivateSource: "SELF_DOC_PRIVATE_SOURCE_FORBIDDEN",
 	CtlNotFound:      "没有找到。",
 	CtlLimit:         "这次能用的工具次数已经用完了，请根据已有的信息直接给出回复。",
 	CtlBudgetClosing: "额度不够再继续查了，请根据已有的信息直接给出回复。",

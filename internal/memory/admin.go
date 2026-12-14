@@ -107,7 +107,7 @@ func (s *Service) RevokeMemory(ctx context.Context, memID, reason string) (Revok
 		if err := store.Insert(ctx, tx, &mv); err != nil {
 			return err
 		}
-		if err := upsertEntityHeadTx(ctx, tx, "memory", m.MemID, newVerID, true, now, maintBatID); err != nil {
+		if err := UpsertEntityHeadTx(ctx, tx, "memory", m.MemID, newVerID, true, now, maintBatID); err != nil {
 			return err
 		}
 		if _, err := store.Update[store.Memory](ctx, tx, map[string]any{
@@ -140,6 +140,7 @@ func (s *Service) RevokeMemory(ctx context.Context, memID, reason string) (Revok
 		out.Revoked = []string{m.MemID}
 		out.DerivedWarnings = derived
 		out.LostSessions = lost
+		if s.OnPublished != nil { if err := s.OnPublished(ctx, tx); err != nil { return err } }
 		return tx.InsertDecision(ctx, store.Decision{
 			At: now, Module: "07", SubjectType: "memory", SubjectID: m.MemID,
 			Outcome: "revoked", Reason: "MEM_REVOKED",
@@ -253,7 +254,7 @@ func (s *Service) RevokeBatch(ctx context.Context, batID string, skipMoved bool,
 				if err := store.Insert(ctx, tx, &delMV); err != nil {
 					return err
 				}
-				if err := upsertEntityHeadTx(ctx, tx, "memory", t.mv.MemID, newVerID, true, now, maintBatID); err != nil {
+				if err := UpsertEntityHeadTx(ctx, tx, "memory", t.mv.MemID, newVerID, true, now, maintBatID); err != nil {
 					return err
 				}
 				if _, err := store.Update[store.Memory](ctx, tx, map[string]any{
@@ -327,7 +328,7 @@ func (s *Service) RevokeBatch(ctx context.Context, batID string, skipMoved bool,
 						return err
 					}
 				}
-				if err := upsertEntityHeadTx(ctx, tx, "memory", t.mv.MemID, newVerID, restoreDeleted, now, maintBatID); err != nil {
+				if err := UpsertEntityHeadTx(ctx, tx, "memory", t.mv.MemID, newVerID, restoreDeleted, now, maintBatID); err != nil {
 					return err
 				}
 				subJSON, _ := json.Marshal(nonNilStrings(v0.Subjects))
@@ -383,6 +384,7 @@ func (s *Service) RevokeBatch(ctx context.Context, batID string, skipMoved bool,
 		out.Revoked = revokedMemIDs
 		out.DerivedWarnings = derived
 		out.LostSessions = lost
+		if s.OnPublished != nil { if err := s.OnPublished(ctx, tx); err != nil { return err } }
 		return tx.InsertDecision(ctx, store.Decision{
 			At: now, Module: "07", SubjectType: "batch", SubjectID: batID,
 			Outcome: "revoked", Reason: "MEM_BATCH_REVOKED",

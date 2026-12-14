@@ -156,3 +156,50 @@ func TestUpgradeToMultiBrain(t *testing.T) {
 		t.Fatalf("gateway_down bs=%+v ps=%+v", bs2, ps2)
 	}
 }
+
+func TestUpgrade0014UnverifiedBackfill(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "v14.db")
+	w, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := &DB{wsql: w}
+	if err = old.migrateTo(ctx, 14); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO usage_requests(att_id,run_no,msg_id,model,scope,window_key,input,cache_write,cache_read,output,weighted,provisional,at)
+		VALUES('legacy',1,'msg','model','private','old',2,3,4,5,0,0,10)`,
+		`INSERT INTO messages(chat,platform_msg_id,sender,origin,segments_json,text,platform_time,received_at) VALUES
+		('qq:g:1','p','qq:1','realtime','[]','SECRET',1,1),
+		('qq:g:1','q','qq:1','realtime','[]','正常',2,2),
+		('qq:g:1','r','qq:1','realtime','[{"type":"long"}]','旧长文',3,3)`,
+		`INSERT INTO context_manifests(manifest_id,att_id,ses_id,chat,mode,delivery,est_tokens,system_hash,created_at)
+		VALUES('cm','a','s','qq:g:1','new','succeeded',0,'',1)`,
+		`INSERT INTO context_items(manifest_id,idx,section,item_kind,item_key,item_ref,outcome) VALUES
+		('cm',1,'history','backfill','1','m1','included'),
+		('cm',2,'new_messages','msg','2','m2','included'),
+		('cm',3,'earlier','msg','3','m3','included')`,
+	} {
+		if _, err = w.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	in, out, err := UsageTotals(ctx, db, time.UnixMilli(10), time.UnixMilli(11))
+	if err != nil || in != 9 || out != 5 {
+		t.Fatal("旧用量应按原请求时间统计", in, out, err)
+	}
+	rows, err := EpisodeSources(ctx, db, "s")
+	if err != nil || len(rows) != 1 || rows[0].Body != "正常" {
+		t.Fatal(rows, err)
+	}
+}

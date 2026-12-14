@@ -77,3 +77,11 @@ func (id Identity) MaintainerChat() ChatKey { return PrivateChat(id.MaintainerQQ
 
 // IsMaintainerChat 判断会话是否是维护者私聊。
 func (id Identity) IsMaintainerChat(k ChatKey) bool { return k == id.MaintainerChat() }
+
+const (
+	JobSummarize = "summarize"
+	JobReflection = "reflection"
+	JobReflectionDaily = "reflection_daily"
+	JobMindExport = "mind_export"
+	JobVectorSync = "vector_sync"
+)

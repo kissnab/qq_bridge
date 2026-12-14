@@ -101,7 +101,7 @@ func (a *Alerter) Resolve(ctx context.Context, key string) {
 }
 
 func (a *Alerter) notify(ctx context.Context, al store.Alert, text string) {
-	if a.notif == nil {
+	if core.QQForbidden(ctx) || a.notif == nil {
 		return
 	}
 	if _, err := a.notif.SendSystem(ctx, text); err != nil {

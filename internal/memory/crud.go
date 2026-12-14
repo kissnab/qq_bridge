@@ -111,7 +111,7 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 		var curLinks []store.SourceLink
 		var baseVerID string
 		if op == "update" || op == "delete" {
-			mv, lks, headVer, ok, err := s.loadEffectiveMemoryTx(ctx, tx, req.BatID, req.MemID)
+			mv, lks, headVer, ok, err := s.loadEffectiveMemoryTx(ctx, tx, req.BatID, req.MemID, req.Audience.CutoffPublishedAt)
 			if err != nil {
 				return err
 			}
@@ -120,6 +120,10 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 			}
 			if !s.canModifyMemory(ctx, tx, mv, lks, req.Audience) {
 				return fmt.Errorf("%w: 无权修改或删除该记忆", ErrTargetForbidden)
+			}
+			// 全视角输入可以包含任意私聊。保留原记忆及其授权，另建仅复盘可读的版本。
+			if op == "update" && req.Audience.Kind == "reflection" && mv.Visibility != "reflection_only" {
+				return fmt.Errorf("%w: 复盘不得改写聊天可见记忆", ErrTargetForbidden)
 			}
 			curView = mv
 			curLinks = lks
@@ -136,7 +140,7 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 		maxMergedConf := 0.0
 		if len(req.MergeFrom) > 0 {
 			for _, mr := range req.MergeFrom {
-				mv, lks, headVer, ok, err := s.loadEffectiveMemoryTx(ctx, tx, req.BatID, mr.MemID)
+				mv, lks, headVer, ok, err := s.loadEffectiveMemoryTx(ctx, tx, req.BatID, mr.MemID, req.Audience.CutoffPublishedAt)
 				if err != nil {
 					return err
 				}
@@ -201,7 +205,7 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 			if err := store.Insert(ctx, tx, &mv); err != nil {
 				return err
 			}
-			if err := stageEntityOp(ctx, tx, req.BatID, req.TcID, "memory", memID, baseVerID, verID, "delete", now); err != nil {
+			if err := StageEntityOp(ctx, tx, req.BatID, req.TcID, "memory", memID, baseVerID, verID, "delete", now); err != nil {
 				return err
 			}
 			out = SaveMemoryResult{MemID: memID, VerID: verID, Op: "delete"}
@@ -214,6 +218,9 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 		vis := curView.Visibility
 		if op == "create" {
 			sourceChat = req.Audience.Chat
+			if req.Audience.Kind == "reflection" && len(allLinks) > 0 {
+				sourceChat = allLinks[0].SourceChat
+			}
 			if sourceChat == "" {
 				sourceChat = "self"
 			}
@@ -233,6 +240,10 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 			if lk.Visibility == "private" && vis != "self_only" {
 				vis = "private"
 			}
+		}
+
+		if req.Audience.Kind == "reflection" {
+			vis = "reflection_only"
 		}
 
 		// 置信度按 evidence_kind 硬上限截断；复盘合并不得提升置信度
@@ -286,13 +297,13 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 				return err
 			}
 		}
-		if err := stageEntityOp(ctx, tx, req.BatID, req.TcID, "memory", memID, baseVerID, verID, op, now); err != nil {
+		if err := StageEntityOp(ctx, tx, req.BatID, req.TcID, "memory", memID, baseVerID, verID, op, now); err != nil {
 			return err
 		}
 
-		// 7. 若有 merge_from，把旧源记忆暂存为 delete 墓碑并写入冲突基线
+		// 7. 复盘派生仅替代复盘专用源，聊天可见源保留原版本及检索入口。
 		for _, mb := range mergeBases {
-			if mb.memID == memID {
+			if mb.memID == memID || mb.view.Visibility != "reflection_only" {
 				continue
 			}
 			delVerID := core.NewID("ver")
@@ -322,7 +333,7 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 			if err := store.Insert(ctx, tx, &delMV); err != nil {
 				return err
 			}
-			if err := stageEntityOp(ctx, tx, req.BatID, req.TcID, "memory", mb.memID, mb.verID, delVerID, "delete", now); err != nil {
+			if err := StageEntityOp(ctx, tx, req.BatID, req.TcID, "memory", mb.memID, mb.verID, delVerID, "delete", now); err != nil {
 				return err
 			}
 		}
@@ -352,7 +363,10 @@ func (s *Service) resolveMessageSourcesTx(ctx context.Context, tx *store.Tx, ref
 		if !ok || m.Kind != core.KindChat || !m.RecalledAt.IsZero() {
 			return nil, 0, "", fmt.Errorf("来源消息 m%d 不存在或已撤回", seq)
 		}
-		if aud.Cutoff > 0 && m.Seq > aud.Cutoff {
+		// 回放的判断点消息可作为来源。只有复盘的业务日窗口严格排除截止时刻。
+		afterSeq := aud.HasMessageCutoff() && m.Seq > aud.Cutoff
+		afterTime := aud.FrozenReflection() && store.Ms(m.ReceivedAt) >= aud.CutoffPublishedAt
+		if afterSeq || afterTime {
 			return nil, 0, "", fmt.Errorf("来源消息 m%d 超过截止位置", seq)
 		}
 		// 非复盘/自省场景下，来源消息必须属于当前会话
@@ -381,7 +395,7 @@ func (s *Service) resolveMessageSourcesTx(ctx context.Context, tx *store.Tx, ref
 	return links, maxPos, firstSender, nil
 }
 
-func (s *Service) loadEffectiveMemoryTx(ctx context.Context, q store.Querier, batID, memID string) (visibility.MemoryView, []store.SourceLink, string, bool, error) {
+func (s *Service) loadEffectiveMemoryTx(ctx context.Context, q store.Querier, batID, memID string, cutoff ...int64) (visibility.MemoryView, []store.SourceLink, string, bool, error) {
 	// 1. 优先看本批次暂存
 	if batID != "" {
 		be, ok, err := store.Get[store.BatchEntity](ctx, q, "bat_id = ? AND entity_type = ? AND entity_id = ?", batID, "memory", memID)
@@ -399,6 +413,20 @@ func (s *Service) loadEffectiveMemoryTx(ctx context.Context, q store.Querier, ba
 			lks, err := store.List[store.SourceLink](ctx, q, "", 0, "owner_type = ? AND owner_id = ?", "memory_ver", mv.VerID)
 			return visibility.MemoryViewFromVersion(mv), lks, be.BaseVerID, true, err
 		}
+	}
+	// 复盘必须在截止版本上修改，截止后前移由发布冲突检查拦截。
+	if len(cutoff) > 0 && cutoff[0] > 0 {
+		pubs, err := store.List[store.EntityPublish](ctx, q, "published_at DESC, pub_seq DESC", 1,
+			"entity_type='memory' AND entity_id=? AND published_at<?", memID, cutoff[0])
+		if err != nil || len(pubs) == 0 || pubs[0].Op == "delete" {
+			return visibility.MemoryView{}, nil, "", false, err
+		}
+		v, ok, err := store.Get[store.MemoryVersion](ctx, q, "ver_id=?", pubs[0].VerID)
+		if err != nil || !ok {
+			return visibility.MemoryView{}, nil, "", false, err
+		}
+		links, err := store.List[store.SourceLink](ctx, q, "", 0, "owner_type='memory_ver' AND owner_id=?", v.VerID)
+		return visibility.MemoryViewFromVersion(v), links, v.VerID, true, err
 	}
 	// 2. 查已发布当前快照
 	m, ok, err := store.Get[store.Memory](ctx, q, "mem_id = ? AND deleted = 0", memID)
@@ -536,7 +564,7 @@ func (s *Service) SaveNote(ctx context.Context, req SaveNoteRequest) (SaveNoteRe
 		if err := store.Insert(ctx, tx, &nv); err != nil {
 			return err
 		}
-		return stageEntityOp(ctx, tx, req.BatID, req.TcID, "self_note", noteID, "", verID, "create", now)
+		return StageEntityOp(ctx, tx, req.BatID, req.TcID, "self_note", noteID, "", verID, "create", now)
 	})
 	if err != nil {
 		return SaveNoteResult{}, err

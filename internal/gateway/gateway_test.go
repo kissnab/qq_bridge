@@ -13,6 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
@@ -206,5 +207,50 @@ func TestSelfCheck(t *testing.T) {
 	<-done
 	if err := g.SelfCheck(context.Background()); err == nil {
 		t.Fatal("passed after stop")
+	}
+}
+
+func TestBackfillFinalDelivery(t *testing.T) {
+	ctx := context.Background()
+	first := strings.Repeat("a", 100) + "SECRET_BACKFILL_88"
+	d := def("history_search", func(context.Context, Call) (Result, error) {
+		return Result{Items: []Item{
+			{Text: "hidden", Sources: []string{"forbidden"}, Backfill: &BackfillMeta{MsgSeq: 1, FullText: "hidden"}},
+			{Text: first, Sources: []string{"msg:2"}, Backfill: &BackfillMeta{MsgSeq: 2, FullText: first}},
+			{Text: "second", Sources: []string{"msg:3"}, Backfill: &BackfillMeta{MsgSeq: 3, FullText: "second"}},
+		}}, nil
+	})
+	g, db, url := setup(t, d)
+	for _, fail := range []bool{false, true} {
+		att := "delivered"
+		if fail {
+			att = "closing"
+		}
+		tok, _ := g.Open(OpenSpec{Att: att, Manifest: att, Kind: "chat", Allowed: []string{d.Name}, Usage: &fakeUsage{fail: fail},
+			Visibility: func(_ context.Context, _ core.ChatKey, src []string) error {
+				if src[0] == "forbidden" {
+					return errors.New("denied")
+				}
+				return nil
+			}})
+		cs, err := connect(t, url, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, failed := call(t, cs, d.Name)
+		cs.Close()
+		g.Close(att)
+		if failed != fail || strings.Contains(body, "SECRET") || strings.Contains(body, "second") {
+			t.Fatal(body, failed)
+		}
+		rows, err := store.List[store.ManifestItem](ctx, db, "", 0, "manifest_id=?", att)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fail {
+			if len(rows) != 0 || body != Text(CtlBudgetClosing) {
+				t.Fatal(body, rows)
+			}
+		} else if len(rows) != 1 || rows[0].Key != "2" || rows[0].Outcome != "partial" || rows[0].RenderedExcerpt != first[:100] || !strings.HasPrefix(body, rows[0].RenderedExcerpt) { t.Fatal(body, rows) }
 	}
 }

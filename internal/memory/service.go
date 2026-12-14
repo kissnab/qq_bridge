@@ -86,6 +86,7 @@ func ConfigFromEmbedding(ec config.EmbeddingConfig) Config {
 
 // Service 是记忆与公开授权的核心业务服务。
 type Service struct {
+	OnPublished func(context.Context, *store.Tx) error
 	db    *store.DB
 	cfg   Config
 	clock core.Clock
@@ -159,8 +160,8 @@ func DefaultWriteFence(batID string) WriteFence {
 	}
 }
 
-// stageEntityOp 在修改 batch_entities 前记录调用前快照到 batch_entity_ops，再更新 batch_entities（MR-03）。
-func stageEntityOp(ctx context.Context, tx *store.Tx, batID, tcID, entityType, entityID, baseVerID, stagedVerID, op string, now time.Time) error {
+// StageEntityOp 在修改 batch_entities 前记录调用前快照到 batch_entity_ops，再更新 batch_entities（MR-03）。
+func StageEntityOp(ctx context.Context, tx *store.Tx, batID, tcID, entityType, entityID, baseVerID, stagedVerID, op string, now time.Time) error {
 	prev, existed, err := store.Get[store.BatchEntity](ctx, tx, "bat_id = ? AND entity_type = ? AND entity_id = ?", batID, entityType, entityID)
 	if err != nil {
 		return err
@@ -257,6 +258,12 @@ func RollbackToolCallTx(ctx context.Context, tx *store.Tx, batID, tcID string) e
 			return err
 		}
 	}
+	if _, err := store.Delete[store.SourceLink](ctx, tx, "owner_type='mind_doc_ver' AND owner_id IN (SELECT ver_id FROM mind_doc_versions WHERE bat_id=? AND tc_id=?)", batID, tcID); err != nil {
+		return err
+	}
+	if _, err := store.Delete[store.MindDocVersion](ctx, tx, "bat_id=? AND tc_id=?", batID, tcID); err != nil {
+		return err
+	}
 	// 删除该 tc_id 产生的 self_note_versions
 	if _, err := store.Delete[store.SelfNoteVersion](ctx, tx, "bat_id = ? AND tc_id = ?", batID, tcID); err != nil {
 		return err
@@ -266,10 +273,19 @@ func RollbackToolCallTx(ctx context.Context, tx *store.Tx, batID, tcID string) e
 
 // PublishBatchTx 在唤醒发布事务中原子发布本批次暂存的记忆与想法便签（00 §5.3、07 §2.1）。
 func (s *Service) PublishBatchTx(ctx context.Context, tx *store.Tx, batID string, now time.Time) (int, error) {
+	n, err := s.PublishEntitiesTx(ctx, tx, batID, now)
+	if err == nil && n > 0 && s.OnPublished != nil {
+		err = s.OnPublished(ctx, tx)
+	}
+	return n, err
+}
+
+// PublishEntitiesTx 共用写栅栏、版本冲突检查。复盘调用方负责同事务内投影文档及安排导出。
+func (s *Service) PublishEntitiesTx(ctx context.Context, tx *store.Tx, batID string, now time.Time) (int, error) {
 	if batID == "" {
 		return 0, nil
 	}
-	ents, err := store.List[store.BatchEntity](ctx, tx, "entity_type, entity_id", 0, "bat_id = ? AND entity_type IN ?", batID, []string{"memory", "self_note"})
+	ents, err := store.List[store.BatchEntity](ctx, tx, "entity_type, entity_id", 0, "bat_id = ? AND entity_type IN ?", batID, []string{"memory", "self_note", "mind_doc"})
 	if err != nil || len(ents) == 0 {
 		return 0, err
 	}
@@ -347,7 +363,7 @@ func publishMemoryEntityTx(ctx context.Context, tx *store.Tx, batID string, be s
 		return fmt.Errorf("暂存记忆版本不存在：%s", be.StagedVerID)
 	}
 	deleted := mv.Op == "delete"
-	if err := upsertEntityHeadTx(ctx, tx, "memory", mv.MemID, mv.VerID, deleted, now, batID); err != nil {
+	if err := UpsertEntityHeadTx(ctx, tx, "memory", mv.MemID, mv.VerID, deleted, now, batID); err != nil {
 		return err
 	}
 	scope := mv.Scope
@@ -439,7 +455,7 @@ func publishNoteEntityTx(ctx context.Context, tx *store.Tx, batID string, be sto
 		return fmt.Errorf("暂存想法版本不存在：%s", be.StagedVerID)
 	}
 	deleted := nv.Op == "delete"
-	if err := upsertEntityHeadTx(ctx, tx, "self_note", nv.NoteID, nv.VerID, deleted, now, batID); err != nil {
+	if err := UpsertEntityHeadTx(ctx, tx, "self_note", nv.NoteID, nv.VerID, deleted, now, batID); err != nil {
 		return err
 	}
 	_, existed, err := store.Get[store.SelfNote](ctx, tx, "note_id = ?", nv.NoteID)
@@ -488,7 +504,7 @@ func publishNoteEntityTx(ctx context.Context, tx *store.Tx, batID string, be sto
 	return store.Insert(ctx, tx, &pub)
 }
 
-func upsertEntityHeadTx(ctx context.Context, tx *store.Tx, entityType, entityID, verID string, deleted bool, now time.Time, batID string) error {
+func UpsertEntityHeadTx(ctx context.Context, tx *store.Tx, entityType, entityID, verID string, deleted bool, now time.Time, batID string) error {
 	_, existed, err := store.Get[store.EntityHead](ctx, tx, "entity_type = ? AND entity_id = ?", entityType, entityID)
 	if err != nil {
 		return err

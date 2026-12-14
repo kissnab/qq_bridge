@@ -71,6 +71,18 @@ func AllReasons() []ReasonCode {
 }
 
 func init() {
+	reg("08",
+		"EPISODE_TOO_SHORT", "会话过短",
+		"EPISODE_PARTIAL_NO_EXCERPT", "旧清单缺少交付片段",
+		"EPISODE_FAILED", "会话摘要失败",
+		"REFLECT_DEFERRED_BRAKE", "暂停或 Pro 刹车推迟复盘",
+		"REFLECT_FAILED", "复盘失败",
+		"HIST_AFTER_CUTOFF", "超出复盘截止位置",
+		"SELF_DOC_PRIVATE_SOURCE_FORBIDDEN", "自我认知来源未全局授权",
+		"LARGE_DIFF", "自我认知变化过大",
+		"PII_QQ_DETECTED", "自我认知包含 QQ 号",
+		"SUSPICIOUS_INJECTION", "疑似指令注入",
+	)
 	// 01 §10
 	reg("01",
 		"CHANNEL_ONLINE", "连接建立",

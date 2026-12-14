@@ -19,6 +19,7 @@ type UsageRequest struct {
 	CacheRead   int64     `gorm:"column:cache_read"`
 	Output      int64     `gorm:"column:output"`
 	Weighted    int64     `gorm:"column:weighted"`
+	SettledAt   time.Time `gorm:"column:settled_at;serializer:millis"`
 	Provisional bool      `gorm:"column:provisional"`
 	At          time.Time `gorm:"column:at;serializer:millis"`
 }
@@ -88,8 +89,8 @@ func (t *Tx) UsageRequests(ctx context.Context, att string) ([]UsageRequest, err
 }
 
 // SetUsageWeighted 校正一次请求的用量。
-func (t *Tx) SetUsageWeighted(ctx context.Context, id int64, output, weighted int64) error {
-	_, err := updateWhere[UsageRequest](t.q(ctx), map[string]any{"output": output, "weighted": weighted, "provisional": false}, "id = ?", id)
+func (t *Tx) SetUsageWeighted(ctx context.Context, id int64, output, weighted int64, settledAt time.Time) error {
+	_, err := updateWhere[UsageRequest](t.q(ctx), map[string]any{"output": output, "weighted": weighted, "provisional": false, "settled_at": Ms(settledAt)}, "id = ?", id)
 	return err
 }
 

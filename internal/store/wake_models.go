@@ -68,6 +68,7 @@ func (Attempt) TableName() string { return "attempts" }
 
 // Session 是 sessions 表的一行（03 §6.1）。
 type Session struct {
+	SummaryAttempts int `gorm:"column:summary_attempts"`
 	ID                      string          `gorm:"column:ses_id;primaryKey"`
 	Chat                    core.ChatKey    `gorm:"column:chat"`
 	Provider                string          `gorm:"column:provider"`
@@ -219,6 +220,8 @@ func (Manifest) TableName() string { return "context_manifests" }
 
 // ManifestItem 是清单中的一项（04 §9.2）。
 type ManifestItem struct {
+	DeliveryVerified bool `gorm:"column:delivery_verified"`
+	RenderedExcerpt string `gorm:"column:rendered_excerpt"`
 	ManifestID string `gorm:"column:manifest_id;primaryKey"`
 	Idx        int    `gorm:"column:idx;primaryKey"`
 	Section    string `gorm:"column:section"`

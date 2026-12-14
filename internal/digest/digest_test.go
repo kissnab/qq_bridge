@@ -87,7 +87,7 @@ func TestDigestFailureClasses(t *testing.T) {
 	}
 	s, r, db, _ := setup(t, brain.Result{ErrorClass: brain.ErrConfig})
 	disabled := 0
-	s.OnDisabled = func(string) { disabled++ }
+	s.OnDisabled = func(context.Context, string) { disabled++ }
 	for i := 0; i < 2; i++ {
 		_, err := s.Digest(context.Background(), in)
 		var de *ctxbuild.DigestError

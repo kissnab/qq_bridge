@@ -81,6 +81,7 @@ func DefaultConfig() Config {
 
 // Deps 是编排器的依赖。
 type Deps struct {
+	OnSessionClosed func(context.Context, *store.Tx, string) error
 	DB       *store.DB
 	Brain    Brain
 	Runtime  *RuntimeStore
@@ -160,6 +161,11 @@ func (o *Orchestrator) wakeUp() {
 }
 
 func (o *Orchestrator) decide(ctx context.Context, tx *store.Tx, subj, id, outcome string, reason core.ReasonCode, detail map[string]any) error {
+	if reason == "SESSION_CLOSED" && o.d.OnSessionClosed != nil {
+		if err := o.d.OnSessionClosed(ctx, tx, id); err != nil {
+			return err
+		}
+	}
 	return tx.InsertDecision(ctx, store.Decision{At: o.d.Clock.Now(), Module: "03", SubjectType: subj, SubjectID: id, Outcome: outcome, Reason: reason, Detail: detail})
 }
 
@@ -226,6 +232,10 @@ func recompute(w *store.Wake, floor time.Time) {
 
 // Enqueue 提交一个唤醒请求（03 §3.1–§3.4）。在一个写事务中：覆盖检查、并入待执行的唤醒或新建。
 func (o *Orchestrator) Enqueue(ctx context.Context, req Request) (EnqueueResult, error) {
+	// 复盘只能由 08 以共享批次和隔离会话运行，不能走聊天发布路径。
+	if req.Kind == KindReflectionMain.Name || req.Kind == KindReflectionSelf.Name {
+		return EnqueueResult{}, errors.New("复盘不能进入聊天队列")
+	}
 	k, ok := Kinds[req.Kind]
 	if !ok {
 		return EnqueueResult{}, errors.New("未注册的唤醒类型：" + req.Kind)
@@ -319,6 +329,9 @@ func (o *Orchestrator) schedule(ctx context.Context) {
 		o.mu.Lock()
 		full := len(o.active) >= o.d.Config.Slots
 		busy := o.active[w.Chat]
+		if !full && !busy {
+			o.active[w.Chat] = true
+		}
 		o.mu.Unlock()
 		if full {
 			return
@@ -327,7 +340,35 @@ func (o *Orchestrator) schedule(ctx context.Context) {
 			continue
 		}
 		if !o.start(ctx, w) {
+			o.releaseSlot(w.Chat)
 			continue
+		}
+	}
+}
+
+func (o *Orchestrator) releaseSlot(key core.ChatKey) {
+	o.mu.Lock()
+	delete(o.active, key)
+	o.mu.Unlock()
+}
+
+// ReflectionSlot 复盘与普通聊天共享并发上限，但绝不走聊天发布流程。
+func (o *Orchestrator) ReflectionSlot(ctx context.Context) (func(), error) {
+	const key core.ChatKey = "reflection"
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		o.mu.Lock()
+		if !o.active[key] && len(o.active) < o.d.Config.Slots {
+			o.active[key] = true
+			o.mu.Unlock()
+			return func() { o.releaseSlot(key); o.wakeUp() }, nil
+		}
+		o.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
 		}
 	}
 }
@@ -419,18 +460,11 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 	if !started {
 		return false
 	}
-	o.mu.Lock()
-	o.active[run.Chat] = true
-	o.mu.Unlock()
 	o.wg.Add(1)
 	go func() {
 		defer o.wg.Done()
-		defer func() {
-			o.mu.Lock()
-			delete(o.active, run.Chat)
-			o.mu.Unlock()
-			o.wakeUp()
-		}()
+		defer o.wakeUp()
+		defer o.releaseSlot(run.Chat)
 		o.execute(ctx, run, firstAtt, firstSnap)
 	}()
 	return true

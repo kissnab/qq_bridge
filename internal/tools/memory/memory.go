@@ -27,21 +27,32 @@ func (p Provider) Tools() []gateway.ToolDef {
 	return []gateway.ToolDef{
 		{
 			Name:            "memory_search",
+			ForKind: func(t *gateway.ToolDef, k string) {
+				if k != "reflection_self" {
+					return
+				}
+				var schema map[string]any
+				_ = json.Unmarshal(t.InputSchema, &schema)
+				delete(schema["properties"].(map[string]any), "include_private_for_relay")
+				t.InputSchema, _ = json.Marshal(schema)
+			},
 			Description:     "检索关于人、事、偏好与经历的长期记忆。返回已经过隐私可见性过滤的记忆条目。",
 			InputSchema:     json.RawMessage(schemaSearch),
-			Kinds:           p.Kinds,
-			Timeout:         10 * time.Second,
-			MaxPerAttempt:   5,
-			MaxResultTokens: 2000,
+			Kinds: append(append([]string{}, p.Kinds...), "reflection_main", "reflection_self"),
+			Timeout: 10 * time.Second, MaxPerAttempt: 5, MaxResultTokens: 2000,
 			Handler:         p.runSearch,
 		},
 		{
 			Name:            "memory_save",
+			ForKind: func(t *gateway.ToolDef, k string) {
+				if k == "reflection_main" {
+					t.MaxPerAttempt = 20
+				}
+			},
 			Description:     "新增、更新或删除一条长期记忆。create 必须至少绑定一条当前会话可见的 source_refs（如 m1234）。",
 			InputSchema:     json.RawMessage(schemaSave),
-			Kinds:           p.Kinds,
-			Timeout:         10 * time.Second,
-			MaxPerAttempt:   5,
+			Kinds: append(append([]string{}, p.Kinds...), "reflection_main"),
+			Timeout: 10 * time.Second, MaxPerAttempt: 5,
 			MaxResultTokens: 600,
 			Handler:         p.runSave,
 		},
@@ -197,6 +208,12 @@ func (p Provider) runSearch(ctx context.Context, c gateway.Call) (gateway.Result
 		if typ, _, err := core.ParseChat(c.Chat); err == nil {
 			aud.Kind = string(typ)
 		}
+	}
+	if c.Kind == "reflection_self" {
+		if a.IncludePrivateForRelay || aud.Kind != "self" {
+			return gateway.Result{}, gateway.ArgError{Msg: "仅可读取公开记忆"}
+		}
+		c.BatID = ""
 	}
 	if a.IncludePrivateForRelay && (aud.Kind == "maintainer" || aud.Kind == "reflection") {
 		aud.IncludePrivateForRelay = true

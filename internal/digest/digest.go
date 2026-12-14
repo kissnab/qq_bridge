@@ -46,7 +46,7 @@ type Service struct {
 	clock  core.Clock
 	log    *slog.Logger
 	// OnDisabled 在概要因为自己的配置错误被停用时调用一次（告警）
-	OnDisabled func(class string)
+	OnDisabled func(context.Context, string)
 	// AllowProd 检查指定驱动是否获准用于正式概要（Scope != ScopeReplay，API-02）。为空时默认放行（兼容旧单测）。
 	AllowProd func(provider string) bool
 	// State 用于独立概要驱动的健康门禁、内存探测防重与隔离写回（API-03 / R2-a / R2-b）。
@@ -203,7 +203,7 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	case res.ErrorClass == brain.ErrConfig, res.ErrorClass == brain.ErrSpawnFailed, res.ErrorClass == brain.ErrMCPUnavailable:
 		// 概要自己的配置问题（例如模型名无效）：按 (provider, model) 停用，其他驱动不受影响
 		if s.disable(prov, in.Model) && s.OnDisabled != nil {
-			s.OnDisabled(string(res.ErrorClass))
+			s.OnDisabled(context.WithoutCancel(ctx), string(res.ErrorClass))
 		}
 		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_DISABLED", "", prov, time.Time{}, invoked)
 	case res.ErrorClass == brain.ErrTimeout:

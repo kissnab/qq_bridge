@@ -29,6 +29,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/memory"
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/output"
+	review "github.com/kissnab/claude_bridge/internal/reflect"
 	"github.com/kissnab/claude_bridge/internal/relations"
 	"github.com/kissnab/claude_bridge/internal/replay"
 	"github.com/kissnab/claude_bridge/internal/router"
@@ -78,6 +79,7 @@ type App struct {
 	Media *media.Service
 	// Memory 是长期记忆与公开授权（07）
 	Memory *memory.Service
+	Reflect *review.Service
 	// Replay 是回放评估（11）
 	Replay    *replay.Service
 	Relations *relations.Store
@@ -181,6 +183,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Ledger = usage.New(db, usage.DefaultConfig(), nil, log)
 	ccfg := ctxbuild.DefaultConfig()
 	ccfg.IdentityPath = cfg.Paths.Identity
+	ccfg.MaxEpisodesInCtx = cfg.Reflect.MaxEpisodesInCtx
 	a.Builder = ctxbuild.New(db, ccfg, id, nil)
 	// 04 §4.5：关系网。无效的文件按不存在处理并告警，修正后解除（12 §7.1）
 	a.Relations = relations.New(cfg.Paths.Relations, func(p relations.Problem) {
@@ -297,11 +300,26 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	wcfg.ModelChat, wcfg.ModelChatLow, wcfg.Slots = initSnap.ModelChat, initSnap.ModelChatLow, cfg.Brain.Slots
 	// 04 §4.7：积压概要。用同一个引擎；自己的配置错误时停用并告警，聊天不受影响
 	a.Digest = digest.New(db, a.Engine, a.Ledger, digest.DefaultConfig(), nil, log)
-	a.Digest.OnDisabled = func(class string) {
-		a.Alerter.Open(context.Background(), "digest_disabled", "digest_disabled", "normal", map[string]any{"reason": class})
+	a.Digest.OnDisabled = func(ctx context.Context, class string) {
+		a.Alerter.Open(ctx, "digest_disabled", "digest_disabled", "normal", map[string]any{"reason": class})
 	}
 	a.Builder.SetDigester(a.Digest)
-	a.Wake = wake.New(wake.Deps{DB: db, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Memory: a.Memory, Media: a.Media, Identity: id, Config: wcfg, Log: log})
+	a.Sched = scheduler.New(db, nil, log)
+	var onClose func(context.Context, *store.Tx, string) error
+	if cfg.Reflect.Enabled {
+		a.Reflect = review.New(review.Deps{DB: db, Config: cfg, Scheduler: a.Sched, Memory: a.Memory, Digest: a.Digest,
+			Brain: a.Engine, Gateway: a.Gateway, Ledger: a.Ledger, Runtime: a.Runtime})
+		a.Gateway.Register(tools.Reflection{Service: a.Reflect})
+		a.Memory.OnPublished = a.Reflect.Changed
+		onClose = a.Reflect.ScheduleSummary
+		a.Ops.RegisterReflect(a.Reflect)
+		a.registerReflectJobs()
+	}
+	a.Wake = wake.New(wake.Deps{DB: db, OnSessionClosed: onClose, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Memory: a.Memory, Media: a.Media, Identity: id, Config: wcfg, Log: log})
+	if a.Reflect != nil {
+		a.Reflect.Gate = a.Wake.FixGateFor
+		a.Reflect.Slot = a.Wake.ReflectionSlot
+	}
 	a.Digest.AllowProd = a.Runtime.AllowProd
 	a.Digest.State = a.Wake.BrainStates()
 	a.Runtime.SetHooks(func(_, to wake.RuntimeSnapshot) {
@@ -314,7 +332,6 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
 	a.Router = router.New(db, a.Wake, id, rtcfg, nil, log)
 	// 09：定时任务。处理器在 Run 之前注册（00 §12）
-	a.Sched = scheduler.New(db, nil, log)
 	a.Router.SetJobs(a.Sched)
 	a.Ingest.SetHooks(a.Sender, a.Router)
 	a.Sched.Register(a.Router.DelayedHandler())
@@ -389,8 +406,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		db.Close()
 		return nil, err
 	}
-	a.Wake.BrainStates().OnChange(func(from, to, reason string) {
-		ctx := context.Background()
+	a.Wake.BrainStates().OnChange(func(ctx context.Context, from, to, reason string) {
 		if from != wake.BrainHealthy {
 			a.Alerter.Resolve(ctx, "brain_"+from)
 		}
@@ -414,6 +430,13 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	if err := a.Wake.Recover(ctx); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if a.Reflect != nil {
+		if err := a.Reflect.Recover(ctx); err != nil {
+			a.gwLn.Close()
+			db.Close()
+			return nil, err
+		}
 	}
 	if err := a.Sched.Recover(ctx); err != nil {
 		db.Close()

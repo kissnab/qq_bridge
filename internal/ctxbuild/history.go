@@ -2,16 +2,22 @@ package ctxbuild
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sort"
-	"strconv"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
+var ErrAfterCutoff = errors.New("HIST_AFTER_CUTOFF")
+
 // HistorySpec 是一次历史查询（04 §7.2）。聊天唤醒中只查当前会话。
+
 type HistorySpec struct {
+	Reflection bool
+	Cutoff, Ref, CutoffAt int64
 	Att, Manifest, TcID string
 	Chat                core.ChatKey
 	Query               string    // 关键词，全文搜索
@@ -23,6 +29,7 @@ type HistorySpec struct {
 
 // HistoryMsg 是返回的一条消息。
 type HistoryMsg struct {
+	Ref string
 	Seq     int64
 	Text    string
 	Partial bool
@@ -42,7 +49,7 @@ const (
 )
 
 // History 查询当前会话的聊天消息并渲染（04 §7.2）。只返回 kind=chat：命令、系统消息、system_suspect 都不返回。
-// 返回的消息写入 attempt_refs（本次尝试中可以引用）和清单（backfill：补读，不算她当时就知道）。
+// 查询无副作用，最终交付后由网关登记。
 func (b *Builder) History(ctx context.Context, spec HistorySpec) (HistoryResult, error) {
 	limit := spec.Limit
 	if limit <= 0 || limit > historyMax {
@@ -51,6 +58,35 @@ func (b *Builder) History(ctx context.Context, spec HistorySpec) (HistoryResult,
 	var ms []store.Message
 	var err error
 	chatOnly := "chat = ? AND kind = ?"
+	if spec.Reflection {
+		if spec.Ref > spec.Cutoff || spec.Around > spec.Cutoff {
+			return HistoryResult{}, ErrAfterCutoff
+		}
+		if spec.Ref > 0 {
+			m, ok, err := store.Get[store.Message](ctx, b.db, "msg_seq = ? AND kind = 'chat' AND recalled_at = 0", spec.Ref)
+			if err != nil || !ok || (spec.Chat != "" && spec.Chat != m.Chat) {
+				return HistoryResult{}, err
+			}
+			if store.Ms(m.ReceivedAt) >= spec.CutoffAt {
+				return HistoryResult{}, ErrAfterCutoff
+			}
+			spec.Chat = m.Chat
+			chatOnly += fmt.Sprintf(" AND msg_seq = %d", spec.Ref)
+		}
+		if spec.Around > 0 {
+			m, ok, err := store.Get[store.Message](ctx, b.db, "msg_seq=? AND chat=?", spec.Around, spec.Chat)
+			if err != nil {
+				return HistoryResult{}, err
+			}
+			if ok && store.Ms(m.ReceivedAt) >= spec.CutoffAt {
+				return HistoryResult{}, ErrAfterCutoff
+			}
+		}
+		if _, ok, err := store.Get[store.Chat](ctx, b.db, "chat = ? AND status = ?", spec.Chat, store.ChatActive); err != nil || !ok {
+			return HistoryResult{}, err
+		}
+		chatOnly += fmt.Sprintf(" AND recalled_at = 0 AND msg_seq <= %d AND received_at < %d", spec.Cutoff, spec.CutoffAt)
+	}
 	switch {
 	case spec.Around > 0:
 		var before, after []store.Message
@@ -58,12 +94,16 @@ func (b *Builder) History(ctx context.Context, spec HistorySpec) (HistoryResult,
 		if before, err = store.List[store.Message](ctx, b.db, "msg_seq DESC", (limit+1)/2, chatOnly+" AND msg_seq <= ?", string(spec.Chat), string(core.KindChat), spec.Around); err != nil {
 			return HistoryResult{}, err
 		}
-		if after, err = store.List[store.Message](ctx, b.db, "msg_seq", limit/2, chatOnly+" AND msg_seq > ?", string(spec.Chat), string(core.KindChat), spec.Around); err != nil {
-			return HistoryResult{}, err
+		if limit/2 > 0 {
+			if after, err = store.List[store.Message](ctx, b.db, "msg_seq", limit/2, chatOnly+" AND msg_seq > ?", string(spec.Chat), string(core.KindChat), spec.Around); err != nil {
+				return HistoryResult{}, err
+			}
 		}
 		ms = append(before, after...)
 	case spec.Query != "":
-		seqs, err := b.db.SearchText(ctx, spec.Chat, spec.Query, 200)
+		seqs, err := b.db.SearchHistory(ctx, spec.Chat, spec.Query, limit+1, store.HistoryWindow{
+			Reflection: spec.Reflection, Cutoff: spec.Cutoff, CutoffAt: spec.CutoffAt, Ref: spec.Ref, Before: spec.Before,
+		})
 		if err != nil {
 			return HistoryResult{}, err
 		}
@@ -89,7 +129,7 @@ func (b *Builder) History(ctx context.Context, spec HistorySpec) (HistoryResult,
 		}
 	}
 	var res HistoryResult
-	if spec.Around == 0 && len(ms) > limit {
+	if len(ms) > limit {
 		ms, res.More = ms[:limit], true
 	}
 	// 超出总上限时保留离查询点最近的：around 按离那条消息的距离，其他按新的在前；最后按时间顺序渲染
@@ -113,6 +153,21 @@ func (b *Builder) History(ctx context.Context, spec HistorySpec) (HistoryResult,
 	r := &renderer{b: b, src: src, attrMax: b.cfg.AttrMax, visionEnabled: spec.VisionEnabled}
 	total := 0
 	for _, m := range ms {
+		if spec.Reflection {
+			// 禁止渲染器通过回复、转发等间接读取窗口外的消息。
+			t := fmt.Sprintf("m%d %s %s %s", m.Seq, m.Chat, m.Sender, esc(m.Text))
+			partial := Tokens(t) > historyEach
+			if partial {
+				t, _ = cut(t, historyEach)
+			}
+			if total + Tokens(t) > historyTotal {
+				res.More = true
+				break
+			}
+			total += Tokens(t)
+			res.Msgs = append(res.Msgs, HistoryMsg{Seq: m.Seq, Text: t, Partial: partial})
+			continue
+		}
 		src.msgs[m.Seq] = m
 		t, partial := r.msg(m, &clock{}, historyEach, "")
 		if total+Tokens(t) > historyTotal {
@@ -120,40 +175,8 @@ func (b *Builder) History(ctx context.Context, spec HistorySpec) (HistoryResult,
 			break
 		}
 		total += Tokens(t)
-		res.Msgs = append(res.Msgs, HistoryMsg{Seq: m.Seq, Text: t, Partial: partial})
+		res.Msgs = append(res.Msgs, HistoryMsg{Ref: msgRef(m), Seq: m.Seq, Text: t, Partial: partial})
 	}
 	sort.Slice(res.Msgs, func(i, j int) bool { return res.Msgs[i].Seq < res.Msgs[j].Seq })
-	if len(res.Msgs) == 0 || spec.Att == "" {
-		return res, nil
-	}
-	err = b.db.Write(ctx, func(tx *store.Tx) error {
-		idx := 0
-		if spec.Manifest != "" {
-			n, err := store.Count[store.ManifestItem](ctx, tx, "manifest_id = ?", spec.Manifest)
-			if err != nil {
-				return err
-			}
-			idx = int(n)
-		}
-		for _, h := range res.Msgs {
-			if _, err := store.InsertIgnore(ctx, tx, &store.AttemptRef{AttID: spec.Att, MsgSeq: h.Seq, TcID: spec.TcID}); err != nil {
-				return err
-			}
-			if spec.Manifest == "" {
-				continue
-			}
-			outcome := "included"
-			if h.Partial {
-				outcome = "partial"
-			}
-			m := src.msgs[h.Seq]
-			if err := store.Insert(ctx, tx, &store.ManifestItem{ManifestID: spec.Manifest, Idx: idx, Section: "tool:" + spec.TcID, Kind: "backfill",
-				Key: strconv.FormatInt(h.Seq, 10), Ref: msgRef(m), Outcome: outcome, Tokens: Tokens(h.Text)}); err != nil {
-				return err
-			}
-			idx++
-		}
-		return nil
-	})
-	return res, err
+	return res, nil
 }

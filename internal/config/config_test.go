@@ -235,3 +235,29 @@ func TestGeminiNativeConfigValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestReflectConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[identity]\nself_qq=10001\nmaintainer_qq=10002\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	want := ReflectConfig{Enabled: true, CutoffTime: "04:00", MinEpisodeMsgs: 4, MaxEpisodesInCtx: 3, MaxSelfChars: 2000, ExportDir: "mind"}
+	if err != nil || cfg.Reflect != want {
+		t.Fatal(cfg.Reflect, err)
+	}
+	for _, change := range []func(*ReflectConfig){
+		func(r *ReflectConfig) { r.CutoffTime = "24:00" },
+		func(r *ReflectConfig) { r.ExportDir = "../mind" },
+		func(r *ReflectConfig) { r.ExportDir = "." },
+		func(r *ReflectConfig) { r.MaxSelfChars = 2001 },
+		func(r *ReflectConfig) { r.MinEpisodeMsgs = 0 },
+		func(r *ReflectConfig) { r.MaxEpisodesInCtx = -1 },
+	} {
+		cfg.Reflect = want
+		change(&cfg.Reflect)
+		if cfg.Validate() == nil {
+			t.Fatal(cfg.Reflect)
+		}
+	}
+}

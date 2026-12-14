@@ -499,7 +499,7 @@ func TestAC3_WriteFenceRollbackAndDerivedRevoke(t *testing.T) {
 	})
 	mergedRow, _, _ := store.Get[store.Memory](ctx, db, "mem_id = ?", merged.MemID)
 	mergedLinks, _ := store.List[store.SourceLink](ctx, db, "", 0, "owner_type = ? AND owner_id = ?", "memory_ver", merged.VerID)
-	vres, err := svc.Checker().Check(ctx, db, visibility.MemoryViewFromPublished(mergedRow), mergedLinks, visibility.Audience{Chat: chatA, Kind: "private"})
+	vres, err := svc.Checker().Check(ctx, db, visibility.MemoryViewFromPublished(mergedRow), mergedLinks, visibility.Audience{Chat: "self", Kind: "reflection"})
 	if err != nil {
 		t.Fatal(err)
 	}

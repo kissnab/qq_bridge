@@ -53,7 +53,7 @@ func TestVisionRenderingReplyRefAndHistory(t *testing.T) {
 	src := newSource(ctx, db, b.mediaSource(), time.Now())
 	r := &renderer{b: b, src: src, attrMax: 20, visionEnabled: true}
 	mReply, _ := db.GetMessage(ctx, seqReply)
-	out := r.body(mReply)
+	out, _ := r.body(mReply)
 	if !strings.Contains(out, "m"+itoa(seqOld)+"#1") {
 		t.Fatalf("replyRef should preserve old image ref even when truncated, got: %s", out)
 	}
@@ -63,7 +63,7 @@ func TestVisionRenderingReplyRefAndHistory(t *testing.T) {
 
 	// 2. visionEnabled = false：出现“当前模式暂不能看图”降级文案且不出现 view_image（V-C05）
 	rOff := &renderer{b: b, src: src, attrMax: 20, visionEnabled: false}
-	offOut := rOff.body(mReply)
+	offOut, _ := rOff.body(mReply)
 	if strings.Contains(offOut, "view_image") || !strings.Contains(offOut, "当前模式暂不能看图") {
 		t.Fatalf("visionEnabled=false should render degraded image notice: %s", offOut)
 	}

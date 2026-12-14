@@ -139,7 +139,7 @@ func TestTriggerPartial(t *testing.T) {
 		t.Fatal("not cut")
 	}
 	its, _ := store.List[store.ManifestItem](f.ctx, f.db, "idx", 0, "manifest_id = ?", r.ManifestID)
-	if its[0].Outcome != "partial" {
+	if its[0].Outcome != "partial" || its[0].RenderedExcerpt == "" || !strings.Contains(p, its[0].RenderedExcerpt) {
 		t.Fatalf("%+v", its)
 	}
 }

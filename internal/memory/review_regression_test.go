@@ -280,6 +280,39 @@ func TestMC07_CutoffSearchRecallsRenamedAndDeletedHistoricalVersions(t *testing.
 	}
 }
 
+func TestMemorySourceCutoffBoundaries(t *testing.T) {
+	db, svc, clk := openTestEnv(t)
+	chat, now := core.GroupChat(20001), clk.Now()
+	seq := seedMsg(t, db, chat, core.QQPerson(10001), "来源消息", now)
+	at := core.Millis(now)
+	for _, tt := range []struct {
+		name, kind string
+		cut, pub   int64
+		allowed    bool
+	}{
+		{"仅按发布时间查询", "group", 0, at, true},
+		{"回放包含判断点消息", "group", seq, at, true},
+		{"复盘空水位", "reflection", 0, at + 1, false},
+		{"复盘排除截止时刻", "reflection", seq, at, false},
+		{"复盘包含截止前消息", "reflection", seq, at + 1, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bat, _, tc := openBatchAndTool(t, db, chat, now)
+			_, err := svc.SaveMemory(t.Context(), memory.SaveMemoryRequest{
+				BatID: bat, TcID: tc, Op: "create", Category: "fact", EvidenceKind: "self_report",
+				Audience: visibility.Audience{Chat: chat, Kind: tt.kind, Cutoff: tt.cut, CutoffPublishedAt: tt.pub},
+				Content: "来源消息", SourceRefs: []string{fmt.Sprintf("m%d", seq)},
+			})
+			if tt.allowed && err != nil {
+				t.Fatal(err)
+			}
+			if !tt.allowed && (err == nil || err.Error() != fmt.Sprintf("来源消息 m%d 超过截止位置", seq)) {
+				t.Fatalf("应拒绝窗口外来源，得到 %v", err)
+			}
+		})
+	}
+}
+
 // M-C09：合并血缘（merged_from_json）在 RevokeBatch 时检出派生记忆并失效接触过派生记忆的活跃会话
 func TestMC09_RevokeBatchFindsMergedDerivedAndInvalidatesSessions(t *testing.T) {
 	ctx := context.Background()
@@ -326,19 +359,22 @@ func TestMC09_RevokeBatchFindsMergedDerivedAndInvalidatesSessions(t *testing.T) 
 	}
 	publishBatch(t, db, svc, batMerge, clk.Now())
 
-	// 同时创建一条引用 m1@v1 但保留 m1 本身活跃的派生版本场景：
-	// 恢复 m1.head 回 m1.VerID（模拟先仅恢复源头或保留源记忆的合并派生），验证 RevokeBatch(bat1) 基于 merged_from_json 检出 m3 并失效 sesDerived
-	if err := db.Write(ctx, func(tx *store.Tx) error {
-		_, err := store.Update[store.EntityHead](ctx, tx, map[string]any{"ver_id": m1.VerID, "deleted": false, "updated_bat": bat1, "updated_at": store.Ms(clk.Now())}, "entity_type = ? AND entity_id = ?", "memory", m1.MemID)
-		return err
-	}); err != nil {
-		t.Fatal(err)
+	// N-01：直接使用发布后的真实投影，原群仍能检索两条源记忆，不能看到派生正文。
+	derived, ok, err := store.Get[store.Memory](ctx, db, "mem_id = ?", m3.MemID)
+	if err != nil || !ok || derived.Visibility != "reflection_only" {
+		t.Fatalf("派生记忆可见性异常：%+v %v", derived, err)
+	}
+	for query, want := range map[string]string{"川菜": m1.VerID, "水煮鱼": m2.VerID} {
+		res, err := svc.Search(ctx, memory.SearchRequest{Audience: visibility.Audience{Chat: groupG, Kind: "group"}, Query: query})
+		if err != nil || len(res.Hits) != 1 || res.Hits[0].Memory.VerID != want {
+			t.Fatalf("合并后原群检索 %q：%+v %v", query, res.Hits, err)
+		}
 	}
 
 	// 一个活跃会话只接触过派生记忆 m3（通过交付登记写入 session_injections）
 	sesDerived := seedSession(t, db, groupG, clk.Now())
 	if err := db.Write(ctx, func(tx *store.Tx) error {
-		return svc.CommitDeliveredMemoriesTx(ctx, tx, sesDerived, "att_der", visibility.Audience{Chat: groupG, Kind: "group", SessionID: sesDerived}, "", []memory.DeliveredMemory{{
+		return svc.CommitDeliveredMemoriesTx(ctx, tx, sesDerived, "att_der", visibility.Audience{Chat: groupG, Kind: "reflection", SessionID: sesDerived}, "", []memory.DeliveredMemory{{
 			MemID: m3.MemID, VerID: m3.VerID,
 		}}, clk.Now())
 	}); err != nil {

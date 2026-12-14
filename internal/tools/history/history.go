@@ -4,10 +4,12 @@ package history
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
 	"github.com/kissnab/claude_bridge/internal/gateway"
 )
@@ -39,6 +41,8 @@ const desc = `查当前这个聊天里更早的消息。上下文里没有、但
 返回的消息可以引用。这些是你现在翻看到的，不是你当时就看到的。`
 
 type args struct {
+	Chat core.ChatKey `json:"chat"`
+	Ref string `json:"ref"`
 	Query  string `json:"query"`
 	Around string `json:"around"`
 	Before string `json:"before"`
@@ -47,7 +51,14 @@ type args struct {
 
 // Tools 实现 gateway.Provider。
 func (p Provider) Tools() []gateway.ToolDef {
-	return []gateway.ToolDef{{Name: "history_search", Description: desc, InputSchema: json.RawMessage(schema), Kinds: p.Kinds,
+	return []gateway.ToolDef{{Name: "history_search", Description: desc, InputSchema: json.RawMessage(schema), Kinds: append(append([]string{}, p.Kinds...), "reflection_main"),
+		ForKind: func(t *gateway.ToolDef, k string) {
+			if k != "reflection_main" {
+				return
+			}
+			t.Description = "只读查证截止前的聊天消息。提供 chat（准入会话键）或 ref（m123）。"
+			t.InputSchema = json.RawMessage(strings.Replace(schema, `"properties": {`, `"properties": {"chat":{"type":"string"},"ref":{"type":"string","pattern":"^m[0-9]+$"},`, 1))
+		},
 		Timeout: 10 * time.Second, MaxPerAttempt: 3, MaxResultTokens: 2000, Handler: p.run}}
 }
 
@@ -59,6 +70,21 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 		}
 	}
 	spec := ctxbuild.HistorySpec{Att: c.Att, Manifest: c.Manifest, TcID: c.ID, Chat: c.Chat, Query: strings.TrimSpace(a.Query), Limit: a.Limit, VisionEnabled: c.VisionEnabled}
+	if c.Kind == "reflection_main" && c.Audience.Kind == "reflection" {
+		if a.Chat == "" && a.Ref == "" {
+			return gateway.Result{}, gateway.ArgError{Msg: "需提供 chat 或 ref"}
+		}
+		spec.Reflection, spec.Chat, spec.Cutoff, spec.CutoffAt = true, a.Chat, c.Audience.Cutoff, c.Audience.CutoffPublishedAt
+		if a.Ref != "" {
+			n, err := strconv.ParseInt(strings.TrimPrefix(a.Ref, "m"), 10, 64)
+			if err != nil || n <= 0 || !strings.HasPrefix(a.Ref, "m") {
+				return gateway.Result{}, gateway.ArgError{Msg: "ref 格式错误"}
+			}
+			spec.Ref = n
+		}
+	} else if a.Chat != "" || a.Ref != "" || c.Kind == "reflection_main" || c.Kind == "reflection_self" {
+		return gateway.Result{}, gateway.ArgError{Msg: "只能查询当前聊天"}
+	}
 	if len([]rune(spec.Query)) > 50 {
 		return gateway.Result{}, gateway.ArgError{Msg: "query 太长，最多 50 个字"}
 	}
@@ -77,6 +103,9 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 		spec.Before = t
 	}
 	res, err := p.S.History(ctx, spec)
+	if errors.Is(err, ctxbuild.ErrAfterCutoff) {
+		return gateway.Result{IsError: true, Reason: "HIST_AFTER_CUTOFF", Items: []gateway.Item{{Control: gateway.CtlAfterCutoff}}}, nil
+	}
 	if err != nil {
 		return gateway.Result{}, err
 	}
@@ -87,7 +116,11 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 	}
 	seqs := make([]int64, 0, len(res.Msgs))
 	for _, m := range res.Msgs {
-		out.Items = append(out.Items, gateway.Item{Text: m.Text, Sources: []string{"msg:" + strconv.FormatInt(m.Seq, 10)}})
+		var meta *gateway.BackfillMeta
+		if !spec.Reflection {
+			meta = &gateway.BackfillMeta{MsgSeq: m.Seq, MsgRef: m.Ref, FullText: m.Text, Partial: m.Partial}
+		}
+		out.Items = append(out.Items, gateway.Item{Backfill: meta, Text: m.Text, Sources: []string{"msg:" + strconv.FormatInt(m.Seq, 10)}})
 		seqs = append(seqs, m.Seq)
 	}
 	out.Meta["sources"] = seqs

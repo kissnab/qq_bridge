@@ -48,7 +48,8 @@ var ErrNoIdentity = errors.New("基础身份文件不存在")
 
 // Config 是组装的参数 [初始值，04 §5.1、§11]。
 type Config struct {
-	IdentityPath                                 string
+	IdentityPath string
+	MaxEpisodesInCtx int
 	EarlierPrivate, EarlierGroup                           int
 	NewMessages, Triggers, TriggerEach                     int
 	Earlier, Quoted, QuotedEach, Sending, People, Memories int
@@ -62,7 +63,7 @@ type Config struct {
 
 // DefaultConfig 是初始值。
 func DefaultConfig() Config {
-	return Config{EarlierPrivate: 8, EarlierGroup: 12, NewMessages: 4000, Triggers: 3000, TriggerEach: 600, Earlier: 1000, Quoted: 600, People: 800, Memories: 1000,
+	return Config{MaxEpisodesInCtx: 3, EarlierPrivate: 8, EarlierGroup: 12, NewMessages: 4000, Triggers: 3000, TriggerEach: 600, Earlier: 1000, Quoted: 600, People: 800, Memories: 1000,
 		QuotedEach: 300, Sending: 600, SendingEach: 150, Notice: 300, Context: 300, Total: 9600,
 		Digest: 600, DigestMinMsgs: 30, DigestMinTokens: 2000, DigestInputMax: 30000, DigestMinRunes: 20, DigestModel: "claude-haiku-5-5", AttrMax: 20, ForwardNodes: 10,
 		QuoteExcerpt: 30, MinPartial: 50, HeldEchoWait: 15 * time.Second}
@@ -147,19 +148,23 @@ func (b *Builder) SystemFor(visionEnabled bool) ([]byte, string, map[string]stri
 	parts := map[string]string{"identity": hash(ident), "format": brain.FormatV2a + ":" + hash(format), "ctxguide": guideTag + ":" + hash(guide)}
 	var sysBld strings.Builder
 	sysBld.WriteString(strings.TrimSpace(string(ident)))
-	if b.selfAwareness != nil {
-		if sa, err := b.selfAwareness(); err == nil {
-			sa = strings.TrimSpace(sa)
-			if sa != "" {
-				if Tokens(sa) > selfAwarenessBudgetTokens {
-					sa = truncateTokens(sa, selfAwarenessBudgetTokens)
-				}
-				parts["self_awareness"] = hash([]byte(sa))
-				sysBld.WriteString("\n\n<self_awareness>\n")
-				sysBld.WriteString(sa)
-				sysBld.WriteString("\n</self_awareness>")
-			}
+	sa := ""
+	if b.db != nil {
+		doc, ok, err := store.Get[store.MindDoc](context.Background(), b.db, "doc_id = ?", "self")
+		if err != nil {
+			return nil, "", nil, err
 		}
+		if ok { sa = doc.Content } else if b.selfAwareness != nil { sa, _ = b.selfAwareness() }
+	} else if b.selfAwareness != nil { sa, _ = b.selfAwareness() }
+	sa = strings.TrimSpace(sa)
+	if sa != "" {
+		if Tokens(sa) > selfAwarenessBudgetTokens {
+			sa = truncateTokens(sa, selfAwarenessBudgetTokens)
+		}
+		parts["self_awareness"] = hash([]byte(sa))
+		sysBld.WriteString("\n\n<self_awareness>\n")
+		sysBld.WriteString(sa)
+		sysBld.WriteString("\n</self_awareness>")
 	}
 	sysBld.WriteString("\n\n")
 	sysBld.WriteString(string(format))
@@ -538,7 +543,21 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 	items = append(items, memItems...)
 
 	// <earlier>：新建会话时带处理位置之前最近的几条（04 §4.1）
-	var earlier strings.Builder
+	var episodes, earlier strings.Builder
+	if spec.NewSession && b.cfg.MaxEpisodesInCtx > 0 && spec.CutoffPublishedAt == 0 {
+		rows, err := store.List[store.Episode](ctx, b.db, "to_time DESC, ep_id DESC", b.cfg.MaxEpisodesInCtx, "chat = ? AND deleted = 0", spec.Chat)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			line := esc(row.Summary) + "\n"
+			if Tokens(episodes.String() + line) > 800 {
+				break
+			}
+			episodes.WriteString(line)
+			items = append(items, item{section: "recent_episodes", kind: "episode", key: row.EpID, ref: row.VerID, outcome: "included", tokens: Tokens(line)})
+		}
+	}
 	if spec.NewSession {
 		n := b.cfg.EarlierGroup
 		if typ == core.ChatPrivate {
@@ -570,9 +589,13 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 			if !seen[m.Seq] {
 				extra = ` unseen="1"`
 			}
-			t, _ := r.msg(m, ck, 0, extra)
+			t, clipped := r.msg(m, ck, 0, extra)
+			outcome := "included"
+			if clipped {
+				outcome = "partial"
+			}
 			earlier.WriteString(t + "\n")
-			items = append(items, item{section: "earlier", kind: "msg", key: itoa(m.Seq), ref: msgRef(m), outcome: "included", tokens: Tokens(t)})
+			items = append(items, item{section: "earlier", kind: "msg", key: itoa(m.Seq), ref: msgRef(m), outcome: outcome, text: t, tokens: Tokens(t)})
 		}
 	}
 
@@ -608,7 +631,7 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 		if p {
 			oc = "partial"
 		}
-		items = append(items, item{section: "quoted", kind: "msg", key: itoa(t0.Seq), ref: msgRef(t0), outcome: oc, tokens: Tokens(t)})
+		items = append(items, item{section: "quoted", kind: "msg", key: itoa(t0.Seq), ref: msgRef(t0), outcome: oc, text: t, tokens: Tokens(t)})
 	}
 
 	// <sending> 与 <system_notice>、发送依赖（04 §4.4、§4.4.1、§4.6）
@@ -624,7 +647,7 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 	items = append(items, noticeItems...)
 	items = append(items, depItems...)
 	pl := &Plan{spec: spec, now: now, ctxText: ctxText.String(), noticeText: noticeText, preNotes: peopleNotes, omitNotes: omitNotes, postNotes: notes,
-		omittedN: omitted + floodN, peopleText: peopleText, memoriesText: memText, memAud: memAud, earlier: earlier.String(), quoted: quoted.String(), newMessages: nm.String(), sendText: sendText,
+		omittedN: omitted + floodN, peopleText: peopleText, memoriesText: memText, memAud: memAud, episodes: episodes.String(), earlier: earlier.String(), quoted: quoted.String(), newMessages: nm.String(), sendText: sendText,
 		items: items, held: held}
 	b.planDigest(pl, r, omittedMsgs, injected)
 	pl.EstTokens = int64(Tokens(pl.render("", true)))

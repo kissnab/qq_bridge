@@ -26,6 +26,7 @@ const (
 	ScopeFollowUp    Scope = "follow_up"
 	ScopeReplay      Scope = "replay"
 	ScopeMaintenance Scope = "maintenance"
+	ScopeReflection Scope = "reflection"
 	ScopeDigest      Scope = "digest" // 积压概要（04 §4.7）
 	ScopeTotal       Scope = "total"  // 总上限：所有范围合计
 )
@@ -48,7 +49,7 @@ func DefaultConfig() Config {
 	return Config{WIn: 1, WCW: 1.25, WCR: 0.1, WOut: 5, OutCap: 4000, Protocol: 500, NewSessionExtraIn: 2000, NewSessionExtraOut: 1000,
 		OverrunFraction: 0.2, RejectedBackoff: 30 * time.Minute, StaleAfter: 6 * time.Hour,
 		Limits: map[Scope]int64{ScopeTotal: 3_000_000, ScopePrivate: 1_200_000, ScopeMention: 1_000_000, ScopeFollowUp: 400_000,
-			ScopeReplay: 300_000, ScopeMaintenance: 100_000, ScopeDigest: 300_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
+			ScopeReplay: 300_000, ScopeMaintenance: 100_000, ScopeDigest: 300_000, ScopeReflection: 300_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
 }
 
 // ErrInsufficient 表示额度不足（预留失败）。
@@ -379,6 +380,7 @@ func (t *Tracker) RunEnd(ctx context.Context, run int, result brain.Tokens, mode
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	err := t.l.db.Write(ctx, func(tx *store.Tx) error {
+		settledAt := t.l.clock.Now()
 		reqs, err := tx.UsageRequests(ctx, t.att)
 		if err != nil {
 			return err
@@ -397,7 +399,7 @@ func (t *Tracker) RunEnd(ctx context.Context, run int, result brain.Tokens, mode
 				out = result.Output
 			}
 			tk := brain.Tokens{Input: q.Input, CacheWrite: q.CacheWrite, CacheRead: q.CacheRead, Output: out}
-			if err := tx.SetUsageWeighted(ctx, q.ID, out, t.l.Weighted(tk)); err != nil {
+			if err := tx.SetUsageWeighted(ctx, q.ID, out, t.l.Weighted(tk), settledAt); err != nil {
 				return err
 			}
 			counted[q.Model] = counted[q.Model].Add(tk)
@@ -421,7 +423,7 @@ func (t *Tracker) RunEnd(ctx context.Context, run int, result brain.Tokens, mode
 			}
 			if _, err := tx.InsertUsageRequest(ctx, &store.UsageRequest{AttID: t.att, RunNo: run, MsgID: "modelusage:" + strconv.Itoa(run) + ":" + model,
 				Model: model, Scope: string(t.scope), WindowKey: t.window, Input: extra.Input, CacheWrite: extra.CacheWrite, CacheRead: extra.CacheRead,
-				Output: extra.Output, Weighted: t.l.Weighted(extra), At: t.l.clock.Now()}); err != nil {
+				Output: extra.Output, Weighted: t.l.Weighted(extra), At: settledAt}); err != nil {
 				return err
 			}
 		}
@@ -659,3 +661,13 @@ func Tier(util float64) float64 {
 
 // OutCap 是单次请求的输出上限（恢复会话时第一次请求的估算要加上上一次的输出，00 §6.4）。
 func (l *Ledger) OutCap() int64 { return l.cfg.OutCap }
+
+// CheckInitialTx 在首阶段预留前按同一账本公式检查多个新会话的启动额度。
+func (l *Ledger) CheckInitialTx(ctx context.Context, tx *store.Tx, scope Scope, inputs ...int64) error {
+	var need int64
+	for _, input := range inputs {
+		bound := l.RequestBound(input)
+		need += 2*bound + l.overrun(bound, true)
+	}
+	return l.ensure(ctx, tx, l.windowKey(l.clock.Now()), scope, need)
+}

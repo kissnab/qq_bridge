@@ -15,15 +15,26 @@ import (
 
 // Audience 表示当前读取/检索记忆的受众与边界上下文（07 §3.2）。
 type Audience struct {
+	PublicVersions map[string]bool // reflection_self 冻结的公开版本
 	Chat                   core.ChatKey
 	Kind                   string                    // "private" | "group" | "maintainer" | "reflection" | "self"
 	SessionID              string                    // 当前会话 ID，用于查询已注入的 session_injections
 	SpeakerTexts           map[core.PersonKey]string // MR-01：本批新消息按发送者分组的纯文本（不含他人发言）
 	VisibleNewMsgSeqs      []int64                   // MR-02：本次尝试可见的新消息序号集合（由网关/编排传入，用于授权核销/撤回校验）
-	Cutoff                 int64                     // 截止消息序号 msg_seq（正式运行=0；回放/复盘>0）
+	Cutoff                 int64                     // 截止消息序号，0 通常表示未指定，冻结复盘时表示无消息
 	CutoffTime             time.Time                 // 可选：截止时间（用于判定撤回是否发生在 cutoff 之前）
 	CutoffPublishedAt      int64                     // MR-07：截止发布时间戳 UTC ms（正式运行=0；复盘=cutoff_at）
 	IncludePrivateForRelay bool                      // 仅 maintainer / reflection 显式检索时可为 true
+}
+
+// FrozenReflection 表示已指定业务日截止时间的复盘视图。
+func (a Audience) FrozenReflection() bool {
+	return a.CutoffPublishedAt > 0 && (a.Kind == "reflection" || a.Kind == "self")
+}
+
+// HasMessageCutoff 区分仅按发布时间查询的历史视图和水位恰好为零的复盘。
+func (a Audience) HasMessageCutoff() bool {
+	return a.Cutoff > 0 || a.FrozenReflection()
 }
 
 // MemoryView 是可见性检查所需的记忆视图（统一已发布快照与本批暂存版本）。
@@ -130,8 +141,12 @@ func NewChecker(cfg Config, embedder Embedder) *Checker {
 
 // Check 逐项检查记忆及其全部底层来源在指定 Audience 下是否可见（07 §3.2）。
 func (c *Checker) Check(ctx context.Context, q store.Querier, mem MemoryView, links []store.SourceLink, aud Audience) (Result, error) {
+	// 逐源授权不能放宽全视角生成正文的可见性。
+	if mem.Visibility == "reflection_only" && aud.Kind != "reflection" {
+		return Result{Reason: "VIS_PRIVATE_OTHER"}, nil
+	}
 	// 1. 时间边界检查
-	if aud.Cutoff > 0 {
+	if aud.HasMessageCutoff() {
 		if mem.BasisPos > aud.Cutoff {
 			return Result{Allowed: false, Reason: "VIS_AFTER_CUTOFF"}, nil
 		}
@@ -139,6 +154,16 @@ func (c *Checker) Check(ctx context.Context, q store.Querier, mem MemoryView, li
 			if lk.Position > aud.Cutoff {
 				return Result{Allowed: false, Reason: "VIS_AFTER_CUTOFF"}, nil
 			}
+		}
+	}
+
+	if aud.Kind == "self" {
+		if !aud.PublicVersions[mem.VerID] {
+			return Result{Reason: "VIS_PRIVATE_OTHER"}, nil
+		}
+		ok, err := GloballyVisible(ctx, q, mem, links, aud)
+		if err != nil || !ok {
+			return Result{Reason: "VIS_PRIVATE_OTHER"}, err
 		}
 	}
 
@@ -293,7 +318,7 @@ func (c *Checker) checkSingleSource(ctx context.Context, q store.Querier, mem Me
 			if aud.Chat == srcChat {
 				return Result{Allowed: true, Reason: "VIS_OK"}, nil
 			}
-			granted, err := HasActiveGrant(ctx, q, mem.MemID, sourceRef, aud.Chat, aud.Cutoff, aud.CutoffTime)
+			granted, err := HasActiveGrant(ctx, q, mem.MemID, mem.VerID, sourceRef, aud.Chat, aud.Cutoff, aud.CutoffTime)
 			if err != nil {
 				return Result{}, err
 			}
@@ -302,7 +327,7 @@ func (c *Checker) checkSingleSource(ctx context.Context, q store.Querier, mem Me
 			}
 			return Result{Allowed: false, Reason: "VIS_OTHER_GROUP"}, nil
 		case "private":
-			granted, err := HasActiveGrant(ctx, q, mem.MemID, sourceRef, aud.Chat, aud.Cutoff, aud.CutoffTime)
+			granted, err := HasActiveGrant(ctx, q, mem.MemID, mem.VerID, sourceRef, aud.Chat, aud.Cutoff, aud.CutoffTime)
 			if err != nil {
 				return Result{}, err
 			}
@@ -330,7 +355,7 @@ func (c *Checker) checkSingleSource(ctx context.Context, q store.Querier, mem Me
 			return c.checkPrivateInPrivateChat(ctx, q, mem, sourceRef, srcProv, aud)
 		case "group":
 			// 1. 有效公开授权覆盖该底层来源
-			granted, err := HasActiveGrant(ctx, q, mem.MemID, sourceRef, aud.Chat, aud.Cutoff, aud.CutoffTime)
+			granted, err := HasActiveGrant(ctx, q, mem.MemID, mem.VerID, sourceRef, aud.Chat, aud.Cutoff, aud.CutoffTime)
 			if err != nil {
 				return Result{}, err
 			}
@@ -410,7 +435,7 @@ func (c *Checker) checkPrivateInPrivateChat(ctx context.Context, q store.Querier
 	if err == nil && typ == core.ChatPrivate && core.QQPerson(qq) == srcProv {
 		return Result{Allowed: true, Reason: "VIS_OK"}, nil
 	}
-	granted, err := HasActiveGrant(ctx, q, mem.MemID, sourceRef, aud.Chat, aud.Cutoff, aud.CutoffTime)
+	granted, err := HasActiveGrant(ctx, q, mem.MemID, mem.VerID, sourceRef, aud.Chat, aud.Cutoff, aud.CutoffTime)
 	if err != nil {
 		return Result{}, err
 	}
@@ -461,12 +486,16 @@ func (c *Checker) SpeakerRaisedTopic(ctx context.Context, q store.Querier, mem M
 }
 
 // HasActiveGrant 按 07 §2.4 规则检查记忆的指定底层来源在目标会话与截止点下是否有生效的公开授权。
-func HasActiveGrant(ctx context.Context, q store.Querier, memID, sourceRef string, targetChat core.ChatKey, cutoff int64, cutoffTime time.Time) (bool, error) {
+func HasActiveGrant(ctx context.Context, q store.Querier, memID, verID, sourceRef string, targetChat core.ChatKey, cutoff int64, cutoffTime time.Time) (bool, error) {
 	cond := "mem_id = ? AND (target_scope = 'all' OR (target_scope = 'chat' AND target_chat = ?))"
 	args := []any{memID, string(targetChat)}
 	if cutoff > 0 {
 		cond += " AND evidence_seq <= ?"
 		args = append(args, cutoff)
+	}
+	if targetChat == "" {
+		cond = "mem_id = ? AND target_scope = 'all' AND evidence_seq <= ? AND created_at < ?"
+		args = []any{memID, cutoff, store.Ms(cutoffTime)}
 	}
 	grants, err := store.List[store.Grant](ctx, q, "evidence_seq DESC, created_at DESC, grant_id DESC", 0, cond, args...)
 	if err != nil {
@@ -489,6 +518,10 @@ func HasActiveGrant(ctx context.Context, q store.Querier, memID, sourceRef strin
 			return false, nil
 		}
 		if g.Action == "allow" {
+			// 先解析最新授权/撤销，再校验正文版本，禁止回退到旧 allow。
+			if verID == "" || g.MemVerID != verID {
+				return false, nil
+			}
 			if sourceRef == "" || slices.Contains(g.CoveredSources, sourceRef) {
 				return true, nil
 			}

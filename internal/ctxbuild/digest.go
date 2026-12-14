@@ -82,6 +82,7 @@ type Plan struct {
 	peopleText   string
 	memoriesText string
 	memAud       visibility.Audience
+	episodes     string
 	earlier      string
 	quoted      string
 	newMessages string
@@ -314,6 +315,7 @@ func (pl *Plan) render(digest string, withOmit bool) string {
 	sec("system_notice", strings.Join(notice, "\n"))
 	sec("people", pl.peopleText)
 	sec("memories", pl.memoriesText)
+	sec("recent_episodes", pl.episodes)
 	sec("earlier", pl.earlier)
 	p.WriteString(digest)
 	sec("quoted", pl.quoted)
@@ -340,6 +342,16 @@ func (b *Builder) Compose(ctx context.Context, pl *Plan) (BuildResult, error) {
 		ok = false
 		pl.dg.reason = "CTX_OMITTED_BUDGET"
 		prompt = pl.render("", true)
+	}
+	if Tokens(prompt) > b.cfg.Total && pl.episodes != "" {
+		trimmed := *pl
+		trimmed.episodes = ""
+		prompt = trimmed.render("", true)
+		for i := range items {
+			if items[i].kind == "episode" {
+				items[i].outcome, items[i].tokens = "omitted", 0
+			}
+		}
 	}
 	if Tokens(prompt) > b.cfg.Total {
 		return BuildResult{}, ErrOverBudget
@@ -370,7 +382,11 @@ func (b *Builder) Compose(ctx context.Context, pl *Plan) (BuildResult, error) {
 			return err
 		}
 		for i, it := range items {
-			if err := store.Insert(ctx, tx, &store.ManifestItem{ManifestID: res.ManifestID, Idx: i, Section: it.section, Kind: it.kind, Key: it.key,
+			excerpt := ""
+			if it.kind == "msg" && it.outcome == "partial" {
+				excerpt = it.text
+			}
+			if err := store.Insert(ctx, tx, &store.ManifestItem{DeliveryVerified: true, RenderedExcerpt: excerpt, ManifestID: res.ManifestID, Idx: i, Section: it.section, Kind: it.kind, Key: it.key,
 				Ref: it.ref, Outcome: it.outcome, Reason: it.reason, Tokens: it.tokens}); err != nil {
 				return err
 			}

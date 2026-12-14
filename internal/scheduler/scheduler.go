@@ -352,14 +352,7 @@ func (s *Scheduler) tick(ctx context.Context) {
 		default:
 			return // 全局 4 个工作者都在忙
 		}
-		var started bool
-		_ = s.db.Write(ctx, func(tx *store.Tx) error {
-			n, err := store.Update[store.Job](ctx, tx, map[string]any{"state": "running", "started_at": store.Ms(now), "lease_until": store.Ms(now.Add(h.Timeout))},
-				"job_id = ? AND state = ?", j.ID, "pending")
-			started = n == 1
-			return err
-		})
-		if !started {
+		if !s.claim(ctx, j, h.Timeout) {
 			<-s.workers
 			continue
 		}
@@ -381,6 +374,38 @@ func (s *Scheduler) tick(ctx context.Context) {
 	}
 }
 
+// ErrPending 表示业务前置条件尚未就绪，不消耗失败次数。
+var ErrPending = errors.New("job prerequisite pending")
+
+func (s *Scheduler) claim(ctx context.Context, j store.Job, timeout time.Duration) bool {
+	now := s.clock.Now()
+	var started bool
+	err := s.db.Write(ctx, func(tx *store.Tx) error {
+		n, err := store.Update[store.Job](ctx, tx, map[string]any{
+			"state": "running", "started_at": store.Ms(now), "lease_until": store.Ms(now.Add(timeout)),
+		}, "job_id=? AND state='pending' AND due_at<=? AND attempts=?", j.ID, store.Ms(now), j.Attempts)
+		started = n == 1
+		return err
+	})
+	return err == nil && started
+}
+
+// RunInline 与后台工作者竞争同一个到期任务。限时只约束处理器，结束事务仍能落盘。
+func (s *Scheduler) RunInline(ctx context.Context, key string, h Handler) error {
+	j, ok, err := store.Get[store.Job](ctx, s.db, "kind=? AND dedupe_key=? AND state='pending'", h.Kind, key)
+	if err != nil || !ok || !s.claim(ctx, j, h.Timeout) {
+		return err
+	}
+	run := h.Run
+	h.Run = func(_ context.Context, job store.Job) error {
+		child, cancel := context.WithTimeout(ctx, h.Timeout)
+		defer cancel()
+		return run(child, job)
+	}
+	s.execute(context.WithoutCancel(ctx), j, &h)
+	return nil
+}
+
 func (s *Scheduler) execute(ctx context.Context, j store.Job, h *Handler) {
 	rctx, cancel := context.WithTimeout(ctx, h.Timeout)
 	defer cancel()
@@ -398,6 +423,12 @@ func (s *Scheduler) execute(ctx context.Context, j store.Job, h *Handler) {
 	cur, _, _ := store.Get[store.Job](ctx, s.db, "job_id = ?", j.ID)
 	if err == nil || errors.Is(err, ErrSkip) {
 		s.finish(ctx, cur, "done", "JOB_DONE", "")
+		return
+	}
+	if errors.Is(err, ErrPending) {
+		_ = s.db.Write(ctx, func(tx *store.Tx) error {
+			return s.backToPending(ctx, tx, cur, s.clock.Now().Add(10*time.Second), false)
+		})
 		return
 	}
 	if cur.Attempts+1 < h.MaxAttempts {
@@ -458,3 +489,20 @@ func (s *Scheduler) finish(ctx context.Context, j store.Job, state string, reaso
 
 // ErrSkip 让处理器表示“这次不需要做什么”，按成功处理。
 var ErrSkip = errors.New("skip")
+
+// FinishRevisionTx 用于按修订号全量重建的非周期任务。调用方已在同一写事务内
+// 比较最新水位，消费掉此前的 followup，并在仍有更新时立即 Schedule 下一次。
+// execute 的常规 finish 会识别已完成的任务并跳过。
+func (s *Scheduler) FinishRevisionTx(ctx context.Context, tx *store.Tx, j store.Job) error {
+	n, err := store.Update[store.Job](ctx, tx, map[string]any{
+		"state": "done", "ended_at": store.Ms(s.clock.Now()), "lease_until": int64(0),
+		"last_error": "", "followup_spec": "",
+	}, "job_id=? AND kind=? AND state='running'", j.ID, j.Kind)
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("修订任务已失去执行权")
+	}
+	return s.decide(ctx, tx, j, "done", "JOB_DONE", nil)
+}

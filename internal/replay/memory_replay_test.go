@@ -93,7 +93,7 @@ func TestMC07_ReplayMemoryIsolationAndHistoricalCutoff(t *testing.T) {
 		return store.Insert(ctx, tx, &store.Batch{ID: bat2, AttID: "att_prod2", State: "open", CreatedAt: t0.Add(time.Hour)})
 	})
 	mCityV2, err := prodMem.SaveMemory(ctx, memory.SaveMemoryRequest{
-		BatID: bat2, Audience: visibility.Audience{Chat: spaceChat, Kind: "reflection"},
+		BatID: bat2, Audience: visibility.Audience{Chat: spaceChat, Kind: "group"},
 		Op: "update", MemID: mCity.MemID, Category: "fact", EvidenceKind: "self_report",
 		Subjects: []string{"qq:1"}, Title: "上海", Content: "搬到上海了",
 	})

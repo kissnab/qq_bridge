@@ -80,7 +80,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 
 	// 加载本批次暂存条目（用于版本覆盖与墓碑屏蔽）
 	stagedMap := map[string]store.BatchEntity{}
-	if req.BatchID != "" {
+	if req.BatchID != "" && req.Audience.Kind != "self" {
 		bes, err := store.List[store.BatchEntity](ctx, s.db, "", 0, "bat_id = ? AND entity_type = ?", req.BatchID, "memory")
 		if err != nil {
 			return SearchResult{}, err
@@ -118,6 +118,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 				return SearchResult{}, err
 			}
 			for _, p := range pubs {
+				if req.Audience.Kind == "self" && !req.Audience.PublicVersions[p.VerID] {
+					continue
+				}
 				candIDs[p.EntityID] = true
 			}
 		} else {
@@ -409,7 +412,7 @@ func (s *Service) CommitDeliveredMemoriesTx(ctx context.Context, tx *store.Tx, s
 		if err != nil {
 			return err
 		}
-		if s.vis != nil && aud.Chat != "" {
+		if s.vis != nil && (aud.Chat != "" || aud.CutoffPublishedAt > 0) {
 			vr, err := s.vis.Check(ctx, tx, visibility.MemoryViewFromVersion(mvRow), lks, aud)
 			if err != nil {
 				return err

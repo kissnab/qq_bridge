@@ -92,8 +92,7 @@ func (r *renderer) msg(m store.Message, ck *clock, maxTokens int, extra string) 
 	}
 	fmt.Fprintf(&attrs, ` time="%s"`, ck.format(m.PlatformTime))
 	attrs.WriteString(extra)
-	body := r.body(m)
-	partial := false
+	body, partial := r.body(m)
 	if maxTokens > 0 && Tokens(body) > maxTokens {
 		body, partial = cut(body, maxTokens)
 	}
@@ -125,9 +124,10 @@ func cut(body string, maxTokens int) (string, bool) {
 }
 
 // body 按消息段渲染正文（04 §4.2 的表）。
-func (r *renderer) body(m store.Message) string {
+func (r *renderer) body(m store.Message) (string, bool) {
+	partial := false
 	if !m.RecalledAt.IsZero() {
-		return "[一条已撤回的消息]"
+		return "[一条已撤回的消息]", true
 	}
 	var b strings.Builder
 	for segIdx, s := range m.Segments {
@@ -154,7 +154,9 @@ func (r *renderer) body(m store.Message) string {
 				b.WriteString("@" + esc(name))
 			}
 		case "reply":
-			b.WriteString(r.replyRef(m))
+			quote, clipped := r.replyRef(m)
+			partial = partial || clipped
+			b.WriteString(quote)
 		case "image":
 			b.WriteString(r.imageSeg(m, segIdx, str("summary"), str("emoji_id") != ""))
 		case "face":
@@ -168,6 +170,8 @@ func (r *renderer) body(m store.Message) string {
 		case "video":
 			b.WriteString("[视频]")
 		case "forward":
+			// 转发中的嵌套节点、媒体或超限内容只交付渲染结果。
+			partial = true
 			b.WriteString(r.forward(m))
 		case "long": // 她自己发的长内容（06 §4）：标题和开头，和 <sending> 的写法一致（04 §5.3）
 			text := str("text")
@@ -178,6 +182,7 @@ func (r *renderer) body(m store.Message) string {
 				b.WriteString("[长文] ")
 			}
 			if rs := []rune(text); len(rs) > 100 {
+				partial = true
 				b.WriteString(esc(string(rs[:100])) + fmt.Sprintf("……（共 %d 字）", len(rs)))
 			} else {
 				b.WriteString(esc(text))
@@ -202,22 +207,22 @@ func (r *renderer) body(m store.Message) string {
 			b.WriteString("[未知类型：" + esc(s.Type) + "]")
 		}
 	}
-	return b.String()
+	return b.String(), partial
 }
 
 // replyRef 渲染引用（04 §4.2）。被引用的消息只在本会话中查找。
-func (r *renderer) replyRef(m store.Message) string {
+func (r *renderer) replyRef(m store.Message) (string, bool) {
 	if m.ReplyToSeq == 0 {
-		return "[引用了一条找不到的消息]"
+		return "[引用了一条找不到的消息]", false
 	}
 	t, ok := r.src.message(m.ReplyToSeq)
 	if !ok || t.Chat != m.Chat {
-		return "[引用了一条找不到的消息]"
+		return "[引用了一条找不到的消息]", false
 	}
 	if t.Kind != core.KindChat {
-		return "[引用了一条管理消息]"
+		return "[引用了一条管理消息]", false
 	}
-	rawBody := r.body(t)
+	rawBody, partial := r.body(t)
 	ex := []rune(rawBody)
 	if len(ex) > r.b.cfg.QuoteExcerpt {
 		truncated := string(ex[:r.b.cfg.QuoteExcerpt]) + "…"
@@ -227,9 +232,9 @@ func (r *renderer) replyRef(m store.Message) string {
 				truncated += " [" + ref + "]"
 			}
 		}
-		return fmt.Sprintf("[引用 m%d：%s]", t.Seq, truncated)
+		return fmt.Sprintf("[引用 m%d：%s]", t.Seq, truncated), true
 	}
-	return fmt.Sprintf("[引用 m%d：%s]", t.Seq, rawBody)
+	return fmt.Sprintf("[引用 m%d：%s]", t.Seq, rawBody), partial
 }
 
 func (r *renderer) isDirectToMe(m store.Message) bool {

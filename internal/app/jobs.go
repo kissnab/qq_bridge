@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/scheduler"
 	"github.com/kissnab/claude_bridge/internal/store"
 )
@@ -67,7 +68,7 @@ func (a *App) sessionSweep() scheduler.Handler {
 
 // vectorSync 是 vector_sync 后台任务（07 §4.2），每 5 分钟为新发布记忆补建向量。
 func (a *App) vectorSync() scheduler.Handler {
-	return scheduler.Handler{Kind: "vector_sync", Every: 5 * time.Minute, Timeout: 5 * time.Minute, Run: func(ctx context.Context, _ store.Job) error {
+	return scheduler.Handler{Kind: core.JobVectorSync, Every: 5 * time.Minute, Timeout: 5 * time.Minute, Run: func(ctx context.Context, _ store.Job) error {
 		if a.Memory == nil {
 			return nil
 		}
@@ -81,4 +82,12 @@ func (a *App) vectorSync() scheduler.Handler {
 		}
 		return nil
 	}}
+}
+
+// 周期触发与按天重试分离，防止重试跨日后改变截止点。
+func (a *App) registerReflectJobs() {
+	a.Sched.Register(a.Reflect.SummaryHandler())
+	a.Sched.Register(scheduler.Handler{Kind: core.JobReflectionDaily, DailyAt: a.Cfg.Reflect.CutoffTime, Run: a.Reflect.Daily})
+	a.Sched.Register(scheduler.Handler{Kind: core.JobReflection, Timeout: 13*time.Minute, MaxAttempts: 3, Run: a.Reflect.RunJob})
+	a.Sched.Register(scheduler.Handler{Kind: core.JobMindExport, Timeout: 5*time.Minute, Run: a.Reflect.ExportJob})
 }
