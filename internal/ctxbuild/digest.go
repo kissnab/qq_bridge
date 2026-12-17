@@ -44,6 +44,7 @@ type DigestInput struct {
 	Independent bool // 是否独立于当前活动主聊天驱动
 	System      []byte
 	Prompt      []byte
+	OnReserved  func(*store.Tx) error // 在预留事务内执行，失败则一并回滚
 }
 
 // DigestOutput 是概要运行的结果。
@@ -56,10 +57,14 @@ type DigestOutput struct {
 type DigestError struct {
 	Reason   string // CTX_DIGEST_*
 	Shared   brain.ErrorClass
+	Class    brain.ErrorClass // 模型最终错误，独立驱动也保留
+	Cause    error
 	Provider string
 	RetryAt  time.Time
 	Invoked  bool // 是否实际调用过模型
 }
+
+func (e *DigestError) Unwrap() error { return e.Cause }
 
 func (e *DigestError) Error() string { return e.Reason + " " + string(e.Shared) }
 

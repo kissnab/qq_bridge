@@ -35,7 +35,7 @@ type Config struct {
 }
 
 // DefaultConfig 返回初始值。
-func DefaultConfig() Config { return Config{Timeout: 20 * time.Second, OutCap: 800, ProBrake: 0.75} }
+func DefaultConfig() Config { return Config{Timeout: 20 * time.Second, OutCap: 2048, ProBrake: 0.75} }
 
 // Service 实现 ctxbuild.Digester。
 type Service struct {
@@ -153,7 +153,12 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	}
 
 	if supportsRateLimit {
-		if p, err := s.ledger.Pro(ctx, prov); err != nil || p.Rejected || p.Utilization >= s.cfg.ProBrake {
+		p, err := s.ledger.Pro(ctx, prov)
+		if err != nil {
+			completed = true
+			return ctxbuild.DigestOutput{}, &ctxbuild.DigestError{Reason: "CTX_DIGEST_FAILED", Provider: prov, Cause: err}
+		}
+		if p.Rejected || p.Utilization >= s.cfg.ProBrake {
 			completed = true
 			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_PRO_BRAKE", "", prov, time.Time{}, false)
 		}
@@ -161,10 +166,15 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	runID := core.NewID("dig")
 	est := int64((len(in.System)+len(in.Prompt))/2 + 200)
 	// 预留带上这次运行的输出上限：之后的暂记和追加都按它算，不影响聊天的预留
-	tracker, err := s.ledger.BeginCappedFor(ctx, prov, runID, usage.Scope(in.Scope), est, int64(s.cfg.OutCap))
+	tracker, err := s.ledger.BeginCappedWith(ctx, prov, runID, usage.Scope(in.Scope), est, int64(s.cfg.OutCap), in.OnReserved)
 	if err != nil {
 		completed = true
-		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_BUDGET", "", prov, time.Time{}, false)
+		reason := "CTX_DIGEST_FAILED"
+		var insufficient *usage.ErrInsufficient
+		if errors.As(err, &insufficient) {
+			reason = "CTX_DIGEST_BUDGET"
+		}
+		return ctxbuild.DigestOutput{}, &ctxbuild.DigestError{Reason: reason, Provider: prov, Cause: err}
 	}
 	res := s.runner.Run(ctx, brain.RunSpec{Provider: prov, Wak: "digest", Att: runID, Model: in.Model, SystemPrompt: in.System, Prompt: in.Prompt,
 		Deadline: s.clock.Now().Add(s.cfg.Timeout), MaxTurns: 1, Usage: tracker, Raw: true, NoPersist: true, MaxOutputTokens: s.cfg.OutCap})
@@ -193,6 +203,8 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
 		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", "", prov, time.Time{}, invoked)
+	case res.ErrorClass == brain.ErrServer, res.ErrorClass == brain.ErrContentBlocked:
+		return ctxbuild.DigestOutput{}, &ctxbuild.DigestError{Reason: "CTX_DIGEST_FAILED", Provider: prov, Class: res.ErrorClass, Invoked: invoked}
 	case res.ErrorClass == brain.ErrAuth, res.ErrorClass == brain.ErrRateLimited, res.ErrorClass == brain.ErrProxyUnavailable:
 		// 独立概要故障已由 FinishDigestGate 隔离写回 brain_provider_states[B]，不阻断主聊天 A（Shared=""）；
 		// 同驱动概要按 04 §4.7.6 返回 Shared 故障，阻断注定失败的主请求。

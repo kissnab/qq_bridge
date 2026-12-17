@@ -330,6 +330,9 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}, a.Digest.ClearDisabled)
 	rtcfg := router.DefaultConfig()
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
+	rtcfg.InputDebounce = 3 * time.Second
+	rtcfg.InputDebounceMax = 10 * time.Second
+	rtcfg.SilentFollowWindow = 60 * time.Second
 	a.Router = router.New(db, a.Wake, id, rtcfg, nil, log)
 	// 09：定时任务。处理器在 Run 之前注册（00 §12）
 	a.Router.SetJobs(a.Sched)
@@ -626,6 +629,9 @@ func (a *App) watchDown(ctx context.Context) {
 // Close 释放驱动资源并关闭数据库。
 func (a *App) Close() error {
 	var errs []error
+	if a.Router != nil {
+		a.Router.Stop()
+	}
 	if a.Reg != nil {
 		if err := a.Reg.Close(); err != nil {
 			errs = append(errs, err)

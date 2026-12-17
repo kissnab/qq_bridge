@@ -395,3 +395,16 @@ func TestSelfSourceGrantCoverage(t *testing.T) {
 	r.CutoffAt = f.now.Add(time.Minute)
 	expect(2, true)
 }
+
+func TestWriteMindArgErrorVsFence(t *testing.T) {
+	ctx := t.Context()
+	s, _ := setup(t)
+	c := gateway.Call{Kind: "reflection_main", Audience: visibility.Audience{Kind: "reflection"}}
+	var argErr gateway.ArgError
+	if err := s.WriteMind(ctx, c, MindWriteArgs{Content: "漏了doc和op"}); !errors.As(err, &argErr) {
+		t.Fatalf("missing doc should return ArgError, got %v", err)
+	}
+	if err := s.WriteMind(ctx, c, MindWriteArgs{Doc: "self", Op: "replace", Content: "越权", ChangeNote: "x"}); !errors.Is(err, memory.ErrWriteFenced) {
+		t.Fatalf("reflection_main writing self should return ErrWriteFenced, got %v", err)
+	}
+}

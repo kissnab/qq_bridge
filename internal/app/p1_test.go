@@ -450,7 +450,7 @@ func TestP1Digest(t *testing.T) {
 	if a := read("0.args"); !strings.Contains(a, "claude-haiku-5-5") || !strings.Contains(a, "--no-session-persistence") || strings.Contains(a, "--mcp-config") {
 		t.Fatalf("digest args: %s", a)
 	}
-	if read("0.maxout") != "800" || read("1.maxout") != "4000" {
+	if read("0.maxout") != "2048" || read("1.maxout") != "4000" {
 		t.Fatalf("maxout %q %q", read("0.maxout"), read("1.maxout"))
 	}
 	if in := read("0.stdin"); !strings.Contains(in, "维护者：第0条积压的消息") || strings.Contains(in, "<msg") {
@@ -460,7 +460,7 @@ func TestP1Digest(t *testing.T) {
 		t.Fatalf("main prompt: %s", p[:min(len(p), 800)])
 	}
 	rs, _ := store.List[store.Reservation](e.ctx, e.a.DB, "created_at", 0, "")
-	if len(rs) != 2 || rs[0].Scope != "private" || rs[1].Scope != "digest" || rs[1].OutCap != 800 || !strings.HasPrefix(rs[1].AttID, "dig_") {
+	if len(rs) != 2 || rs[0].Scope != "private" || rs[1].Scope != "digest" || rs[1].OutCap != 2048 || !strings.HasPrefix(rs[1].AttID, "dig_") {
 		t.Fatalf("reservations %+v", rs)
 	}
 	e.waitLong(func() bool { n, _ := store.Count[store.Reservation](e.ctx, e.a.DB, "state = ?", "open"); return n == 0 })

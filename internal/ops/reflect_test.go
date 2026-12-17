@@ -11,11 +11,16 @@ import (
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
-type reflectAdminStub struct { runs int; rollback string }
+type reflectAdminStub struct { runs int; retryDay string; rollback string }
 
 func (s *reflectAdminStub) ScheduleNow(context.Context) (string, error) {
 	s.runs++
 	return "scheduled", nil
+}
+
+func (s *reflectAdminStub) RetryDay(_ context.Context, day string) (string, error) {
+	s.retryDay = day
+	return "retried", nil
 }
 
 func (s *reflectAdminStub) Rollback(_ context.Context, id string) error {

@@ -61,6 +61,7 @@ type wireTurnResult struct {
 	ToolCalls    []wireToolCall
 	FinishReason string
 	HitLengthCap bool
+	Blocked      bool
 	Usage        *wireUsage
 }
 

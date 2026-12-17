@@ -423,6 +423,15 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 		}
 		cancelCall()
 
+		if turnRes.Blocked {
+			out.ErrorClass, out.LocalStop = brain.ErrContentBlocked, "prompt_blocked: PROHIBITED_CONTENT"
+			break
+		}
+		if turnRes.HitLengthCap {
+			out.ErrorClass, out.LocalStop = brain.ErrOutputCap, "output_cap"
+			out.Text = turnRes.Text
+			break
+		}
 		if len(turnRes.ToolCalls) > 0 {
 			if req.Kind == "format_fix" {
 				out.ErrorClass, out.LocalStop = brain.ErrInvalidOutput, "tool_in_format_fix"
@@ -482,12 +491,6 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 			continue
 		}
 
-		// 无工具调用：正常终止或命中输出上限。
-		if turnRes.HitLengthCap {
-			out.ErrorClass, out.LocalStop = brain.ErrOutputCap, "output_cap"
-			out.Text = turnRes.Text
-			break
-		}
 		out.Text = turnRes.Text
 		out.HasResult = true
 		out.ResultJSON, _ = json.Marshal(map[string]any{
@@ -506,8 +509,7 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 	}
 	out.UsageKnown = deliveredCalls > 0 &&
 		usageCompleteCalls == deliveredCalls &&
-		out.ErrorClass == brain.ErrNone &&
-		out.LocalStop == ""
+		(out.HasResult || out.ErrorClass == brain.ErrOutputCap || out.ErrorClass == brain.ErrContentBlocked)
 	if out.ErrorClass == brain.ErrNone {
 		out.Exit = "0"
 	} else {

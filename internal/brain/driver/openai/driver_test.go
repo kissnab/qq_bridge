@@ -927,3 +927,50 @@ func TestDriverRetries503AndSucceeds(t *testing.T) {
 		t.Fatalf("expected UsageKnown=true after 503 retry recovery, got known=%v usage=%+v", res.UsageKnown, res.Usage)
 	}
 }
+
+func TestGeminiTerminalUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		chunk string
+		class brain.ErrorClass
+		known bool
+	}{
+		{"thoughts_only", `{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":100,"thoughtsTokenCount":800,"totalTokenCount":900}}`, brain.ErrOutputCap, true},
+		{"incomplete", `{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":100}}`, brain.ErrOutputCap, false},
+		{"blocked", `{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}`, brain.ErrContentBlocked, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				sseWrite(w, tc.chunk)
+			}))
+			defer srv.Close()
+			drv := New(Config{Name: "api:gem", Dialect: "gemini-native", BaseURL: srv.URL + "/v1beta", APIKey: "k", Proxy: "direct"})
+			defer drv.Close()
+			tr, err := usage.New(db, usage.DefaultConfig(), nil, nil).BeginFor(ctx, drv.Name(), "att_cap", usage.ScopeMention, 1000, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := brain.NewEngine(brain.EngineConfig{AttemptRoot: t.TempDir()}, brain.NewRegistry(drv))
+			res := eng.Run(ctx, brain.RunSpec{Provider: drv.Name(), Wak: "wak_cap", Att: "att_cap", Model: "gemini-2.5-flash",
+				Prompt: []byte("hi"), Deadline: time.Now().Add(10 * time.Second), MaxTurns: 2, Usage: tr, Raw: true})
+			if res.OK || res.ErrorClass != tc.class || calls.Load() != 1 || len(res.Runs) != 1 || res.Runs[0].UsageKnown != tc.known {
+				t.Fatalf("calls=%d result=%+v", calls.Load(), res)
+			}
+			if err := tr.Settle(ctx); err != nil {
+				t.Fatal(err)
+			}
+			s, ok, err := db.GetSettlement(ctx, "att_cap")
+			if err != nil || !ok || s.Unknown == tc.known || s.Weighted <= 0 || (tc.known && s.Weighted != 4100) {
+				t.Fatalf("settlement=%+v err=%v", s, err)
+			}
+		})
+	}
+}

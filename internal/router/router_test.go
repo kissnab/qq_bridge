@@ -198,3 +198,47 @@ func TestEnrichedOnce(t *testing.T) {
 		t.Fatalf("enqueued %d", f.enq.n())
 	}
 }
+
+func TestInputDebounceAndExtend(t *testing.T) {
+	f := setup(t)
+	cfg := DefaultConfig()
+	cfg.InputDebounce = 40 * time.Millisecond
+	cfg.InputDebounceMax = 150 * time.Millisecond
+	f.r = New(f.db, f.enq, core.Identity{SelfQQ: 10001, MaintainerQQ: 99999}, cfg, nil, nil)
+	t.Cleanup(f.r.Stop)
+
+	s1 := f.msg(20001, func(m *store.Message) { m.AtMe = true })
+	f.r.OnMessage(f.ctx, s1)
+	if f.enq.n() != 0 {
+		t.Fatalf("should debounce first message, got %d", f.enq.n())
+	}
+	time.Sleep(15 * time.Millisecond)
+	// 同人紧接着发普通群消息：顺延防抖，不提前入队
+	s2 := f.msg(20001, nil)
+	f.r.OnMessage(f.ctx, s2)
+	time.Sleep(30 * time.Millisecond)
+	if f.enq.n() != 0 {
+		t.Fatalf("should extend debounce for same sender, got %d", f.enq.n())
+	}
+	time.Sleep(30 * time.Millisecond)
+	if f.enq.n() != 1 {
+		t.Fatalf("expected 1 merged enqueue after debounce, got %d", f.enq.n())
+	}
+}
+
+func TestOnSilentOpensBriefWindow(t *testing.T) {
+	f := setup(t)
+	cfg := DefaultConfig()
+	cfg.SilentFollowWindow = 60 * time.Second
+	cfg.FollowInterval = 0
+	f.r = New(f.db, f.enq, core.Identity{SelfQQ: 10001, MaintainerQQ: 99999}, cfg, nil, nil)
+	t.Cleanup(f.r.Stop)
+
+	// 群里被 @ 后沉默：打开短暂等待窗口，随后普通群消息可触发 follow_up
+	f.r.OnSilent(f.ctx, f.g, "wak_1", wake.KindMention.Name, time.Now())
+	s := f.msg(20001, nil)
+	f.r.OnMessage(f.ctx, s)
+	if f.lastReason(s) != "ROUTE_FOLLOW_UP" {
+		t.Fatalf("expected ROUTE_FOLLOW_UP after silent mention, got %s", f.lastReason(s))
+	}
+}

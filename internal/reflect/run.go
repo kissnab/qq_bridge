@@ -62,11 +62,58 @@ func (s *Service) enqueue(ctx context.Context, cut time.Time, manual bool) (stri
 	return id, err
 }
 
+type reflectJobPayload struct {
+	Day   string `json:"day"`
+	Force bool   `json:"force,omitempty"`
+}
+
 func job(day string, at time.Time) scheduler.JobSpec {
 	return scheduler.JobSpec{Kind: core.JobReflection, DedupeKey: "reflection:" + day, OnExists: scheduler.Keep, DueAt: at, Payload: day, CreatedBy: "08"}
 }
 
+// RetryDay 允许运维显式重跑指定业务日的正式复盘（忽略 8 小时过期窗口，其余安全与发布流程不变）。
+func (s *Service) RetryDay(ctx context.Context, day string) (string, error) {
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return "", fmt.Errorf("无效日期（需 YYYY-MM-DD）: %s", day)
+	}
+	var id string
+	err := s.DB.Write(ctx, func(tx *store.Tx) error {
+		r, ok, err := store.Get[store.ReflectionRun](ctx, tx, "run_id=? AND trigger_kind='daily'", day)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("找不到业务日 %s 的正式复盘记录", day)
+		}
+		if r.State == "running" {
+			return fmt.Errorf("业务日 %s 正在复盘中", day)
+		}
+		if _, err := store.Update[store.ReflectionRun](ctx, tx, map[string]any{
+			"state":      "pending",
+			"retries":    0,
+			"error_text": "",
+		}, "run_id=?", day); err != nil {
+			return err
+		}
+		spec := scheduler.JobSpec{
+			Kind:      core.JobReflection,
+			DedupeKey: "reflection:retry:" + day + ":" + core.NewID("r"),
+			OnExists:  scheduler.Keep,
+			DueAt:     s.Clock.Now(),
+			Payload:   reflectJobPayload{Day: day, Force: true},
+			CreatedBy: "08",
+		}
+		id, err = s.Scheduler.Schedule(ctx, tx, spec)
+		return err
+	})
+	return id, err
+}
+
 func (s *Service) RunJob(ctx context.Context, j store.Job) error {
+	var p reflectJobPayload
+	if err := json.Unmarshal(j.Payload, &p); err == nil && p.Day != "" {
+		return s.run(ctx, p.Day, p.Force)
+	}
 	var day string
 	if err := json.Unmarshal(j.Payload, &day); err != nil {
 		return err
@@ -75,6 +122,10 @@ func (s *Service) RunJob(ctx context.Context, j store.Job) error {
 }
 
 func (s *Service) Run(ctx context.Context, day string) error {
+	return s.run(ctx, day, false)
+}
+
+func (s *Service) run(ctx context.Context, day string, force bool) error {
 	ctx = core.WithoutQQ(ctx)
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
@@ -105,7 +156,7 @@ func (s *Service) Run(ctx context.Context, day string) error {
 			}
 		}
 	}
-	if brake || expired(r, now) {
+	if brake || (!force && expired(r, now)) {
 		return s.DB.Write(ctx, func(tx *store.Tx) error {
 			return s.deferRun(ctx, tx, r)
 		})
@@ -123,7 +174,7 @@ func (s *Service) Run(ctx context.Context, day string) error {
 	}
 	x, err := s.prepare(ctx, &r)
 	if err == nil {
-		err = s.phases(ctx, r, &x, rt)
+		err = s.phases(ctx, r, &x, rt, force)
 	}
 	if err == nil {
 		err = s.publish(ctx, r, x)
@@ -140,10 +191,10 @@ func (s *Service) Run(ctx context.Context, day string) error {
 			return s.deferRun(c, tx, r)
 		}
 		set := map[string]any{"state": "pending", "error_text": err.Error(), "retries": r.Retries + 1}
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, errContentBlocked) {
 			set["retries"] = r.Retries
-		} else if r.Retries >= 2 {
-			set["state"], set["finished_at"], set["retries"] = "failed", store.Ms(s.Clock.Now()), 2
+		} else if r.Retries >= 2 || errors.Is(err, errContentBlocked) {
+			set["state"], set["finished_at"], set["retries"] = "failed", store.Ms(s.Clock.Now()), r.Retries
 			if _, _, e := tx.OpenAlert(c, "REFLECT_FAILED", "reflection:" + day, "normal", map[string]any{"day": day}, s.Clock.Now()); e != nil {
 				return e
 			}
@@ -151,7 +202,7 @@ func (s *Service) Run(ctx context.Context, day string) error {
 		_, e := store.Update[store.ReflectionRun](c, tx, set, "run_id=? AND bat_id=?", day, r.BatID)
 		return e
 	})
-	if errors.Is(err, errBrake) {
+	if errors.Is(err, errBrake) || errors.Is(err, errContentBlocked) {
 		return cleanup
 	}
 	return errors.Join(err, cleanup)
@@ -192,10 +243,10 @@ func (s *Service) prompt(ctx context.Context, x *Snapshot, self bool) ([]byte, e
 	}
 	ids := x.Public
 	if self {
-		b.WriteString("只参考公开信息，必要时用 mind_write replace 更新 self 并注明理由。\n")
+		b.WriteString("只参考公开信息，必要时调用 mind_write（参数 doc=\"self\"、op=\"replace\"、content、change_note）更新 self 并注明理由。\n")
 	} else {
 		ids = x.Memories
-		b.WriteString("整理记忆、归档便签，用 mind_write 写 diary 和 overview。必要时通过 history_search 查证。\n")
+		b.WriteString("整理记忆、归档便签，调用 mind_write（参数 doc=\"diary\" 或 \"overview\"、op=\"replace\" 或 \"append\"、content）写日记和概览。必要时通过 history_search 查证。\n")
 		processed := 0
 		for _, id := range x.Episodes {
 			v, err := version[store.EpisodeVersion](ctx, s.DB, id)
@@ -247,7 +298,7 @@ func (s *Service) prompt(ctx context.Context, x *Snapshot, self bool) ([]byte, e
 	return []byte(b.String()), nil
 }
 
-func (s *Service) phases(ctx context.Context, r store.ReflectionRun, x *Snapshot, rt wake.RuntimeSnapshot) error {
+func (s *Service) phases(ctx context.Context, r store.ReflectionRun, x *Snapshot, rt wake.RuntimeSnapshot, force bool) error {
 	identity, err := os.ReadFile(s.Config.Paths.Identity)
 	if err != nil {
 		return err
@@ -261,17 +312,17 @@ func (s *Service) phases(ctx context.Context, r store.ReflectionRun, x *Snapshot
 	if err != nil {
 		return err
 	}
-	if err := s.phase(ctx, r, *x, wake.KindReflectionMain, rt, sys, main, estimate(sys, self)); err != nil {
+	if err := s.phase(ctx, r, *x, wake.KindReflectionMain, rt, sys, main, estimate(sys, self), force); err != nil {
 		return err
 	}
-	return s.phase(ctx, r, *x, wake.KindReflectionSelf, rt, sys, self, 0)
+	return s.phase(ctx, r, *x, wake.KindReflectionSelf, rt, sys, self, 0, force)
 }
 
 func estimate(sys, prompt []byte) int64 {
 	return int64((len(sys)+len(prompt)+1)/2 + 500)
 }
 
-func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, k wake.Kind, rt wake.RuntimeSnapshot, sys, prompt []byte, next int64) error {
+func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, k wake.Kind, rt wake.RuntimeSnapshot, sys, prompt []byte, next int64, force bool) error {
 	if s.Slot != nil {
 		release, err := s.Slot(ctx)
 		if err != nil {
@@ -303,7 +354,7 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 			spec.Model = rt.ModelChatLow
 		}
 	}
-	tracker, err := s.reserve(ctx, r, rt.Provider, att, k.Scope, estimate(sys, prompt), next)
+	tracker, err := s.reserve(ctx, r, rt.Provider, att, k.Scope, estimate(sys, prompt), next, force)
 	if err != nil {
 		return err
 	}
@@ -320,6 +371,9 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 		if err := tracker.Settle(context.WithoutCancel(ctx)); err != nil {
 			return err
 		}
+	}
+	if res.ErrorClass == brain.ErrContentBlocked {
+		return fmt.Errorf("%s 运行失败 %w", k.Name, errContentBlocked)
 	}
 	if !res.OK || len([]rune(strings.TrimSpace(res.Text))) > 1000 {
 		return fmt.Errorf("%s 运行失败 %s", k.Name, res.ErrorClass)
@@ -358,12 +412,15 @@ func (s *Service) publish(ctx context.Context, r store.ReflectionRun, x Snapshot
 			return err
 		}
 		for _, id := range x.Episodes {
-			n, err := store.Update[store.Episode](ctx, tx, map[string]any{"reflected_day": r.BusinessDay, "updated_at": store.Ms(now)}, "ver_id=? AND reflected_day='' AND deleted=0", id)
+			n, err := store.Update[store.Episode](ctx, tx, map[string]any{"reflected_day": r.BusinessDay, "updated_at": store.Ms(now)}, "ver_id=? AND reflected_day IN ('', ?) AND deleted=0", id, r.BusinessDay)
 			if err != nil || n != 1 {
 				return errors.Join(errors.New("摘要已前移"), err)
 			}
 		}
 		x.Stats.GeneratedAt = now
+		if _, err := store.Delete[store.DailyStat](ctx, tx, "day=?", x.Stats.Day); err != nil {
+			return err
+		}
 		if err := store.Insert(ctx, tx, &x.Stats); err != nil {
 			return err
 		}
@@ -393,6 +450,7 @@ func finishRun(ctx context.Context, tx *store.Tx, r store.ReflectionRun, now tim
 	return err
 }
 
+var errContentBlocked = errors.New(string(brain.ErrContentBlocked))
 var errBrake = errors.New("REFLECT_DEFERRED_BRAKE")
 
 func expired(r store.ReflectionRun, now time.Time) bool {
@@ -419,7 +477,7 @@ func (s *Service) deferRun(ctx context.Context, tx *store.Tx, r store.Reflection
 }
 
 // 获取槽位后复查驱动，并在预留事务中检查暂停、Pro 和两个阶段的最低额度。
-func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, provider, att string, scope usage.Scope, input, next int64) (*usage.Tracker, error) {
+func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, provider, att string, scope usage.Scope, input, next int64, force bool) (*usage.Tracker, error) {
 	var gateErr error
 	if s.Gate != nil {
 		gateErr = s.Gate(ctx, provider)
@@ -431,7 +489,7 @@ func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, provider, 
 			return err
 		}
 		now := s.Clock.Now()
-		if p.Until.After(now) || expired(r, now) {
+		if p.Until.After(now) || (!force && expired(r, now)) {
 			return errBrake
 		}
 		if s.Ledger == nil {

@@ -172,7 +172,7 @@ func (b *BrainStates) FinishDigestGate(ctx context.Context, lease DigestGateLeas
 			return b.ReportLimitedProvider(wctx, tx, prov, string(out.ErrorClass), retryAt)
 
 		// 2. 成功或非拒绝终态：若是到期探测则原子恢复为 healthy
-		case out.OK || out.ErrorClass == brain.ErrInvalidOutput || out.ErrorClass == brain.ErrOutputCap || out.ErrorClass == brain.ErrMaxTurns:
+		case out.OK || out.ErrorClass == brain.ErrContentBlocked || out.ErrorClass == brain.ErrInvalidOutput || out.ErrorClass == brain.ErrOutputCap || out.ErrorClass == brain.ErrMaxTurns:
 			if !lease.IsProbe {
 				return nil
 			}
@@ -627,7 +627,7 @@ func probeResult(out outcome, class string) probeEnd {
 		return probeRecovered
 	}
 	switch brain.ErrorClass(class) {
-	case brain.ErrInvalidOutput, brain.ErrOutputCap, brain.ErrMaxTurns:
+	case brain.ErrContentBlocked, brain.ErrInvalidOutput, brain.ErrOutputCap, brain.ErrMaxTurns:
 		return probeRecovered
 	case brain.ErrServer, brain.ErrTimeout, brain.ErrCrash, brain.ErrSessionLost:
 		return probeInconclusive

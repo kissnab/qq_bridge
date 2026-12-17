@@ -28,6 +28,7 @@ const (
 	ErrMaxTurns             ErrorClass = "max_turns"
 	ErrTimeout              ErrorClass = "timeout"
 	ErrInvalidOutput        ErrorClass = "invalid_output"
+	ErrContentBlocked       ErrorClass = "content_blocked"
 	ErrServer               ErrorClass = "server"
 	ErrCrash                ErrorClass = "crash"
 	ErrSpawnFailed          ErrorClass = "spawn_failed"

@@ -520,6 +520,10 @@ func (geminiCodec) DecodeStream(r io.Reader, contentType string, dialect Dialect
 	if !dialect.StripReasoningContent && res.Text == "" && res.Reasoning != "" {
 		res.Text = res.Reasoning
 	}
+	if blockWhy == "PROHIBITED_CONTENT" {
+		res.Blocked = true
+		return res, nil
+	}
 	if blockWhy != "" && res.Text == "" && len(res.ToolCalls) == 0 {
 		return res, fmt.Errorf("prompt_blocked: %s", blockWhy)
 	}

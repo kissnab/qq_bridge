@@ -103,3 +103,10 @@ func (p pauseThen) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuil
 	_ = p.f.o.Pause(ctx, Forever, "t")
 	return p.d.Digest(ctx, in)
 }
+
+func TestContentBlockedDoesNotRetry(t *testing.T) {
+	out, _, _, _ := (&Orchestrator{}).classOutcome(brain.ErrContentBlocked)
+	if out != outAbandon {
+		t.Fatalf("content blocked outcome=%v", out)
+	}
+}

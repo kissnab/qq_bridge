@@ -49,7 +49,7 @@ func open(t *testing.T, db *store.DB) int64 {
 	return n
 }
 
-// 成功：haiku、一轮、不保留会话、输出上限 800；自己的编号和预留；运行有记录，预留已结算
+// 成功：haiku、一轮、不保留会话、输出上限 2048；自己的编号和预留；运行有记录，预留已结算
 func TestDigestRun(t *testing.T) {
 	s, r, db, _ := setup(t, brain.Result{OK: true, Text: "大家在聊天气。"})
 	out, err := s.Digest(context.Background(), in)
@@ -57,11 +57,11 @@ func TestDigestRun(t *testing.T) {
 		t.Fatalf("%+v %v", out, err)
 	}
 	sp := r.specs[0]
-	if sp.Model != "claude-haiku-5-5" || !sp.Raw || !sp.NoPersist || sp.MaxTurns != 1 || sp.MaxOutputTokens != 800 || len(sp.Tools) != 0 || sp.Att != out.RunID {
+	if sp.Model != "claude-haiku-5-5" || !sp.Raw || !sp.NoPersist || sp.MaxTurns != 1 || sp.MaxOutputTokens != 2048 || len(sp.Tools) != 0 || sp.Att != out.RunID {
 		t.Fatalf("%+v", sp)
 	}
 	rs, _ := store.List[store.Reservation](context.Background(), db, "", 0, "")
-	if len(rs) != 1 || rs[0].AttID != out.RunID || rs[0].Scope != "digest" || rs[0].OutCap != 800 || rs[0].State == "open" {
+	if len(rs) != 1 || rs[0].AttID != out.RunID || rs[0].Scope != "digest" || rs[0].OutCap != 2048 || rs[0].State == "open" {
 		t.Fatalf("%+v", rs)
 	}
 	if n, _ := store.Count[store.AttemptRun](context.Background(), db, "att_id = ?", out.RunID); n != 1 {
@@ -73,7 +73,7 @@ func TestDigestRun(t *testing.T) {
 func TestDigestFailureClasses(t *testing.T) {
 	for class, want := range map[brain.ErrorClass]ctxbuild.DigestError{
 		brain.ErrTimeout:          {Reason: "CTX_DIGEST_TIMEOUT", Provider: "claude", Invoked: true},
-		brain.ErrServer:           {Reason: "CTX_DIGEST_FAILED", Provider: "claude", Invoked: true},
+		brain.ErrServer:           {Class: brain.ErrServer, Reason: "CTX_DIGEST_FAILED", Provider: "claude", Invoked: true},
 		brain.ErrAuth:             {Reason: "CTX_DIGEST_FAILED", Shared: brain.ErrAuth, Provider: "claude", Invoked: true},
 		brain.ErrRateLimited:      {Reason: "CTX_DIGEST_FAILED", Shared: brain.ErrRateLimited, Provider: "claude", Invoked: true},
 		brain.ErrProxyUnavailable: {Reason: "CTX_DIGEST_FAILED", Shared: brain.ErrProxyUnavailable, Provider: "claude", Invoked: true},
@@ -119,7 +119,23 @@ func TestDigestAdmission(t *testing.T) {
 	r2 := &fakeRunner{}
 	s2 := New(db2, r2, usage.New(db2, cfg, nil, nil), DefaultConfig(), nil, nil)
 	_, err = s2.Digest(context.Background(), in)
-	if !errors.As(err, &de) || de.Reason != "CTX_DIGEST_BUDGET" || len(r2.specs) != 0 {
+	var insufficient *usage.ErrInsufficient
+	if !errors.As(err, &insufficient) || !errors.As(err, &de) || de.Reason != "CTX_DIGEST_BUDGET" || len(r2.specs) != 0 {
 		t.Fatalf("%+v", de)
+	}
+}
+
+func TestDigestAdmissionWriteFailureRollsBack(t *testing.T) {
+	s, r, db, _ := setup(t, brain.Result{OK: true})
+	writeErr := errors.New("session update failed")
+	input := in
+	input.OnReserved = func(*store.Tx) error { return writeErr }
+	_, err := s.Digest(t.Context(), input)
+	var de *ctxbuild.DigestError
+	if !errors.Is(err, writeErr) || !errors.As(err, &de) || de.Reason != "CTX_DIGEST_FAILED" || len(r.specs) != 0 {
+		t.Fatalf("err=%v calls=%d", err, len(r.specs))
+	}
+	if n, err := store.Count[store.Reservation](t.Context(), db, ""); err != nil || n != 0 {
+		t.Fatalf("reservations=%d err=%v", n, err)
 	}
 }

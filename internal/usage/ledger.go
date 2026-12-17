@@ -48,7 +48,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{WIn: 1, WCW: 1.25, WCR: 0.1, WOut: 5, OutCap: 4000, Protocol: 500, NewSessionExtraIn: 2000, NewSessionExtraOut: 1000,
 		OverrunFraction: 0.2, RejectedBackoff: 30 * time.Minute, StaleAfter: 6 * time.Hour,
-		Limits: map[Scope]int64{ScopeTotal: 3_000_000, ScopePrivate: 1_200_000, ScopeMention: 1_000_000, ScopeFollowUp: 400_000,
+		Limits: map[Scope]int64{ScopeTotal: 10_000_000, ScopePrivate: 3_000_000, ScopeMention: 5_000_000, ScopeFollowUp: 1_000_000,
 			ScopeReplay: 300_000, ScopeMaintenance: 100_000, ScopeDigest: 300_000, ScopeReflection: 300_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
 }
 
@@ -198,7 +198,7 @@ func (l *Ledger) BeginTxFor(ctx context.Context, tx *store.Tx, provider, att str
 	return l.beginTx(ctx, tx, provider, att, scope, firstInput, newSession, 0)
 }
 
-// BeginCapped 和 Begin 相同，但这次运行有自己的输出上限（例如积压概要的 800）：
+// BeginCapped 和 Begin 相同，但这次运行有自己的输出上限（例如积压概要）：
 // 首次预留、之后的追加和过程中的暂记都按它计算，不影响其他预留（05 §6.5）。
 func (l *Ledger) BeginCapped(ctx context.Context, att string, scope Scope, firstInput, outCap int64) (*Tracker, error) {
 	return l.BeginCappedFor(ctx, "claude", att, scope, firstInput, outCap)
@@ -206,10 +206,18 @@ func (l *Ledger) BeginCapped(ctx context.Context, att string, scope Scope, first
 
 // BeginCappedFor 和 BeginCapped 相同，显式绑定驱动名。
 func (l *Ledger) BeginCappedFor(ctx context.Context, provider, att string, scope Scope, firstInput, outCap int64) (*Tracker, error) {
+	return l.BeginCappedWith(ctx, provider, att, scope, firstInput, outCap, nil)
+}
+
+// BeginCappedWith 在同一事务内预留额度并执行准入后的业务写入。
+func (l *Ledger) BeginCappedWith(ctx context.Context, provider, att string, scope Scope, firstInput, outCap int64, admitted func(*store.Tx) error) (*Tracker, error) {
 	var t *Tracker
 	err := l.db.Write(ctx, func(tx *store.Tx) error {
 		var err error
 		t, err = l.beginTx(ctx, tx, provider, att, scope, firstInput, true, outCap)
+		if err == nil && admitted != nil {
+			return admitted(tx)
+		}
 		return err
 	})
 	if err != nil {

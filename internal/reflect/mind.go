@@ -65,13 +65,16 @@ func (s *Service) Archive(ctx context.Context, c gateway.Call, id string) error 
 }
 
 func (s *Service) WriteMind(ctx context.Context, c gateway.Call, a MindWriteArgs) error {
+	if a.Doc != "diary" && a.Doc != "overview" && a.Doc != "self" {
+		return gateway.ArgError{Msg: "文档参数无效：缺少或错误的 doc（须为 diary、overview 或 self），请同时传 op（replace/append）和 content"}
+	}
 	self := c.Kind == "reflection_self" && c.Audience.Kind == "self" && a.Doc == "self"
 	main := c.Kind == "reflection_main" && c.Audience.Kind == "reflection" && (a.Doc == "diary" || a.Doc == "overview")
 	if !self && !main {
 		return memory.ErrWriteFenced
 	}
 	if strings.TrimSpace(a.Content) == "" || (a.Op != "replace" && a.Op != "append") || (self && (a.Op != "replace" || strings.TrimSpace(a.ChangeNote) == "")) {
-		return gateway.ArgError{Msg: "文档参数无效，自我认知只能 replace 且须说明理由"}
+		return gateway.ArgError{Msg: "文档参数无效：op 须为 replace 或 append，content 不能为空，更新 self 只能 replace 且须提供 change_note"}
 	}
 	return s.DB.Write(ctx, func(tx *store.Tx) error {
 		r, x, err := writable(ctx, tx, c)

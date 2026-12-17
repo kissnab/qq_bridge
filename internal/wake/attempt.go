@@ -117,6 +117,8 @@ func (o *Orchestrator) classOutcome(c brain.ErrorClass) (outcome, string, time.D
 		return outDefer, BrainLimited, 0, time.Time{}
 	case brain.ErrSessionLost:
 		return outRetryNow, "", 0, time.Time{}
+	case brain.ErrContentBlocked:
+		return outAbandon, "", 0, time.Time{}
 	case brain.ErrServer:
 		return outRetry, "", o.d.Config.BackoffServer, time.Time{}
 	case brain.ErrOutputCap, brain.ErrTimeout, brain.ErrCrash:
@@ -603,6 +605,10 @@ func (o *Orchestrator) publish(ctx context.Context, w store.Wake, att store.Atte
 	o.d.Stager.Kick()
 	if hasMessages && o.d.Notifier != nil {
 		o.d.Notifier.OnPublished(ctx, w.Chat, w.ID, w.Kind)
+	} else if !hasMessages && res.Reply.Silent && o.d.Notifier != nil {
+		if sn, ok := o.d.Notifier.(SilentNotifier); ok {
+			sn.OnSilent(ctx, w.Chat, w.ID, w.Kind, o.d.Clock.Now())
+		}
 	}
 	return nil
 }

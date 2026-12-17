@@ -10,19 +10,26 @@ import (
 
 type ReflectAdmin interface {
 	ScheduleNow(context.Context) (string, error)
+	RetryDay(context.Context, string) (string, error)
 	Rollback(context.Context, string) error
 }
 
 func (o *Ops) RegisterReflect(s ReflectAdmin) {
-	o.Register(&Command{Name: "reflect", Usage: "status | now", Desc: "最近七天复盘及统计，或手动复盘", QQ: true, Local: true,
-		Confirm: func(r Request) bool { return r.Entry == EntryQQ && len(r.Args) == 1 && r.Args[0] == "now" },
+	o.Register(&Command{Name: "reflect", Usage: "status | now | retry <YYYY-MM-DD>", Desc: "最近七天复盘及统计，或手动预演/重跑指定日复盘", QQ: true, Local: true,
+		Confirm: func(r Request) bool {
+			return r.Entry == EntryQQ && ((len(r.Args) == 1 && r.Args[0] == "now") || (len(r.Args) == 2 && r.Args[0] == "retry"))
+		},
 		Run: func(ctx context.Context, r Request) (string, error) {
 			if len(r.Args) == 1 && r.Args[0] == "now" {
 				id, err := s.ScheduleNow(ctx)
 				return "已安排复盘预演（不发布） " + id, err
 			}
+			if len(r.Args) == 2 && r.Args[0] == "retry" {
+				id, err := s.RetryDay(ctx, r.Args[1])
+				return "已安排重跑正式复盘 " + r.Args[1] + " " + id, err
+			}
 			if len(r.Args) != 1 || r.Args[0] != "status" {
-				return "用法：/reflect status | now", nil
+				return "用法：/reflect status | now | retry <YYYY-MM-DD>", nil
 			}
 			runs, err := store.List[store.ReflectionRun](ctx, o.db, "cutoff_at DESC", 0,
 				`business_day IN (SELECT DISTINCT business_day FROM reflection_runs ORDER BY 1 DESC LIMIT 7)`)

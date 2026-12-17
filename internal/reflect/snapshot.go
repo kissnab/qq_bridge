@@ -241,14 +241,16 @@ func stats(ctx context.Context, q store.Querier, r store.ReflectionRun) (store.D
 	return d, err
 }
 
+const catchUpLimit = 8
+
 func (s *Service) catchUp(ctx context.Context, r *store.ReflectionRun) error {
-	pending, err := store.List[store.Session](ctx, s.DB, "last_used_at,ses_id", 0, `state='closed' AND last_used_at<?
+	pending, err := store.List[store.Session](ctx, s.DB, "last_used_at,ses_id", catchUpLimit, `state='closed' AND last_used_at<?
 		AND NOT EXISTS (SELECT 1 FROM episodes e WHERE e.ses_id=sessions.ses_id)
 		AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.module='08' AND d.subject_id=sessions.ses_id AND d.reason_code IN ('EPISODE_TOO_SHORT','EPISODE_FAILED'))`, store.Ms(r.CutoffAt))
 	if err != nil || len(pending) == 0 {
 		return err
 	}
-	// 一次事务预排全部异步补偿，超时后无需逐会话写库。
+	// 一次事务仅预排本批补偿，超时后无需逐会话写库。
 	if err = s.DB.Write(ctx, func(tx *store.Tx) error {
 		for _, ses := range pending {
 			if err := s.ScheduleSummary(ctx, tx, ses.ID); err != nil {

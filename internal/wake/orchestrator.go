@@ -49,6 +49,11 @@ type Notifier interface {
 	OnPublished(ctx context.Context, chat core.ChatKey, wak, kind string)
 }
 
+// SilentNotifier 是可选回调：发布成功但模型明确选择 [沉默] 时调用（例如群聊明确触发后短暂等待对方补完下文）。
+type SilentNotifier interface {
+	OnSilent(ctx context.Context, chat core.ChatKey, wak, kind string, at time.Time)
+}
+
 // BatchPublisher 是 07 的批次发布接口：在发布事务内原子发布本批暂存记忆与想法便签。
 type BatchPublisher interface {
 	PublishBatchTx(ctx context.Context, tx *store.Tx, batID string, now time.Time) (int, error)

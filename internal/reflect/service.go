@@ -38,6 +38,7 @@ type Service struct {
 	dir string
 	exportMu, runMu sync.Mutex
 	summarySlot chan struct{}
+	summaryFailures map[string]summaryFailure // 仅持有 summarySlot 时访问
 	rename func(string, string) error
 }
 
@@ -51,7 +52,7 @@ func New(d Deps) *Service {
 	if d.Memory == nil {
 		d.Memory = memory.New(d.DB, memory.DefaultConfig(), nil, d.Clock, nil)
 	}
-	return &Service{Deps: d, summarySlot: make(chan struct{}, 1), dir: filepath.Join(d.Config.Paths.Data, d.Config.Reflect.ExportDir), rename: os.Rename}
+	return &Service{Deps: d, summarySlot: make(chan struct{}, 1), summaryFailures: make(map[string]summaryFailure), dir: filepath.Join(d.Config.Paths.Data, d.Config.Reflect.ExportDir), rename: os.Rename}
 }
 
 func (s *Service) runtime() wake.RuntimeSnapshot {

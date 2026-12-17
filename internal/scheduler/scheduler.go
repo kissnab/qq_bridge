@@ -377,6 +377,12 @@ func (s *Scheduler) tick(ctx context.Context) {
 // ErrPending 表示业务前置条件尚未就绪，不消耗失败次数。
 var ErrPending = errors.New("job prerequisite pending")
 
+// DeferError 指定下次可运行时间，和 ErrPending 一样不消耗重试次数。
+type DeferError struct{ Until time.Time }
+
+func (e *DeferError) Error() string { return "job deferred until " + e.Until.Format(time.RFC3339) }
+func (e *DeferError) Unwrap() error { return ErrPending }
+
 func (s *Scheduler) claim(ctx context.Context, j store.Job, timeout time.Duration) bool {
 	now := s.clock.Now()
 	var started bool
@@ -426,8 +432,14 @@ func (s *Scheduler) execute(ctx context.Context, j store.Job, h *Handler) {
 		return
 	}
 	if errors.Is(err, ErrPending) {
+		now := s.clock.Now()
+		due := now.Add(10 * time.Second)
+		var deferred *DeferError
+		if errors.As(err, &deferred) && deferred.Until.After(now) {
+			due = deferred.Until
+		}
 		_ = s.db.Write(ctx, func(tx *store.Tx) error {
-			return s.backToPending(ctx, tx, cur, s.clock.Now().Add(10*time.Second), false)
+			return s.backToPending(ctx, tx, cur, due, false)
 		})
 		return
 	}

@@ -41,12 +41,27 @@ type Config struct {
 	// 按人限制（02 §5.1）：10 分钟、1 小时内新建的唤醒
 	GroupLimit10m, GroupLimit1h     int
 	PrivateLimit10m, PrivateLimit1h int
+	// 输入短防抖：收到私聊或明确 @/点名/引用后短等连发消息聚合，0 表示关闭（默认关闭以兼容同步单测）。
+	InputDebounce    time.Duration
+	InputDebounceMax time.Duration
+	// 群聊明确触发后若模型输出 [沉默]，短暂打开的等待下文窗口（0 表示关闭）。
+	SilentFollowWindow time.Duration
 }
 
 // DefaultConfig 是初始值。
 func DefaultConfig() Config {
 	return Config{FollowWindow: 3 * time.Minute, FollowInterval: 30 * time.Second, ChainMax: 6, DailyPerGroup: 30, DailyTotal: 100,
 		MentionDeadline: 2 * time.Hour, StaleBackfill: 2 * time.Hour, GroupLimit10m: 5, GroupLimit1h: 15, PrivateLimit10m: 10, PrivateLimit1h: 30}
+}
+
+type debounceEntry struct {
+	gen      uint64
+	firstAt  time.Time
+	msg      store.Message
+	kind     string
+	reason   core.ReasonCode
+	deadline time.Time
+	timer    *time.Timer
 }
 
 // Router 实现 ingest.Router、output.SentNotifier、wake.Notifier。
@@ -58,11 +73,14 @@ type Router struct {
 	clock core.Clock
 	log   *slog.Logger
 
-	mu       sync.Mutex
-	chatLock map[core.ChatKey]*sync.Mutex
-	follow   sync.Mutex // 全群共用的跟进合计（02 §3.5 第 4 步）
-	ignored  map[core.PersonKey]bool
-	jobs     Jobs
+	mu        sync.Mutex
+	chatLock  map[core.ChatKey]*sync.Mutex
+	debounced map[core.ChatKey]*debounceEntry
+	debGen    uint64
+	closed    bool
+	follow    sync.Mutex // 全群共用的跟进合计（02 §3.5 第 4 步）
+	ignored   map[core.PersonKey]bool
+	jobs      Jobs
 }
 
 // SetJobs 接上 09。必须在开始处理消息之前调用。
@@ -76,7 +94,8 @@ func New(db *store.DB, enq Enqueuer, id core.Identity, cfg Config, clock core.Cl
 	if log == nil {
 		log = slog.Default()
 	}
-	r := &Router{db: db, enq: enq, id: id, cfg: cfg, clock: clock, log: log.With("module", "02"), chatLock: map[core.ChatKey]*sync.Mutex{},
+	r := &Router{db: db, enq: enq, id: id, cfg: cfg, clock: clock, log: log.With("module", "02"),
+		chatLock: map[core.ChatKey]*sync.Mutex{}, debounced: map[core.ChatKey]*debounceEntry{},
 		ignored: map[core.PersonKey]bool{}}
 	for _, q := range cfg.IgnoredSenders {
 		r.ignored[core.QQPerson(q)] = true
@@ -164,8 +183,16 @@ func (r *Router) submit(ctx context.Context, seq int64, via core.ReasonCode) {
 				return
 			}
 		}
+		if r.cfg.InputDebounce > 0 && via != "ROUTE_RESUBMIT" && m.Origin != "backfill" {
+			if r.scheduleDebounce(m, kind, reason, deadline, now) {
+				return
+			}
+		}
 		r.enqueue(ctx, m, kind, reason, deadline)
 		return
+	}
+	if r.cfg.InputDebounce > 0 && via != "ROUTE_RESUBMIT" && m.Origin != "backfill" {
+		r.extendDebounceForSender(m, now)
 	}
 	// 第 7 条：接话跟进（02 §4）
 	if typ == core.ChatGroup {
@@ -351,6 +378,133 @@ func (r *Router) OnSent(ctx context.Context, chat core.ChatKey, outID, wakeKind 
 
 // OnPublished 实现 wake.Notifier：只记录，不改变跟进的状态（02 §2）。
 func (r *Router) OnPublished(ctx context.Context, chat core.ChatKey, wak, kind string) {}
+
+// OnSilent 实现 wake.SilentNotifier：群聊明确触发后若模型输出 [沉默]，短暂打开等待窗口接住对方随后的下文。
+func (r *Router) OnSilent(ctx context.Context, chat core.ChatKey, wak, kind string, at time.Time) {
+	if r.cfg.SilentFollowWindow <= 0 || kind != wake.KindMention.Name {
+		return
+	}
+	typ, _, _ := core.ParseChat(chat)
+	if typ != core.ChatGroup {
+		return
+	}
+	_ = r.db.Write(ctx, func(tx *store.Tx) error {
+		fs, ok, err := store.Get[store.FollowupState](ctx, tx, "chat = ?", string(chat))
+		if err != nil {
+			return err
+		}
+		until := at.Add(r.cfg.SilentFollowWindow)
+		if !ok {
+			return store.Insert(ctx, tx, &store.FollowupState{Chat: chat, WindowUntil: until, ChainStartedAt: at})
+		}
+		if fs.WindowUntil.After(until) {
+			return nil
+		}
+		set := map[string]any{"window_until": store.Ms(until), "closed_reason": ""}
+		if !at.Before(fs.WindowUntil) {
+			set["chain_started_at"] = store.Ms(at)
+		}
+		_, err = store.Update[store.FollowupState](ctx, tx, set, "chat = ?", string(chat))
+		return err
+	})
+}
+
+// Stop 停止所有挂起的防抖定时器，供优雅退出或测试清理使用。
+func (r *Router) Stop() {
+	r.mu.Lock()
+	r.closed = true
+	for k, e := range r.debounced {
+		if e.timer != nil {
+			e.timer.Stop()
+		}
+		delete(r.debounced, k)
+	}
+	r.mu.Unlock()
+}
+
+// scheduleDebounce 在已持有 chatLock 的前提下为明确触发消息设置/重置防抖定时器。
+// 返回 true 表示已推迟等待，返回 false 表示已达最长聚合上限应立即入队。
+func (r *Router) scheduleDebounce(m store.Message, kind string, reason core.ReasonCode, deadline, now time.Time) bool {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return false
+	}
+	cur := r.debounced[m.Chat]
+	firstAt := now
+	if cur != nil {
+		firstAt = cur.firstAt
+		if cur.timer != nil {
+			cur.timer.Stop()
+		}
+	}
+	wait := r.cfg.InputDebounce
+	if r.cfg.InputDebounceMax > 0 {
+		rem := firstAt.Add(r.cfg.InputDebounceMax).Sub(now)
+		if rem <= 0 {
+			delete(r.debounced, m.Chat)
+			r.mu.Unlock()
+			return false
+		}
+		if rem < wait {
+			wait = rem
+		}
+	}
+	r.debGen++
+	gen := r.debGen
+	entry := &debounceEntry{gen: gen, firstAt: firstAt, msg: m, kind: kind, reason: reason, deadline: deadline}
+	entry.timer = time.AfterFunc(wait, func() { r.flushDebounce(m.Chat, gen) })
+	r.debounced[m.Chat] = entry
+	r.mu.Unlock()
+	return true
+}
+
+// extendDebounceForSender 当群里刚触发明确防抖、同一人紧接着又发普通消息（如正文或图片）时，顺延防抖把下文一起聚合进来。
+func (r *Router) extendDebounceForSender(m store.Message, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	cur := r.debounced[m.Chat]
+	if cur == nil || cur.msg.Sender != m.Sender {
+		return
+	}
+	wait := r.cfg.InputDebounce
+	if r.cfg.InputDebounceMax > 0 {
+		rem := cur.firstAt.Add(r.cfg.InputDebounceMax).Sub(now)
+		if rem <= 0 {
+			return
+		}
+		if rem < wait {
+			wait = rem
+		}
+	}
+	if cur.timer != nil {
+		cur.timer.Stop()
+	}
+	r.debGen++
+	gen := r.debGen
+	cur.gen = gen
+	cur.timer = time.AfterFunc(wait, func() { r.flushDebounce(m.Chat, gen) })
+}
+
+func (r *Router) flushDebounce(chat core.ChatKey, gen uint64) {
+	defer r.lock(chat)()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	cur := r.debounced[chat]
+	if cur == nil || cur.gen != gen {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.debounced, chat)
+	r.mu.Unlock()
+	r.enqueue(context.Background(), cur.msg, cur.kind, cur.reason, cur.deadline)
+}
 
 // Rescan 是启动时的重新判断（02 §7）：处理位置之后、没有成功提交记录的消息，经统一入口重新判断。
 func (r *Router) Rescan(ctx context.Context) {

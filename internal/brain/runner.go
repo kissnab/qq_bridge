@@ -392,7 +392,8 @@ func (e *Engine) runSegment(ctx context.Context, drv Driver, spec RunSpec, dir s
 	if spec.Usage != nil {
 		uctx := context.WithoutCancel(ctx)
 		if drv.Capabilities().SupportsPerRequestUsage {
-			if ir.HasResult {
+			// 截断等业务错误也可能带有完整的逐请求用量。
+			if ir.HasResult || ir.UsageKnown {
 				if err := spec.Usage.RunEnd(uctx, runNo, ir.Usage, DiffUsage(ir.ModelUsageEnd, base), ir.UsageKnown); err == nil && ir.UsageKnown {
 					rec.UsageKnown = true
 				}
