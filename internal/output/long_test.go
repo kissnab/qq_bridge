@@ -180,3 +180,38 @@ func TestLongImageMediaFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownAttentionNeverSent(t *testing.T) {
+	for _, tc := range []struct{ mode, text string }{
+		{"bold", "[**注意力** 分钟=30]"},
+		{"italic", "[*注意力* 分钟=30]"},
+		{"code", "[`注意力` 分钟=30]"},
+		{"image", "正文\n\n[**注意力** 分钟=30]"},
+		{"forward", "正文\n\n[*注意力* 分钟=30]"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			e := newEnv(t, nil)
+			var id string
+			if tc.mode == "image" || tc.mode == "forward" {
+				if tc.mode == "image" {
+					e.s.SetTextImage(goFonts(t), t.TempDir())
+				}
+				id = e.long("标题", tc.text)
+			} else {
+				id = core.NewID("out")
+				if err := e.db.Write(e.ctx, func(tx *store.Tx) error {
+					return store.Insert(e.ctx, tx, &store.Outbox{ID: id, Source: "reply", AttID: core.NewID("att"),
+						Chat: core.PrivateChat(maintQQ), Kind: "text", Text: tc.text, State: store.OutPending,
+						PublishedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute)})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				e.s.Kick()
+			}
+			o := e.waitOut(id, store.OutBlocked)
+			if o.Reason != "SEND_BLOCKED_LEAK" || len(e.fake.Calls("send_private_msg"))+len(e.fake.Calls("send_private_forward_msg")) != 0 {
+				t.Fatal(o)
+			}
+		})
+	}
+}

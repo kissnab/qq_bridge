@@ -21,18 +21,24 @@ import (
 type Scope string
 
 const (
-	ScopePrivate     Scope = "private"
-	ScopeMention     Scope = "mention"
-	ScopeFollowUp    Scope = "follow_up"
-	ScopeReplay      Scope = "replay"
-	ScopeMaintenance Scope = "maintenance"
-	ScopeReflection Scope = "reflection"
-	ScopeDigest      Scope = "digest" // 积压概要（04 §4.7）
-	ScopeTotal       Scope = "total"  // 总上限：所有范围合计
+	ScopePlan             Scope = "plan"
+	ScopeCheck            Scope = "check"
+	ScopeCheckFloor       Scope = "check_floor"
+	ScopeFreeTime         Scope = "free_time"
+	ScopeManualReflection Scope = "reflection_manual" // 与正式复盘共用上限，不抵扣保护额
+	ScopePrivate          Scope = "private"
+	ScopeMention          Scope = "mention"
+	ScopeFollowUp         Scope = "follow_up"
+	ScopeReplay           Scope = "replay"
+	ScopeMaintenance      Scope = "maintenance"
+	ScopeReflection       Scope = "reflection"
+	ScopeDigest           Scope = "digest" // 积压概要（04 §4.7）
+	ScopeTotal            Scope = "total"  // 总上限：所有范围合计
 )
 
 // Config 是账本的参数 [初始值]。
 type Config struct {
+	PriorityGuardEnabled bool
 	WIn, WCW, WCR, WOut float64 // 加权 token 的经验权重（00 §6.2）
 	OutCap              int64   // CLAUDE_CODE_MAX_OUTPUT_TOKENS（00 §6.4）
 	Protocol            int64   // 协议余量 P
@@ -49,7 +55,8 @@ func DefaultConfig() Config {
 	return Config{WIn: 1, WCW: 1.25, WCR: 0.1, WOut: 5, OutCap: 4000, Protocol: 500, NewSessionExtraIn: 2000, NewSessionExtraOut: 1000,
 		OverrunFraction: 0.2, RejectedBackoff: 30 * time.Minute, StaleAfter: 6 * time.Hour,
 		Limits: map[Scope]int64{ScopeTotal: 10_000_000, ScopePrivate: 3_000_000, ScopeMention: 5_000_000, ScopeFollowUp: 1_000_000,
-			ScopeReplay: 300_000, ScopeMaintenance: 100_000, ScopeDigest: 300_000, ScopeReflection: 300_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
+			ScopePlan: 250_000, ScopeCheck: 300_000, ScopeCheckFloor: 150_000, ScopeFreeTime: 200_000,
+			ScopeReplay: 300_000, ScopeMaintenance: 100_000, ScopeDigest: 1_000_000, ScopeReflection: 1_500_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
 }
 
 // ErrInsufficient 表示额度不足（预留失败）。
@@ -115,6 +122,12 @@ func (l *Ledger) overrun(bound int64, newSession bool) int64 {
 
 // available 计算一个范围的可用额度：上限 − 已用 − 未结算预留（00 §6.5）。
 func (l *Ledger) available(ctx context.Context, tx *store.Tx, window string, scope Scope) (int64, error) {
+	if scope == ScopeReflection && l.cfg.PriorityGuardEnabled {
+		if limit, ok := l.cfg.Limits[scope]; ok {
+			charges, err := tx.WindowCharges(ctx, window)
+			return limit - charges[string(scope)] - charges[string(ScopeManualReflection)], err
+		}
+	}
 	limit, ok := l.cfg.Limits[scope]
 	if !ok {
 		return math.MaxInt64 / 4, nil
@@ -144,7 +157,79 @@ func (l *Ledger) available(ctx context.Context, tx *store.Tx, window string, sco
 	return limit - used - pending, nil
 }
 
+var ErrPriorityReserved = errors.New("BUDGET_PRIORITY_RESERVED")
+
+// guarded 在同一写事务中先判定真实限额，再判定本次申请须为其他任务留下的余额。
+func (l *Ledger) guarded(ctx context.Context, tx *store.Tx, window string, scope Scope, need int64, maintainer bool) error {
+	charges, err := tx.WindowCharges(ctx, window)
+	if err != nil {
+		return err
+	}
+	var used int64
+	for _, n := range charges {
+		used += n
+	}
+	account := scope
+	if account == ScopeManualReflection {
+		account = ScopeReflection
+	}
+	spent := charges[string(account)]
+	if account == ScopeReflection {
+		spent += charges[string(ScopeManualReflection)]
+	}
+	if limit, ok := l.cfg.Limits[account]; ok && limit-spent < need {
+		return &ErrInsufficient{Scope: account, Need: need, Avail: limit - spent}
+	}
+	total, ok := l.cfg.Limits[ScopeTotal]
+	if !ok {
+		return nil
+	}
+	left := total - used
+	if left < need {
+		return &ErrInsufficient{Scope: ScopeTotal, Need: need, Avail: left}
+	}
+	direct := max(0, total/5-charges[string(ScopePrivate)]-charges[string(ScopeMention)]-charges[string(ScopeFollowUp)])
+	reflection := total/100*7 + total%100*7/100
+	if limit, ok := l.cfg.Limits[ScopeReflection]; ok {
+		reflection = min(reflection, limit)
+	}
+	reflection = max(0, reflection-charges[string(ScopeReflection)])
+	if reflection > 0 && scope != ScopeReflection {
+		// daily 的 business_day 是前一业务日，按实际截止时刻归入账本日。
+		day, err := time.ParseInLocation(time.DateOnly, window, time.Local)
+		if err != nil {
+			return err
+		}
+		n, err := store.Count[store.ReflectionRun](ctx, tx,
+			"trigger_kind = 'daily' AND state IN ('succeeded','skipped') AND ((cutoff_at >= ? AND cutoff_at < ?) OR (cutoff_at = 0 AND business_day = ?))",
+			store.Ms(day), store.Ms(day.AddDate(0, 0, 1)), window)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			reflection = 0
+		}
+	}
+	reserve := direct + reflection
+	switch scope {
+	case ScopePrivate, ScopeMention, ScopeFollowUp, ScopeMaintenance, ScopeDigest:
+		reserve = reflection
+		if maintainer && scope == ScopePrivate && left-need < need {
+			reserve = 0
+		}
+	case ScopeReflection:
+		reserve = direct
+	}
+	if left-need < reserve {
+		return ErrPriorityReserved
+	}
+	return nil
+}
+
 func (l *Ledger) ensure(ctx context.Context, tx *store.Tx, window string, scope Scope, need int64) error {
+	if l.cfg.PriorityGuardEnabled {
+		return l.guarded(ctx, tx, window, scope, need, false)
+	}
 	for _, s := range []Scope{scope, ScopeTotal} {
 		a, err := l.available(ctx, tx, window, s)
 		if err != nil {
@@ -176,10 +261,19 @@ func (l *Ledger) Begin(ctx context.Context, att string, scope Scope, firstInput 
 
 // BeginFor 为指定驱动预留主运行额度。
 func (l *Ledger) BeginFor(ctx context.Context, provider, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
+	return l.beginFor(ctx, provider, att, scope, firstInput, newSession, false)
+}
+
+// BeginMaintainerFor 仅首次维护者私聊预留可使用极端余额豁免。
+func (l *Ledger) BeginMaintainerFor(ctx context.Context, provider, att string, firstInput int64, newSession bool) (*Tracker, error) {
+	return l.beginFor(ctx, provider, att, ScopePrivate, firstInput, newSession, true)
+}
+
+func (l *Ledger) beginFor(ctx context.Context, provider, att string, scope Scope, firstInput int64, newSession, maintainer bool) (*Tracker, error) {
 	var t *Tracker
 	err := l.db.Write(ctx, func(tx *store.Tx) error {
 		var err error
-		t, err = l.BeginTxFor(ctx, tx, provider, att, scope, firstInput, newSession)
+		t, err = l.beginTx(ctx, tx, provider, att, scope, firstInput, newSession, 0, maintainer)
 		return err
 	})
 	if err != nil {
@@ -195,7 +289,7 @@ func (l *Ledger) BeginTx(ctx context.Context, tx *store.Tx, att string, scope Sc
 
 // BeginTxFor 和 BeginTx 相同，显式绑定驱动名。
 func (l *Ledger) BeginTxFor(ctx context.Context, tx *store.Tx, provider, att string, scope Scope, firstInput int64, newSession bool) (*Tracker, error) {
-	return l.beginTx(ctx, tx, provider, att, scope, firstInput, newSession, 0)
+	return l.beginTx(ctx, tx, provider, att, scope, firstInput, newSession, 0, false)
 }
 
 // BeginCapped 和 Begin 相同，但这次运行有自己的输出上限（例如积压概要）：
@@ -214,7 +308,7 @@ func (l *Ledger) BeginCappedWith(ctx context.Context, provider, att string, scop
 	var t *Tracker
 	err := l.db.Write(ctx, func(tx *store.Tx) error {
 		var err error
-		t, err = l.beginTx(ctx, tx, provider, att, scope, firstInput, true, outCap)
+		t, err = l.beginTx(ctx, tx, provider, att, scope, firstInput, true, outCap, false)
 		if err == nil && admitted != nil {
 			return admitted(tx)
 		}
@@ -226,7 +320,7 @@ func (l *Ledger) BeginCappedWith(ctx context.Context, provider, att string, scop
 	return t, nil
 }
 
-func (l *Ledger) beginTx(ctx context.Context, tx *store.Tx, provider, att string, scope Scope, firstInput int64, newSession bool, outCap int64) (*Tracker, error) {
+func (l *Ledger) beginTx(ctx context.Context, tx *store.Tx, provider, att string, scope Scope, firstInput int64, newSession bool, outCap int64, maintainer bool) (*Tracker, error) {
 	if provider == "" {
 		provider = "claude"
 	}
@@ -238,7 +332,13 @@ func (l *Ledger) beginTx(ctx context.Context, tx *store.Tx, provider, att string
 	}
 	bound := l.boundWith(firstInput, c)
 	total := bound + bound + l.overrun(bound, newSession)
-	if err := l.ensure(ctx, tx, window, scope, total); err != nil {
+	var err error
+	if maintainer && l.cfg.PriorityGuardEnabled {
+		err = l.guarded(ctx, tx, window, scope, total, true)
+	} else {
+		err = l.ensure(ctx, tx, window, scope, total)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if err := tx.InsertReservation(ctx, &store.Reservation{ID: core.NewID("rsv"), AttID: att, Scope: string(scope), WindowKey: window,

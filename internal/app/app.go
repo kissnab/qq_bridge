@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kissnab/claude_bridge/internal/autonomy"
 	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/brain/driver/antigravity"
 	"github.com/kissnab/claude_bridge/internal/brain/driver/claude"
@@ -63,6 +64,7 @@ func ClientOptions(cfg config.Config, sec config.Secrets) onebot.Options {
 
 // App 是组装好的 bridge。
 type App struct {
+	Autonomy *autonomy.Service
 	Ledger  *usage.Ledger
 	Builder *ctxbuild.Builder
 	Reg     *brain.Registry
@@ -156,8 +158,11 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		mcfg.JPEGQuality = cfg.Media.JPEGQuality
 	}
 	a.Media = media.New(db, mcfg, nil, log)
-	a.Ingest = ingest.New(ingest.Deps{DB: db, Channel: a.Client, Identity: id, Config: cfg, Media: a.Media, Log: log})
+	a.Sched = scheduler.New(db, nil, log)
+	a.Autonomy = &autonomy.Service{DB: db, Config: cfg, Clock: core.SystemClock{}, Sched: a.Sched}
+	a.Ingest = ingest.New(ingest.Deps{DB: db, OnEpochChanged: a.Autonomy.OnEpochChanged, Channel: a.Client, Identity: id, Config: cfg, Media: a.Media, Log: log})
 	a.Sender = output.New(db, a.Client, a.Ingest, id, cfg, nil, log)
+	a.Sender.Active = a.Autonomy
 	// 06 §4.2：文转图。字体缺失时只记日志，长内容改用合并转发（AC-06-09）
 	if ti, err := output.NewTextImage(cfg.Send.FontRegular, cfg.Send.FontBold); err != nil {
 		log.Warn("文转图的字体不可用，长内容将用合并转发", "err", err)
@@ -180,7 +185,12 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 
 	// P1：用量、上下文组装、大脑、唤醒编排、唤醒判断
-	a.Ledger = usage.New(db, usage.DefaultConfig(), nil, log)
+	ledgerCfg := usage.DefaultConfig()
+	ledgerCfg.PriorityGuardEnabled = cfg.Autonomy.Enabled
+	for scope, limit := range cfg.Usage.Limits {
+		ledgerCfg.Limits[usage.Scope(scope)] = limit
+	}
+	a.Ledger = usage.New(db, ledgerCfg, nil, log)
 	ccfg := ctxbuild.DefaultConfig()
 	ccfg.IdentityPath = cfg.Paths.Identity
 	ccfg.MaxEpisodesInCtx = cfg.Reflect.MaxEpisodesInCtx
@@ -229,7 +239,11 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Builder.SetMemory(a.Memory)
 	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
 	a.Gateway = gateway.New(db, nil, log)
-	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: wake.ChatKinds(), Web: searcher(cfg, db, a.Alerter), Media: a.Media, Memory: a.Memory})...)
+	chatKinds := wake.ChatKinds()
+	if a.Autonomy.Enabled() {
+		chatKinds = append(chatKinds, wake.KindCheck.Name, wake.KindPlan.Name)
+	}
+	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: chatKinds, Web: searcher(cfg, db, a.Alerter), Media: a.Media, Memory: a.Memory})...)
 	var gwURL string
 	if a.gwLn, gwURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
 		db.Close()
@@ -304,7 +318,12 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		a.Alerter.Open(ctx, "digest_disabled", "digest_disabled", "normal", map[string]any{"reason": class})
 	}
 	a.Builder.SetDigester(a.Digest)
-	a.Sched = scheduler.New(db, nil, log)
+	a.Autonomy.Ledger = a.Ledger
+	if a.Autonomy.Enabled() {
+		a.Memory.PublishAttentionTx = a.Autonomy.PublishAttentionTx
+		a.Gateway.Register(tools.Autonomy{Service: a.Autonomy})
+		a.Builder.AttentionEnabled = a.Autonomy.Allows
+	}
 	var onClose func(context.Context, *store.Tx, string) error
 	if cfg.Reflect.Enabled {
 		a.Reflect = review.New(review.Deps{DB: db, Config: cfg, Scheduler: a.Sched, Memory: a.Memory, Digest: a.Digest,
@@ -315,9 +334,11 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		a.Ops.RegisterReflect(a.Reflect)
 		a.registerReflectJobs()
 	}
-	a.Wake = wake.New(wake.Deps{DB: db, OnSessionClosed: onClose, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Memory: a.Memory, Media: a.Media, Identity: id, Config: wcfg, Log: log})
+	a.Wake = wake.New(wake.Deps{DB: db, Active: a.Autonomy, OnReturnToSchedule: a.Autonomy.Return, OnSessionClosed: onClose, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Memory: a.Memory, Media: a.Media, Identity: id, Config: wcfg, Log: log})
+	a.Autonomy.Wake = a.Wake
+	a.Autonomy.Register()
 	if a.Reflect != nil {
-		a.Reflect.Gate = a.Wake.FixGateFor
+		a.Reflect.Gate = a.Wake.ReflectionGate
 		a.Reflect.Slot = a.Wake.ReflectionSlot
 	}
 	a.Digest.AllowProd = a.Runtime.AllowProd
@@ -329,11 +350,13 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		a.Wake.Poke()
 	}, a.Digest.ClearDisabled)
 	rtcfg := router.DefaultConfig()
+	rtcfg.QuietUntil = func(at time.Time) time.Time { return wake.QuietUntil(cfg.Schedule, at) }
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
 	rtcfg.InputDebounce = 3 * time.Second
 	rtcfg.InputDebounceMax = 10 * time.Second
 	rtcfg.SilentFollowWindow = 60 * time.Second
 	a.Router = router.New(db, a.Wake, id, rtcfg, nil, log)
+	a.Autonomy.HasPendingDebounce = a.Router.HasPendingDebounce
 	// 09：定时任务。处理器在 Run 之前注册（00 §12）
 	a.Router.SetJobs(a.Sched)
 	a.Ingest.SetHooks(a.Sender, a.Router)
@@ -442,6 +465,11 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		}
 	}
 	if err := a.Sched.Recover(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := a.Autonomy.Recover(ctx); err != nil {
+		a.gwLn.Close()
 		db.Close()
 		return nil, err
 	}

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -16,12 +18,13 @@ var allModels = []any{
 	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &Media{}, &MediaRef{}, &ChatDigest{},
 	&EntityHead{}, &BatchEntity{}, &BatchEntityOp{}, &EntityPublish{}, &MemoryVersion{}, &Memory{}, &SourceLink{}, &GrantRequest{}, &Grant{}, &MemoryVector{}, &MemoryAccess{}, &SelfNoteVersion{}, &SelfNote{},
 	&EpisodeVersion{}, &Episode{}, &MindDocVersion{}, &MindDoc{}, &MindExportState{}, &ReflectionRun{}, &DailyStat{},
+	&SessionExposure{}, &AttentionVersion{}, &AttentionState{}, &AttentionRuntime{}, &PlanVersion{}, &Plan{}, &PlanContactItem{}, &PlanDispatch{}, &PlanNotification{}, &AutonomyEvent{}, &ApprovalEvent{}, &Approval{}, &ApprovalAction{},
 }
 
 func TestModelsMatchSchema(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
-	if LatestVersion() != 15 {
+	if LatestVersion() != 16 {
 		t.Fatalf("schema %d", LatestVersion())
 	}
 	for _, m := range allModels {
@@ -42,5 +45,45 @@ func TestModelsMatchSchema(t *testing.T) {
 		if strings.Join(want, ",") != strings.Join(got, ",") {
 			t.Errorf("%T\n  模型：%v\n  表：  %v", m, want, got)
 		}
+	}
+}
+
+func TestUpgradeAutonomy16(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v15.db")
+	w, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := (&DB{wsql: w}).migrateTo(ctx, 15); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"INSERT INTO chats(chat,type,status,status_at,first_seen_at) VALUES('qq:p:1','p','active',1,1)",
+		"INSERT INTO sessions(ses_id,chat,model,system_hash,system_parts_json,state,opened_at) VALUES('s','qq:p:1','m','h','{}','active',1)",
+	} {
+		if _, err := w.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Close()
+	for range 2 {
+		db, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, ok, err := db.GetChat(ctx, "qq:p:1")
+		if err != nil || !ok || c.ChatEpoch != 1 {
+			t.Fatalf("chat %+v %v", c, err)
+		}
+		s, ok, err := Get[Session](ctx, db, "ses_id=?", "s")
+		if err != nil || !ok || s.ExposureComplete {
+			t.Fatalf("session %+v %v", s, err)
+		}
+		if v, err := db.SchemaVersion(ctx); err != nil || v != 16 {
+			t.Fatalf("version %d %v", v, err)
+		}
+		db.Close()
 	}
 }

@@ -26,8 +26,15 @@ type Channel interface {
 	State() onebot.State
 }
 
+// ActivePolicy 在出站状态转换的事务中复核和结算主动联系。
+type ActivePolicy interface {
+	BeforeSend(context.Context, *store.Tx, store.Outbox) (bool, error)
+	SettleSend(context.Context, *store.Tx, store.Outbox, store.OutState) error
+}
+
 // Sender 按会话顺序发送待发消息，确认送达，并维护系统回声的隔离（06 §2.1、§5）。
 type Sender struct {
+	Active ActivePolicy
 	db    *store.DB
 	ch    Channel
 	ing   *ingest.Processor
@@ -102,7 +109,7 @@ func (s *Sender) Recover(ctx context.Context) error {
 		for _, o := range outs {
 			switch {
 			case o.State == store.OutSending:
-				if _, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutSending, To: store.OutUnknown, Reason: "SEND_UNKNOWN",
+				if _, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutSending, To: store.OutUnknown, Reason: "SEND_UNKNOWN",
 					ConfirmClosedAt: now, IncResultVer: true}); err != nil {
 					return err
 				}
@@ -113,14 +120,14 @@ func (s *Sender) Recover(ctx context.Context) error {
 					return err
 				}
 			case o.State == store.OutUnknown && o.ConfirmClosedAt.IsZero():
-				if _, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutUnknown, To: store.OutUnknown, ConfirmClosedAt: now, IncResultVer: true}); err != nil {
+				if _, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutUnknown, To: store.OutUnknown, ConfirmClosedAt: now, IncResultVer: true}); err != nil {
 					return err
 				}
 				if err := s.findCandidate(ctx, tx, o); err != nil {
 					return err
 				}
 			case o.State == store.OutPending && !now.Before(o.ExpiresAt):
-				if _, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutPending, To: store.OutExpired, Reason: "SEND_EXPIRED", IncResultVer: true}); err != nil {
+				if _, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutPending, To: store.OutExpired, Reason: "SEND_EXPIRED", IncResultVer: true}); err != nil {
 					return err
 				}
 				if err := s.decide(ctx, tx, o.ID, "expired", "SEND_EXPIRED", nil); err != nil {
@@ -266,12 +273,13 @@ func (s *Sender) sendOne(ctx context.Context, o store.Outbox) {
 	}
 	text := strings.TrimSpace(o.Text)
 	if o.Source == "reply" {
-		if brain.Leaked(text, leakRules) { // 最后的泄漏检查：命中就不发，告警（06 §3）
+		clean := tidy(text)
+		if brain.Leaked(text, leakRules) || brain.Leaked(clean, leakRules) || leakedTitle(o) { // 最后的泄漏检查：命中就不发，告警（06 §3）
 			s.finish(ctx, o, store.OutPending, store.OutBlocked, "SEND_BLOCKED_LEAK")
 			s.cancelRest(ctx, o)
 			return
 		}
-		text = tidy(text)
+		text = clean
 		if o.Kind != "long" {
 			if r := []rune(text); len(r) > 500 {
 				text = string(r[:500])
@@ -298,7 +306,17 @@ func (s *Sender) sendOne(ctx context.Context, o store.Outbox) {
 	var ok bool
 	err = s.db.Write(ctx, func(tx *store.Tx) error {
 		var err error
-		ok, err = tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutPending, To: store.OutSending, SendStartedAt: started})
+		if s.Active != nil {
+			allowed, err := s.Active.BeforeSend(ctx, tx, o)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				_, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutPending, To: store.OutCancelled, Reason: "ACTIVE_SEND_DISABLED", IncResultVer: true})
+				return err
+			}
+		}
+		ok, err = s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutPending, To: store.OutSending, SendStartedAt: started})
 		return err
 	})
 	if err != nil || !ok {
@@ -325,7 +343,7 @@ func (s *Sender) sendOne(ctx context.Context, o store.Outbox) {
 	case errors.Is(err, onebot.ErrChannelDown):
 		// 还没发出：退回 pending
 		_ = s.db.Write(ctx, func(tx *store.Tx) error {
-			_, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutSending, To: store.OutPending})
+			_, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutSending, To: store.OutPending})
 			return err
 		})
 	case err != nil:
@@ -340,7 +358,7 @@ func (s *Sender) sendOne(ctx context.Context, o store.Outbox) {
 
 func (s *Sender) toUnknown(ctx context.Context, o store.Outbox) {
 	_ = s.db.Write(ctx, func(tx *store.Tx) error {
-		ok, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutSending, To: store.OutUnknown, Reason: "SEND_UNKNOWN"})
+		ok, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutSending, To: store.OutUnknown, Reason: "SEND_UNKNOWN"})
 		if err != nil || !ok {
 			return err
 		}
@@ -349,7 +367,7 @@ func (s *Sender) toUnknown(ctx context.Context, o store.Outbox) {
 	// 等待晚到的响应（06 §5.6 第 5 条）；等待结束只是停止等待，不是结论
 	time.AfterFunc(s.cfg.Send.LateResponseWait.Duration, func() {
 		_ = s.db.Write(context.Background(), func(tx *store.Tx) error {
-			ok, err := tx.UpdateOutbox(context.Background(), o.ID, store.OutboxUpdate{From: store.OutUnknown, To: store.OutUnknown,
+			ok, err := s.transition(context.Background(), tx, o, store.OutboxUpdate{From: store.OutUnknown, To: store.OutUnknown,
 				ConfirmClosedAt: s.clock.Now(), IncResultVer: true})
 			if err != nil || !ok {
 				return err
@@ -380,7 +398,7 @@ func (s *Sender) succeeded(ctx context.Context, o store.Outbox, segs []core.Segm
 		if late || cur.State == store.OutUnknown {
 			reason = "SEND_CONFIRMED_LATE"
 		}
-		if _, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: cur.State, To: store.OutSent, Reason: reason, PlatformMessageID: pid,
+		if _, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: cur.State, To: store.OutSent, Reason: reason, PlatformMessageID: pid,
 			SentAt: now, IncResultVer: cur.State == store.OutUnknown && !cur.ConfirmClosedAt.IsZero()}); err != nil {
 			return err
 		}
@@ -484,7 +502,7 @@ func (s *Sender) failed(ctx context.Context, o store.Outbox, r onebot.Response) 
 	if retry && o.RetryCount < 2 {
 		next := s.clock.Now().Add(5 * time.Second)
 		_ = s.db.Write(ctx, func(tx *store.Tx) error {
-			if _, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutSending, To: store.OutPending, Reason: reason,
+			if _, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutSending, To: store.OutPending, Reason: reason,
 				NextAttemptAt: &next, IncRetry: true}); err != nil {
 				return err
 			}
@@ -516,7 +534,7 @@ func (s *Sender) imageToForward(ctx context.Context, o store.Outbox) bool {
 			return err
 		}
 		now := s.clock.Now()
-		if _, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutSending, To: store.OutPending, Reason: "SEND_FAILED_MEDIA", NextAttemptAt: &now}); err != nil {
+		if _, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutSending, To: store.OutPending, Reason: "SEND_FAILED_MEDIA", NextAttemptAt: &now}); err != nil {
 			return err
 		}
 		switched = true
@@ -531,7 +549,7 @@ func (s *Sender) imageToForward(ctx context.Context, o store.Outbox) bool {
 // finish 把待发消息改为终态；明确失败或作废的系统消息不再隔离任何消息（06 §2.1）。
 func (s *Sender) finish(ctx context.Context, o store.Outbox, from, to store.OutState, reason core.ReasonCode) {
 	err := s.db.Write(ctx, func(tx *store.Tx) error {
-		ok, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: from, To: to, Reason: reason, IncResultVer: true})
+		ok, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: from, To: to, Reason: reason, IncResultVer: true})
 		if err != nil || !ok {
 			return err
 		}
@@ -609,7 +627,7 @@ func (s *Sender) OnDeactivated(ctx context.Context, tx *store.Tx, chat core.Chat
 		if o.Chat != chat {
 			continue
 		}
-		ok, err := tx.UpdateOutbox(ctx, o.ID, store.OutboxUpdate{From: store.OutPending, To: store.OutCancelled, Reason: "SEND_CHAT_INACTIVE", IncResultVer: true})
+		ok, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: store.OutPending, To: store.OutCancelled, Reason: "SEND_CHAT_INACTIVE", IncResultVer: true})
 		if err != nil {
 			return err
 		}
@@ -657,4 +675,12 @@ func (s *Sender) findCandidate(ctx context.Context, tx *store.Tx, o store.Outbox
 		return s.decide(ctx, tx, o.ID, "unknown", "SEND_UNKNOWN_CANDIDATE", map[string]any{"msg_seq": m.Seq})
 	}
 	return nil
+}
+
+func (s *Sender) transition(ctx context.Context, tx *store.Tx, o store.Outbox, u store.OutboxUpdate) (bool, error) {
+	ok, err := tx.UpdateOutbox(ctx, o.ID, u)
+	if err == nil && ok && s.Active != nil {
+		err = s.Active.SettleSend(ctx, tx, o, u.To)
+	}
+	return ok, err
 }

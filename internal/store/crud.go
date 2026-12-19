@@ -141,3 +141,18 @@ func Delete[T any](ctx context.Context, tx *Tx, cond string, args ...any) (int64
 
 // Ms 把时间转为库中的毫秒，供 Update 的字段表和条件使用。
 func Ms(t time.Time) int64 { return ms(t) }
+
+// Put 用完整行替换同一主键的投影，保留零值字段。
+func Put[T any](ctx context.Context, tx *Tx, v *T) error {
+	g := tx.q(ctx)
+	stmt := &gorm.Statement{DB: g}
+	if err := stmt.Parse(v); err != nil {
+		return err
+	}
+	// 使用已序列化的 excluded 列，避免自动更新时间绕过 millis。
+	var keys []clause.Column
+	for _, name := range stmt.Schema.PrimaryFieldDBNames {
+		keys = append(keys, clause.Column{Name: name})
+	}
+	return g.Clauses(clause.OnConflict{Columns: keys, DoUpdates: clause.AssignmentColumns(stmt.Schema.DBNames)}).Create(v).Error
+}

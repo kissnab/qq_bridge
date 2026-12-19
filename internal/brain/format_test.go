@@ -84,3 +84,12 @@ func TestEnglishOKInEnglishContext(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAttentionControlNeverSent(t *testing.T) {
+	for _, line := range []string{"[注意力 分钟=20 备注=私密]", "[注意力 1]", "[注意力 调整到30"} {
+		out, inv := parse(t, line+"\n你好")
+		if inv != nil || len(out.Messages) != 1 || out.Messages[0].Text != "你好" || !Leaked(line, DefaultRules()) {
+			t.Fatal(line, out, inv)
+		}
+	}
+}

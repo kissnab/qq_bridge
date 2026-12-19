@@ -549,3 +549,44 @@ func TestModelCatalogAndFetchAPI(t *testing.T) {
 		t.Fatalf("expected only gemini-2.5-pro (skipping embedding), got %s", body)
 	}
 }
+
+func TestAutonomyConfigRoundTrip(t *testing.T) {
+	srv, ts, root := setupTestWebUI(t)
+	path := filepath.Join(root, "config.toml")
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Autonomy.Enabled = false
+	cfg.Autonomy.AttentionEnabled = true
+	cfg.Autonomy.CheckPerChatDaily = 7
+	cfg.Autonomy.AttentionAllowChats = []string{"qq:g:12345"}
+	cfg.Schedule.Enabled = true
+	cfg.Schedule.QuietHours = "22:00-06:30"
+	raw, err := encodeConfigTOML(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	auth := map[string]string{"Authorization": "Bearer " + srv.Token()}
+	_, body := doReq(t, http.MethodGet, ts.URL+"/api/config", nil, auth, nil)
+	var view struct { Config config.Config `json:"config"` }
+	if err := json.Unmarshal(body, &view); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := doReq(t, http.MethodPut, ts.URL+"/api/config", map[string]any{"mode":"structured","config": view.Config}, auth, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatal(string(body))
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := validateRawTOML(raw)
+	if err != nil || !got.Autonomy.AttentionEnabled || got.Autonomy.CheckPerChatDaily != 7 ||
+		len(got.Autonomy.AttentionAllowChats) != 1 || !got.Schedule.Enabled || got.Schedule.QuietHours != cfg.Schedule.QuietHours {
+			t.Fatal(got.Autonomy, got.Schedule, err)
+		}
+}

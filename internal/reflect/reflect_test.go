@@ -408,3 +408,33 @@ func TestWriteMindArgErrorVsFence(t *testing.T) {
 		t.Fatalf("reflection_main writing self should return ErrWriteFenced, got %v", err)
 	}
 }
+
+func TestReflectionFreezesAttentionAtCutoff(t *testing.T) {
+	s, f := setup(t)
+	ctx := t.Context()
+	s.Config.Autonomy.Enabled, s.Config.Autonomy.AttentionEnabled = true, true
+	check(t, s.Daily(ctx, store.Job{}))
+	r := get[store.ReflectionRun](t, s, "run_id=?", "2026-12-09")
+	chat := core.GroupChat(12345)
+	put(t, s, store.Chat{Key: chat, Type: core.ChatGroup, Status: store.ChatActive, ChatEpoch: 3, StatusAt: r.CutoffAt.Add(-time.Hour)})
+	for i, id := range []string{"old", "new"} {
+		at := r.CutoffAt.Add(time.Duration(i-1) * time.Minute)
+		put(t, s, store.AttentionVersion{Chat: chat, ChatEpoch: 3, VerID: id, IntervalMin: int64(20+i), Note: id, CreatedAt: at})
+		put(t, s, store.EntityPublish{EntityType: "attention", EntityID: string(chat), VerID: id, BatID: "bat_"+id, Op: "update", PublishedAt: at})
+	}
+	put(t, s, store.AttentionState{Chat: chat, ChatEpoch: 3, VerID: "new", IntervalMin: 21, Note: "new", UpdatedAt: f.now})
+	x, err := s.prepare(ctx, &r)
+	check(t, err)
+	if len(x.Attention) != 1 || x.Attention[0].VerID != "old" || x.Attention[0].ChatEpoch != 3 || x.Attention[0].Note != "old" {
+		t.Fatal(x.Attention)
+	}
+	check(t, s.DB.Write(ctx, func(tx *store.Tx) error {
+		_, err := store.Delete[store.AttentionState](ctx, tx, "chat = ?", chat)
+		return err
+	}))
+	retry, err := s.prepare(ctx, &r)
+	check(t, err)
+	if len(retry.Attention) != 1 || retry.Attention[0].IntervalMin != 20 {
+		t.Fatal(retry.Attention)
+	}
+}

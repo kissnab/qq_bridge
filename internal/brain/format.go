@@ -133,6 +133,10 @@ func Parse(text string, opt ParseOptions, r Rules) (ChatReply, error) {
 	controlOnly := true
 	for i, raw := range lines {
 		line := strings.TrimSpace(raw)
+		if strings.Contains(line, "[注意力") && (inLong != nil || i != last || !attentionRe.MatchString(line)) {
+			out.Notes = append(out.Notes, "ATTENTION_NOT_ALLOWED")
+			continue
+		}
 		if inLong != nil {
 			if line == "[/长文]" {
 				inLong.Body = strings.Trim(strings.Join(longBody, "\n"), "\n")
@@ -251,7 +255,7 @@ func leaked(text string, r Rules) string {
 }
 
 // Leaked 供 06 发送前的最后检查使用。
-func Leaked(text string, r Rules) bool { return leaked(text, r) != "" }
+func Leaked(text string, r Rules) bool { return strings.Contains(text, "[注意力") || leaked(text, r) != "" }
 
 // englishLeak：一条消息有 4 个以上英文单词，并且英文字母多于汉字（E09）。
 func englishLeak(s string) bool {

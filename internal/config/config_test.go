@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func baseValidConfig() Config {
@@ -259,5 +260,42 @@ func TestReflectConfig(t *testing.T) {
 		if cfg.Validate() == nil {
 			t.Fatal(cfg.Reflect)
 		}
+	}
+}
+
+func TestAutonomyConfig(t *testing.T) {
+	c := baseValidConfig()
+	if c.Autonomy.Enabled || c.Schedule.Enabled || c.Reflect.DailyBriefToMaintainer || c.Schedule.QuietHours != "23:30-07:30" || c.Autonomy.CheckGlobalDaily != 40 {
+		t.Fatal("unexpected autonomy defaults")
+	}
+	for _, change := range []func(*Config){
+		func(c *Config) { c.Schedule.QuietHours = "1:00-07:30" },
+		func(c *Config) { c.Schedule.FreeTimeSlots = []string{"24:00"} },
+		func(c *Config) { c.Autonomy.CheckMinInterval = c.Autonomy.CheckMaxInterval },
+		func(c *Config) { c.Autonomy.CheckMaxInterval = c.Autonomy.CheckMinInterval },
+		func(c *Config) { c.Autonomy.CheckMinInterval.Duration = time.Second },
+		func(c *Config) { c.Autonomy.CheckMinInterval.Duration += time.Second },
+		func(c *Config) { c.Autonomy.CheckDefaultInterval.Duration += time.Second },
+		func(c *Config) { c.Autonomy.CheckMaxInterval.Duration += time.Second },
+		func(c *Config) { c.Autonomy.CheckGlobalDaily = -1 },
+		func(c *Config) { c.Autonomy.CheckPerChatDaily = -1 },
+		func(c *Config) { c.Autonomy.ActiveSendGlobalDaily = -1 },
+		func(c *Config) { c.Autonomy.ActiveSendPerChatDaily = -1 },
+		func(c *Config) { c.Autonomy.CheckSpeakCooldown.Duration = -time.Second },
+		func(c *Config) { c.Autonomy.PlanAllowChats = []string{"qq:g:0"} },
+	} {
+		bad := c
+		change(&bad)
+		if bad.Validate() == nil {
+			t.Error("invalid autonomy setting accepted")
+		}
+	}
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[identity]\nself_qq=10001\nmaintainer_qq=10002\n[autonomy]\nplans_enabled=true\n[reflect]\ndaily_brief_to_maintainer=true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil || got.Autonomy.PlansEnabled || got.Reflect.DailyBriefToMaintainer {
+		t.Fatalf("disabled autonomy: %+v %v", got.Autonomy, err)
 	}
 }

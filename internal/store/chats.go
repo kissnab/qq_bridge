@@ -20,6 +20,7 @@ const (
 
 // Chat 是 chats 表的一行（01 §9.3）。
 type Chat struct {
+	ChatEpoch   int64         `gorm:"column:chat_epoch;default:1"`
 	Key         core.ChatKey  `gorm:"column:chat;primaryKey"`
 	Type        core.ChatType `gorm:"column:type"`
 	DisplayName string        `gorm:"column:display_name"`
@@ -136,7 +137,7 @@ func (t *Tx) EnsureChat(ctx context.Context, k core.ChatKey, typ core.ChatType, 
 		return c, err
 	}
 	if !ok {
-		c = Chat{Key: k, Type: typ, DisplayName: name, Status: ChatPending, StatusAt: now, FirstSeenAt: now}
+		c = Chat{ChatEpoch: 1, Key: k, Type: typ, DisplayName: name, Status: ChatPending, StatusAt: now, FirstSeenAt: now}
 		return c, insert(t.q(ctx), &c)
 	}
 	if name != "" && name != c.DisplayName {
@@ -163,7 +164,7 @@ func (t *Tx) SetChatStatus(ctx context.Context, k core.ChatKey, st ChatStatus, b
 		return prev, c, nil
 	}
 	g := t.q(ctx)
-	if _, err := updateWhere[Chat](g, map[string]any{"status": string(st), "status_by": by, "status_at": ms(now), "status_epoch": c.Epoch + 1},
+	if _, err := updateWhere[Chat](g, map[string]any{"status": string(st), "status_by": by, "status_at": ms(now), "status_epoch": c.Epoch + 1, "chat_epoch": c.ChatEpoch + 1},
 		"chat = ?", string(k)); err != nil {
 		return "", Chat{}, err
 	}
@@ -191,6 +192,7 @@ func (t *Tx) SetChatStatus(ctx context.Context, k core.ChatKey, st ChatStatus, b
 			return "", Chat{}, err
 		}
 	}
+	c.ChatEpoch++
 	c.Status, c.StatusBy, c.StatusAt, c.Epoch = st, by, now, c.Epoch+1
 	return prev, c, nil
 }

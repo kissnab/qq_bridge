@@ -30,6 +30,7 @@ type Enqueuer interface {
 
 // Config 是唤醒判断的参数 [初始值，02 §10]。
 type Config struct {
+	QuietUntil func(time.Time) time.Time
 	FollowWindow    time.Duration
 	FollowInterval  time.Duration
 	ChainMax        int
@@ -353,6 +354,9 @@ func (r *Router) followUp(ctx context.Context, m store.Message, now time.Time) b
 
 // OnSent 实现 output.SentNotifier：她的群消息发出时打开或延长窗口；非跟进唤醒的回复发出后链重新开始（02 §4）。
 func (r *Router) OnSent(ctx context.Context, chat core.ChatKey, outID, wakeKind string, at time.Time) {
+	if r.cfg.QuietUntil != nil && !r.cfg.QuietUntil(at).IsZero() {
+		return
+	}
 	typ, _, _ := core.ParseChat(chat)
 	if typ != core.ChatGroup {
 		return
@@ -381,6 +385,9 @@ func (r *Router) OnPublished(ctx context.Context, chat core.ChatKey, wak, kind s
 
 // OnSilent 实现 wake.SilentNotifier：群聊明确触发后若模型输出 [沉默]，短暂打开等待窗口接住对方随后的下文。
 func (r *Router) OnSilent(ctx context.Context, chat core.ChatKey, wak, kind string, at time.Time) {
+	if r.cfg.QuietUntil != nil && !r.cfg.QuietUntil(at).IsZero() {
+		return
+	}
 	if r.cfg.SilentFollowWindow <= 0 || kind != wake.KindMention.Name {
 		return
 	}
@@ -548,4 +555,10 @@ func itoa(n int64) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+func (r *Router) HasPendingDebounce(chat core.ChatKey) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.debounced[chat] != nil
 }

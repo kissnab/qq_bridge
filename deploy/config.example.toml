@@ -75,10 +75,53 @@ url = "ws://llbot:3001"    # 默认对接 llbot；若用 napcat 改为 ws://napc
 # max_messages = 300
 # max_age = "24h"
 
-# [reflect]
+[reflect]
+daily_brief_to_maintainer = false
 # enabled = true
 # cutoff_time = "04:00"    # Asia/Shanghai
 # min_episode_msgs = 4
 # max_episodes_in_ctx = 3
 # max_self_chars = 2000
 # export_dir = "mind"      # 相对 data 目录，目录切换要求同一文件系统，不能独立挂载
+
+[autonomy]
+enabled = false
+attention_enabled = false
+plans_enabled = false
+free_time_enabled = false
+active_send_enabled = false
+approval_enabled = false
+
+# 灰度白名单：空列表表示不限制（仅在对应子开关=true 时生效）
+attention_allow_chats = []
+plan_allow_chats = []
+active_send_allow_chats = []
+
+check_min_interval = "15m"
+check_max_interval = "6h"
+check_default_interval = "60m"
+check_per_chat_daily = 12
+check_global_daily = 40
+check_speak_cooldown = "30m"
+active_send_global_daily = 8
+active_send_per_chat_daily = 3
+
+plan_max_active = 30
+plan_max_per_chat = 5
+plan_daily_global = 6
+plan_daily_per_chat = 2
+plan_no_reply_limit = 2
+
+approval_expire_days = 7
+
+[schedule]
+enabled = false
+quiet_hours = "23:30-07:30"
+quiet_allow_mentions = false
+free_time_slots = ["10:30", "16:30", "21:30"]
+
+[usage.limits]
+check = 300000
+check_floor = 150000
+plan = 250000
+free_time = 200000

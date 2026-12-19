@@ -506,3 +506,25 @@ func TestBackfillSelfPrivateWithoutTarget(t *testing.T) {
 		t.Fatal("backfill marked stale")
 	}
 }
+
+func TestAdmissionEpoch(t *testing.T) {
+	e := newEnv(t, nil)
+	k := core.GroupChat(98765)
+	var epochs []int64
+	e.p.d.OnEpochChanged = func(ctx context.Context, tx *store.Tx, key core.ChatKey, epoch int64) error {
+		c, ok, err := tx.GetChat(ctx, key)
+		if err != nil || !ok || c.ChatEpoch != epoch {
+			t.Errorf("epoch %d chat %+v err %v", epoch, c, err)
+		}
+		epochs = append(epochs, epoch)
+		return err
+	}
+	for _, st := range []store.ChatStatus{store.ChatActive, store.ChatDisabled, store.ChatDisabled, store.ChatLeft, store.ChatActive} {
+		if err := e.p.SetStatus(e.ctx, k, st, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(epochs) != 4 || epochs[0] != 2 || epochs[3] != 5 {
+		t.Fatal(epochs)
+	}
+}

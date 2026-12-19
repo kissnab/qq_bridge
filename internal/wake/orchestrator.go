@@ -84,8 +84,19 @@ func DefaultConfig() Config {
 		IdleCache: 55 * time.Minute, IdleLong: 6 * time.Hour, IdleCacheTokens: 20000, TooLongToken: 40000, MaxToolCalls: 6}
 }
 
+// ActivePolicy 与聊天批次在同一个写事务内处理主动联系和查看结算。
+type ActivePolicy interface {
+	CheckGateTx(context.Context, *store.Tx, store.Wake) (string, error)
+	ReserveContactTx(context.Context, *store.Tx, store.Wake) (bool, error)
+	ReserveMessagesTx(context.Context, *store.Tx, store.Wake) error
+	Finish(context.Context, *store.Tx, store.Wake, bool) error
+}
+
 // Deps 是编排器的依赖。
 type Deps struct {
+	Active ActivePolicy
+	// OnReturnToSchedule 在撤回主动唤醒的同一写事务中退回触发，不能另开写事务。
+	OnReturnToSchedule func(context.Context, *store.Tx, store.Wake) error
 	OnSessionClosed func(context.Context, *store.Tx, string) error
 	DB       *store.DB
 	Brain    Brain
@@ -110,6 +121,8 @@ type Orchestrator struct {
 	brain  *BrainStates
 	kick   chan struct{}
 	mu     sync.Mutex
+	autonomous core.ChatKey
+	hasAutonomous bool
 	active map[core.ChatKey]bool // 正在运行的会话（槽位）
 	wg     sync.WaitGroup
 }
@@ -188,6 +201,7 @@ type Request struct {
 type Outcome string
 
 const (
+	Returned Outcome = "returned" // 未入队，调用者保留调度任务
 	Created Outcome = "created"
 	Merged  Outcome = "merged"
 	Covered Outcome = "covered"
@@ -209,15 +223,15 @@ func processed(ctx context.Context, q store.Querier, chat core.ChatKey) (int64, 
 func recompute(w *store.Wake, floor time.Time) {
 	best := -1
 	for i, t := range w.Triggers {
-		k := Kinds[t.Kind]
-		if best < 0 || k.Priority < Kinds[w.Triggers[best].Kind].Priority {
+		k := triggerKind(t)
+		if best < 0 || k.Priority < triggerKind(w.Triggers[best]).Priority {
 			best = i
 		}
 	}
 	if best < 0 {
 		return
 	}
-	k := Kinds[w.Triggers[best].Kind]
+	k := triggerKind(w.Triggers[best])
 	w.Kind, w.Priority = k.Name, k.Priority
 	var last time.Time
 	for _, t := range w.Triggers {
@@ -237,6 +251,20 @@ func recompute(w *store.Wake, floor time.Time) {
 
 // Enqueue 提交一个唤醒请求（03 §3.1–§3.4）。在一个写事务中：覆盖检查、并入待执行的唤醒或新建。
 func (o *Orchestrator) Enqueue(ctx context.Context, req Request) (EnqueueResult, error) {
+	var res EnqueueResult
+	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		var err error
+		res, err = o.EnqueueTx(ctx, tx, req)
+		return err
+	})
+	if err == nil && res.Outcome != Covered && res.Outcome != Returned {
+		o.wakeUp()
+	}
+	return res, err
+}
+
+// EnqueueTx 允许调度器将计数预占与入队同时提交。提交后调用 Poke。
+func (o *Orchestrator) EnqueueTx(ctx context.Context, tx *store.Tx, req Request) (EnqueueResult, error) {
 	// 复盘只能由 08 以共享批次和隔离会话运行，不能走聊天发布路径。
 	if req.Kind == KindReflectionMain.Name || req.Kind == KindReflectionSelf.Name {
 		return EnqueueResult{}, errors.New("复盘不能进入聊天队列")
@@ -245,24 +273,47 @@ func (o *Orchestrator) Enqueue(ctx context.Context, req Request) (EnqueueResult,
 	if !ok {
 		return EnqueueResult{}, errors.New("未注册的唤醒类型：" + req.Kind)
 	}
+	if !o.enabled(req.Kind, req.Chat) {
+		return EnqueueResult{Outcome: Returned}, nil
+	}
 	now := o.d.Clock.Now()
 	req.Trigger.Kind = k.Name
 	if req.Trigger.RequestedAt == 0 {
 		req.Trigger.RequestedAt = core.Millis(now)
 	}
 	var res EnqueueResult
-	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
+	err := func() error {
+		if req.Kind == KindCheck.Name {
+			_, running, err := store.Get[store.Wake](ctx, tx, "chat = ? AND state IN ?", req.Chat, []string{StateRunning, StatePublishPending})
+			if err != nil {
+				return err
+			}
+			if running {
+				res.Outcome = Returned
+				return nil
+			}
+		}
 		ps, err := processed(ctx, tx, req.Chat)
 		if err != nil {
 			return err
 		}
-		if req.Trigger.MsgSeq != 0 && req.Trigger.MsgSeq <= ps { // 时点 2：已被覆盖（03 §3.4）
+		if !isActive(req.Kind) && req.Trigger.MsgSeq != 0 && req.Trigger.MsgSeq <= ps { // 时点 2：已被覆盖（03 §3.4）
 			res.Outcome = Covered
 			return nil
 		}
 		pend, found, err := store.Get[store.Wake](ctx, tx, "chat = ? AND state IN ?", string(req.Chat), []string{StateQueued, StateDeferred})
 		if err != nil {
 			return err
+		}
+		if found && incompatible(req.Kind, pend.Kind) {
+			if isActive(req.Kind) {
+				res.Outcome = Returned
+				return nil
+			}
+			if err := o.withdraw(ctx, tx, pend); err != nil {
+				return err
+			}
+			found = false
 		}
 		if found {
 			pend.Triggers = append(pend.Triggers, req.Trigger)
@@ -282,10 +333,7 @@ func (o *Orchestrator) Enqueue(ctx context.Context, req Request) (EnqueueResult,
 		}
 		res = EnqueueResult{Wake: w.ID, Outcome: Created}
 		return o.decide(ctx, tx, "wake", w.ID, "created", "WAKE_CREATED", map[string]any{"kind": w.Kind, "chat": string(w.Chat)})
-	})
-	if err == nil && res.Outcome != Covered {
-		o.wakeUp()
-	}
+	}()
 	return res, err
 }
 
@@ -321,27 +369,17 @@ func (o *Orchestrator) schedule(ctx context.Context) {
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		a, b := cands[i], cands[j]
-		if a.Priority != b.Priority {
+		if a.Priority != b.Priority { // 明确聊天与跟进先于主动候选
 			return a.Priority < b.Priority
 		}
-		am, bm := o.d.Identity.IsMaintainerChat(a.Chat), o.d.Identity.IsMaintainerChat(b.Chat)
+		am, bm := a.Kind == KindPrivate.Name && o.d.Identity.IsMaintainerChat(a.Chat), b.Kind == KindPrivate.Name && o.d.Identity.IsMaintainerChat(b.Chat)
 		if am != bm {
 			return am
 		}
 		return a.NotBefore.Before(b.NotBefore)
 	})
 	for _, w := range cands {
-		o.mu.Lock()
-		full := len(o.active) >= o.d.Config.Slots
-		busy := o.active[w.Chat]
-		if !full && !busy {
-			o.active[w.Chat] = true
-		}
-		o.mu.Unlock()
-		if full {
-			return
-		}
-		if busy {
+		if !o.takeSlot(w) {
 			continue
 		}
 		if !o.start(ctx, w) {
@@ -354,6 +392,9 @@ func (o *Orchestrator) schedule(ctx context.Context) {
 func (o *Orchestrator) releaseSlot(key core.ChatKey) {
 	o.mu.Lock()
 	delete(o.active, key)
+	if key == o.autonomous {
+		o.autonomous, o.hasAutonomous = "", false
+	}
 	o.mu.Unlock()
 }
 
@@ -364,7 +405,7 @@ func (o *Orchestrator) ReflectionSlot(ctx context.Context) (func(), error) {
 	defer ticker.Stop()
 	for {
 		o.mu.Lock()
-		if !o.active[key] && len(o.active) < o.d.Config.Slots {
+		if !o.active[key] && len(o.active) < o.d.Config.Slots && (!o.hasAutonomous || len(o.active)+1 < o.d.Config.Slots) {
 			o.active[key] = true
 			o.mu.Unlock()
 			return func() { o.releaseSlot(key); o.wakeUp() }, nil
@@ -390,8 +431,14 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 		if err != nil || !ok || (cur.State != StateQueued && cur.State != StateDeferred) {
 			return err
 		}
+		if cur.NotBefore.After(now) {
+			return nil
+		}
 		if n, _ := store.Count[store.Wake](ctx, tx, "chat = ? AND state IN ?", string(cur.Chat), []string{StateRunning, StatePublishPending}); n > 0 {
 			return nil
+		}
+		if !o.enabled(cur.Kind, cur.Chat) {
+			return o.withdraw(ctx, tx, cur)
 		}
 		// 过期和覆盖（03 §3.4 时点 3）
 		ps, err := processed(ctx, tx, cur.Chat)
@@ -402,8 +449,8 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 		expired := false
 		for _, t := range cur.Triggers {
 			switch {
-			case t.MsgSeq != 0 && t.MsgSeq <= ps:
-			case t.Deadline != 0 && t.Deadline < core.Millis(now):
+			case !isActive(t.Kind) && t.MsgSeq != 0 && t.MsgSeq <= ps:
+			case t.Deadline != 0 && (t.Deadline < core.Millis(now) || (isActive(t.Kind) && t.Deadline == core.Millis(now))):
 				expired = true
 			default:
 				keep = append(keep, t)
@@ -418,6 +465,12 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 				"wak_id = ?", cur.ID); err != nil {
 				return err
 			}
+			if isActive(cur.Kind) && o.d.OnReturnToSchedule != nil {
+				cur.DeferReason = string(reason)
+				if err := o.d.OnReturnToSchedule(ctx, tx, cur); err != nil {
+					return err
+				}
+			}
 			return o.decide(ctx, tx, "wake", cur.ID, "cancelled", reason, nil)
 		}
 		if len(keep) != len(cur.Triggers) {
@@ -426,6 +479,13 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 		}
 		snap, g := o.gate(ctx, tx, cur, firstAtt)
 		if g != "" {
+			if cur.Kind == KindCheck.Name && o.d.Active != nil {
+				cur.DeferReason = g
+				return o.withdraw(ctx, tx, cur)
+			}
+			if g == "WAKE_QUIET_HOURS" {
+				return o.sleep(ctx, tx, cur, now)
+			}
 			if g == "WAKE_CHAT_INACTIVE" {
 				_, err := store.Update[store.Wake](ctx, tx, map[string]any{"state": StateCancelled, "end_reason": g, "ended_at": store.Ms(now)}, "wak_id = ?", cur.ID)
 				return err
@@ -438,6 +498,10 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 				return err
 			}
 			return o.decide(ctx, tx, "wake", cur.ID, "deferred", core.ReasonCode(g), nil)
+		}
+		// 自由时间的内部执行器由 P3-b 接入，禁止借用聊天发布路径。
+		if cur.Kind == KindFreeTime.Name {
+			return o.withdraw(ctx, tx, cur)
 		}
 		// 确定范围：(processed_seq, 最新]，整次运行不变（03 §5）
 		var top store.Message
@@ -486,10 +550,13 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	if !o.rt.AllowProd(snap.Provider) {
 		return snap, "WAKE_BRAIN_DOWN"
 	}
-	if !o.d.Identity.IsMaintainerChat(w.Chat) {
+	if w.Kind != KindFreeTime.Name && !o.d.Identity.IsMaintainerChat(w.Chat) {
 		if c, ok, _ := tx.GetChat(ctx, w.Chat); !ok || c.Status != store.ChatActive {
 			return snap, "WAKE_CHAT_INACTIVE"
 		}
+	}
+	if err := o.checkGate(ctx, tx, w); err != nil {
+		return snap, err.Error()
 	}
 	if p, ok, _ := store.Get[store.Pause](ctx, tx, "id = 1"); ok && now.Before(p.Until) {
 		return snap, "WAKE_PAUSED"
@@ -500,6 +567,9 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	if n, _ := store.Count[store.Batch](ctx, tx, "state IN ? AND att_id IN (SELECT att_id FROM attempts WHERE wak_id IN (SELECT wak_id FROM wakes WHERE chat = ?))",
 		[]string{"committed", "publish_failed"}, string(w.Chat)); n > 0 {
 		return snap, "WAKE_PUBLISH_PENDING"
+	}
+	if o.quiet(ctx, tx, w, now) {
+		return snap, "WAKE_QUIET_HOURS"
 	}
 	bs, err := o.brain.effectiveIn(ctx, tx, snap.Provider)
 	if err != nil {
@@ -515,16 +585,19 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	default:
 		return snap, "WAKE_BRAIN_DOWN"
 	}
-	// Pro 刹车：探测按 0.9 以下的档位判断（03 §4.3 第 2 步）。P1 的范围只在 0.9 起暂停，所以探测不受刹车影响
-	if !probe && o.d.Ledger != nil && o.rt.Capabilities(snap.Provider).SupportsRateLimitWindow {
+	// 探测租约只豁免 rejected 和全停，仍遵守低档刹车（03 §4.3）。
+	if o.d.Ledger != nil && o.rt.Capabilities(snap.Provider).SupportsRateLimitWindow {
 		if pro, err := o.d.Ledger.ProIn(ctx, tx, snap.Provider); err == nil {
-			tier := usage.Tier(pro.Utilization)
-			if pro.Rejected || tier >= 0.9 {
-				return snap, "PRO_BRAKE" // P1 的范围都是“有人找她和正在聊的会话”，只在 0.9 起暂停（03 §4.2）
+			if probe {
+				pro.Rejected = false
+				pro.Utilization = min(pro.Utilization, .75)
+			}
+			if brake(w.Kind, pro) {
+				return snap, "WAKE_PRO_BRAKE"
 			}
 		}
 	}
-	if acquire {
+	if acquire && w.Kind != KindFreeTime.Name {
 		// 其余闸门都通过之后才取租约，所以不会“拿了租约却被后面的闸门挡住”（03 §4.3 第 2 步）
 		n, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{"probe_att": att},
 			"provider = ? AND state = ? AND probe_att = ? AND check_att = ?", snap.Provider, BrainLimited, "", "")
@@ -546,3 +619,25 @@ func jsonOf(v any) any {
 
 // SetNotifier 接上 02（两者互相引用）。
 func (o *Orchestrator) SetNotifier(n Notifier) { o.d.Notifier = n }
+
+type checkDeferred string
+
+func (d checkDeferred) Error() string { return string(d) }
+
+func (o *Orchestrator) checkGate(ctx context.Context, tx *store.Tx, w store.Wake) error {
+	if w.Kind != KindCheck.Name || o.d.Active == nil {
+		return nil
+	}
+	reason, err := o.d.Active.CheckGateTx(ctx, tx, w)
+	if err != nil {
+		return checkDeferred("WAKE_DEFERRED")
+	}
+	if reason != "" {
+		return checkDeferred(reason)
+	}
+	pend, ok, err := store.Get[store.Wake](ctx, tx, "chat = ? AND wak_id <> ? AND state IN ?", w.Chat, w.ID, []string{StateQueued, StateDeferred})
+	if err != nil || (ok && !isActive(pend.Kind)) {
+		return checkDeferred("WAKE_DEFERRED")
+	}
+	return nil
+}

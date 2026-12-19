@@ -257,6 +257,10 @@ func (s *Sender) replyPayload(ctx context.Context, o store.Outbox, text string, 
 // leakRules 是发送前最后一道检查用的标记列表，和 05 §5.3 同一份。
 var leakRules = brain.DefaultRules()
 
+func leakedTitle(o store.Outbox) bool {
+	return o.Kind == "long" && (brain.Leaked(o.LongTitle, leakRules) || brain.Leaked(tidy(o.LongTitle), leakRules))
+}
+
 // setLongMode 记下长内容实际使用的方式（06 §9.1）。改用转发时记一条决策。
 func (s *Sender) setLongMode(ctx context.Context, o store.Outbox, mode string, ids []string, reason core.ReasonCode) {
 	err := s.db.Write(context.WithoutCancel(ctx), func(tx *store.Tx) error {

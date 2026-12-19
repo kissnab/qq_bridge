@@ -89,6 +89,7 @@ func (c Config) Validate() error {
 
 // Builder 组装上下文。
 type Builder struct {
+	AttentionEnabled func(core.ChatKey) bool
 	db    *store.DB
 	cfg   Config
 	id    core.Identity
@@ -413,6 +414,9 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 			n = "一个群"
 		}
 		fmt.Fprintf(&ctxText, "群：%s", esc(n))
+		if spec.Cutoff == 0 && spec.CutoffTime.IsZero() && spec.CutoffPublishedAt == 0 && b.AttentionEnabled != nil && b.AttentionEnabled(spec.Chat) {
+			ctxText.WriteString(b.attentionText(ctx, chat))
+		}
 	}
 	fmt.Fprintf(&ctxText, "\n现在是 %s", now.In(time.Local).Format("1月2日 15:04"))
 	if cs, ok, _ := store.Get[store.ChatState](ctx, b.db, "chat = ?", string(spec.Chat)); ok && !cs.LastReplyAt.IsZero() {
@@ -1046,4 +1050,17 @@ func (r *Resolver) Resolve(ref string) (int64, bool, string) {
 		return seq, true, ""
 	}
 	return 0, false, "QUOTE_REF_UNKNOWN"
+}
+
+// 只展示调度信息。内部备注不得进入群聊。
+func (b *Builder) attentionText(ctx context.Context, c store.Chat) string {
+	st, ok, err := store.Get[store.AttentionState](ctx, b.db, "chat = ? AND chat_epoch = ?", c.Key, c.ChatEpoch)
+	if err != nil || !ok {
+		return ""
+	}
+	r, ok, err := store.Get[store.AttentionRuntime](ctx, b.db, "chat = ? AND chat_epoch = ? AND setting_ver = ?", c.Key, c.ChatEpoch, st.VerID)
+	if err != nil || !ok {
+		return ""
+	}
+	return fmt.Sprintf("\n当前每 %d 分钟查看一次，下次查看 %s。无需重复设置，调整时请使用 attention_set。", st.IntervalMin, r.NextDueAt.In(time.Local).Format("01-02 15:04"))
 }

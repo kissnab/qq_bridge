@@ -9,6 +9,8 @@ import (
 
 // Trigger 是唤醒的一个触发（03 §3.1）。
 type Trigger struct {
+	ChatEpoch int64 `json:"chat_epoch,omitempty"`
+	Floor       bool            `json:"floor,omitempty"`
 	Reason      core.ReasonCode `json:"reason"`
 	MsgSeq      int64           `json:"msg_seq,omitempty"`
 	Sender      core.PersonKey  `json:"sender,omitempty"`
@@ -68,6 +70,7 @@ func (Attempt) TableName() string { return "attempts" }
 
 // Session 是 sessions 表的一行（03 §6.1）。
 type Session struct {
+	ExposureComplete bool `gorm:"column:exposure_complete"`
 	SummaryAttempts int `gorm:"column:summary_attempts"`
 	ID                      string          `gorm:"column:ses_id;primaryKey"`
 	Chat                    core.ChatKey    `gorm:"column:chat"`

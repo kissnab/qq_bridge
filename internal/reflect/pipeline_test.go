@@ -90,7 +90,7 @@ func newPipeline(t *testing.T) *pipeline {
 	}
 	p.Service = review.New(review.Deps{DB: db, Config: cfg, Clock: p, Brain: p, Ledger: l, Digest: d, Gateway: p.g})
 	p.o = wake.New(wake.Deps{DB: db, Clock: p, Ledger: l, OnSessionClosed: p.ScheduleSummary})
-	p.Runtime, p.Gate, p.Slot = p.o.Runtime(), p.o.FixGateFor, p.o.ReflectionSlot
+	p.Runtime, p.Gate, p.Slot = p.o.Runtime(), p.o.ReflectionGate, p.o.ReflectionSlot
 	d.State, d.AllowProd = p.o.BrainStates(), p.Runtime.AllowProd
 	p.g.Register(tools.All(tools.Deps{History: p.b, Memory: p.Memory, ChatKinds: wake.ChatKinds()})...)
 	p.g.Register(tools.Reflection{Service: p.Service})

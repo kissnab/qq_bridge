@@ -51,7 +51,9 @@ func (o *Orchestrator) Recover(ctx context.Context) error {
 			o.abandon(ctx, w, "crash", w.AttemptsCounted)
 			continue
 		}
-		o.requeue(ctx, w, "WAKE_RECOVERED", w.AttemptsCounted)
+		if err := o.requeue(ctx, w, "WAKE_RECOVERED", w.AttemptsCounted); err != nil {
+			return err
+		}
 	}
 	// 探测租约一律清空（03 §4.3 第 5 步）
 	return o.d.DB.Write(ctx, func(tx *store.Tx) error {

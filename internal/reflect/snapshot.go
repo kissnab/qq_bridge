@@ -15,6 +15,7 @@ import (
 var zone = time.FixedZone("Asia/Shanghai", 8*3600)
 
 type Snapshot struct {
+	Attention []store.AttentionState `json:"attention"`
 	// 冻结两段各自的可变资料上限，降级重试只可收紧。
 	InputBytes int `json:"input_bytes"`
 	Episodes []string `json:"episode_vers"`
@@ -84,6 +85,9 @@ func (s *Service) prepare(ctx context.Context, r *store.ReflectionRun) (Snapshot
 	err = s.DB.View(ctx, func(q store.Querier) error {
 		var err error
 		snap, err = freeze(ctx, q, *r)
+		if err == nil && s.Config.Autonomy.Enabled && s.Config.Autonomy.AttentionEnabled {
+			snap.Attention, err = freezeAttention(ctx, q, r.CutoffAt, int64(s.Config.Autonomy.CheckDefaultInterval.Duration/time.Minute), s.Config.Autonomy.AttentionAllowChats)
+		}
 		return err
 	})
 	if err != nil {
@@ -104,6 +108,47 @@ func (s *Service) prepare(ctx context.Context, r *store.ReflectionRun) (Snapshot
 		r.SnapshotFrozen, r.InputSnapshot = true, raw
 	}
 	return snap, err
+}
+
+// 当前投影可能已被截止后的发布覆盖。只保留截止前就已活跃且代次未变的群。
+func freezeAttention(ctx context.Context, q store.Querier, cut time.Time, defaults int64, allow []string) ([]store.AttentionState, error) {
+	rows, err := store.List[store.AttentionState](ctx, q, "chat", 0, `EXISTS (
+		SELECT 1 FROM chats c WHERE c.chat = attention_state.chat AND c.chat_epoch = attention_state.chat_epoch
+		AND c.status = 'active' AND c.type = 'group' AND c.status_at < ?)`, store.Ms(cut))
+	if err != nil {
+		return nil, err
+	}
+	pubs, err := store.LatestPublishes(ctx, q, "attention", cut)
+	if err != nil {
+		return nil, err
+	}
+	heads := make(map[string]string, len(pubs))
+	for _, p := range pubs {
+		heads[p.EntityID] = p.VerID
+	}
+	out := make([]store.AttentionState, 0, len(rows))
+	for _, row := range rows {
+		if len(allow) != 0 && !slices.Contains(allow, string(row.Chat)) {
+			continue
+		}
+		st := store.AttentionState{Chat: row.Chat, ChatEpoch: row.ChatEpoch, VerID: heads[string(row.Chat)], IntervalMin: defaults}
+		if st.VerID != "" {
+			v, ok, err := store.Get[store.AttentionVersion](ctx, q, "ver_id = ? AND chat = ?", st.VerID, st.Chat)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, errors.New("复盘注意力版本缺失")
+			}
+			if v.ChatEpoch == st.ChatEpoch {
+				st.IntervalMin, st.Note = v.IntervalMin, v.Note
+			}
+		} else if row.VerID == "" && row.UpdatedAt.Before(cut) {
+			st.IntervalMin = row.IntervalMin
+		}
+		out = append(out, st)
+	}
+	return out, nil
 }
 
 func freeze(ctx context.Context, q store.Querier, r store.ReflectionRun) (Snapshot, error) {

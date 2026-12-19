@@ -141,11 +141,13 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 	}
 	brake := p.Until.After(now)
 	if s.Ledger != nil {
-		pro, err := s.Ledger.Pro(ctx, rt.Provider)
-		if err != nil {
-			return err
+		if s.Runtime.Capabilities(rt.Provider).SupportsRateLimitWindow {
+			pro, err := s.Ledger.Pro(ctx, rt.Provider)
+			if err != nil {
+				return err
+			}
+			brake = brake || pro.Rejected || pro.Utilization >= .75
 		}
-		brake = brake || pro.Rejected || pro.Utilization >= .75
 		for _, scope := range []usage.Scope{usage.ScopeReflection, usage.ScopeTotal} {
 			left, err := s.Ledger.Available(ctx, scope)
 			if err != nil {
@@ -246,7 +248,7 @@ func (s *Service) prompt(ctx context.Context, x *Snapshot, self bool) ([]byte, e
 		b.WriteString("只参考公开信息，必要时调用 mind_write（参数 doc=\"self\"、op=\"replace\"、content、change_note）更新 self 并注明理由。\n")
 	} else {
 		ids = x.Memories
-		b.WriteString("整理记忆、归档便签，调用 mind_write（参数 doc=\"diary\" 或 \"overview\"、op=\"replace\" 或 \"append\"、content）写日记和概览。必要时通过 history_search 查证。\n")
+		b.WriteString("整理记忆（memory_save 参数 op/category/title/content/source_refs，category 为 fact|preference|event|impression|relationship|habit）、归档便签（note_archive 参数 note_id），调用 mind_write（参数 doc=\"diary\" 或 \"overview\"、op=\"replace\" 或 \"append\"、content）写日记和概览。必要时通过 history_search 查证。\n")
 		processed := 0
 		for _, id := range x.Episodes {
 			v, err := version[store.EpisodeVersion](ctx, s.DB, id)
@@ -335,6 +337,9 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 	}
 	self := k.Name == wake.KindReflectionSelf.Name
 	aud := audience(r)
+	if !self {
+		aud.Attention = x.Attention
+	}
 	if self {
 		aud.Kind = "self"
 		aud.PublicVersions = map[string]bool{}
@@ -343,6 +348,9 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 		}
 	}
 	att := core.NewID("att")
+	if k.Name == "reflection_main" && s.Config.Autonomy.Enabled && s.Config.Autonomy.AttentionEnabled {
+		k.Tools = append(append([]string{}, k.Tools...), "attention_set", "attention_list")
+	}
 	open := gateway.OpenSpec{Att: att, Wak: r.WakID, Ses: core.NewID("ses"), BatID: r.BatID, Kind: k.Name, Allowed: k.Tools, MaxCalls: 40,
 		CanWriteBatch: true, Audience: aud, WriteFence: memory.DefaultWriteFence(r.BatID), RollbackToolCall: memory.RollbackToolCallTx,
 		CommitMemoriesTx: s.commitMemories}
@@ -495,12 +503,17 @@ func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, provider, 
 		if s.Ledger == nil {
 			return gateErr
 		}
-		pro, err := s.Ledger.ProIn(ctx, tx, provider)
-		if err != nil {
-			return err
+		if s.Runtime.Capabilities(provider).SupportsRateLimitWindow {
+			pro, err := s.Ledger.ProIn(ctx, tx, provider)
+			if err != nil {
+				return err
+			}
+			if pro.Rejected || pro.Utilization >= .75 {
+				return errBrake
+			}
 		}
-		if pro.Rejected || pro.Utilization >= .75 {
-			return errBrake
+		if r.TriggerKind == "manual" && s.Config.Autonomy.Enabled {
+			scope = usage.ScopeManualReflection
 		}
 		if gateErr != nil {
 			return gateErr
@@ -514,7 +527,7 @@ func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, provider, 
 		return err
 	})
 	var insufficient *usage.ErrInsufficient
-	if errors.As(err, &insufficient) {
+	if errors.As(err, &insufficient) || errors.Is(err, usage.ErrPriorityReserved) {
 		return nil, errBrake
 	}
 	return tracker, err

@@ -247,3 +247,62 @@ func TestCappedReservation(t *testing.T) {
 		t.Fatalf("after retry %+v", r)
 	}
 }
+
+func TestPriorityGuards(t *testing.T) {
+	ctx := context.Background()
+	l, db, c := setup(t, map[Scope]int64{ScopeTotal: 1_000_000, ScopeReflection: 100_000})
+	l.cfg.PriorityGuardEnabled = true
+	// 预留 730000，恰好剩 200000 + 70000。已登记的实耗不能重复扣减。
+	tr, err := l.Begin(ctx, "check", ScopeCheck, 361_000, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Request(ctx, 0, "model", "msg", brain.Tokens{Input: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.ToolResult(ctx, 10); !errors.Is(err, ErrPriorityReserved) {
+		t.Fatalf("append: %v", err)
+	}
+	check := func() error {
+		return db.Write(ctx, func(tx *store.Tx) error {
+			return l.CheckInitialTx(ctx, tx, ScopeCheckFloor, 1000)
+		})
+	}
+	if _, err := l.Begin(ctx, "blocked", ScopeCheck, 1000, false); !errors.Is(err, ErrPriorityReserved) {
+		t.Fatalf("check: %v", err)
+	}
+	if _, err := l.BeginMaintainerFor(ctx, "claude", "direct", 1000, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"manual", "daily"} {
+		if err := db.Write(ctx, func(tx *store.Tx) error {
+			return store.Insert(ctx, tx, &store.ReflectionRun{RunID: kind, TriggerKind: kind,
+				BusinessDay: l.windowKey(c.Now()), CutoffAt: c.Now(), State: "succeeded", InputSnapshot: json.RawMessage("{}")})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		err := check()
+		if (kind == "manual" && !errors.Is(err, ErrPriorityReserved)) || (kind == "daily" && err != nil) {
+			t.Fatalf("%s: %v", kind, err)
+		}
+	}
+}
+
+func TestPriorityEmergencyAndHardLimit(t *testing.T) {
+	l, _, _ := setup(t, map[Scope]int64{ScopeTotal: 100_000})
+	ctx := context.Background()
+	if _, err := l.Begin(ctx, "old", ScopeCheck, 41_000, false); err != nil {
+		t.Fatal(err)
+	}
+	l.cfg.PriorityGuardEnabled = true
+	if _, err := l.Begin(ctx, "ordinary", ScopePrivate, 1000, false); !errors.Is(err, ErrPriorityReserved) {
+		t.Fatal(err)
+	}
+	if _, err := l.BeginMaintainerFor(ctx, "claude", "last", 1000, false); err != nil {
+		t.Fatal(err)
+	}
+	var insufficient *ErrInsufficient
+	if _, err := l.BeginMaintainerFor(ctx, "claude", "extra", 1000, false); !errors.As(err, &insufficient) {
+		t.Fatal(err)
+	}
+}

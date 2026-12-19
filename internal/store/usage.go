@@ -208,3 +208,28 @@ func (t *Tx) MarkReservationRunKnown(ctx context.Context, attID string, runNo in
 func (t *Tx) ReservationRuns(ctx context.Context, attID string) ([]ReservationRun, error) {
 	return list[ReservationRun](t.q(ctx), "run_no", 0, "att_id = ?", attID)
 }
+
+// WindowCharges 按尝试合并实耗和未结算预留，再按范围汇总。没有预留的实耗也计入。
+func (t *Tx) WindowCharges(ctx context.Context, window string) (map[string]int64, error) {
+	var rows []struct {
+		Scope  string
+		Charge int64
+	}
+	err := t.q(ctx).Raw(`
+		WITH charges AS (
+			SELECT scope, att_id, weighted AS used, 0 AS reserved
+			FROM usage_requests WHERE window_key = ?
+			UNION ALL
+			SELECT scope, att_id, 0, total
+			FROM reservations WHERE window_key = ? AND state = 'open'
+		), attempts AS (
+			SELECT scope, att_id, MAX(SUM(used), MAX(reserved)) AS charge
+			FROM charges GROUP BY scope, att_id
+		)
+		SELECT scope, SUM(charge) AS charge FROM attempts GROUP BY scope`, window, window).Scan(&rows).Error
+	out := make(map[string]int64, len(rows))
+	for _, row := range rows {
+		out[row.Scope] = row.Charge
+	}
+	return out, err
+}

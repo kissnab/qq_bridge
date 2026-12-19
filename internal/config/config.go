@@ -246,16 +246,55 @@ func dur(d time.Duration) Duration { return Duration{d} }
 
 // ReflectConfig 控制阶段摘要、每日复盘与阅读版导出。
 type ReflectConfig struct {
-	Enabled          bool   `toml:"enabled" json:"enabled"`
-	CutoffTime       string `toml:"cutoff_time" json:"cutoff_time"`
-	MinEpisodeMsgs   int    `toml:"min_episode_msgs" json:"min_episode_msgs"`
-	MaxEpisodesInCtx int    `toml:"max_episodes_in_ctx" json:"max_episodes_in_ctx"`
-	MaxSelfChars     int    `toml:"max_self_chars" json:"max_self_chars"`
-	ExportDir        string `toml:"export_dir" json:"export_dir"`
+	DailyBriefToMaintainer bool   `toml:"daily_brief_to_maintainer" json:"daily_brief_to_maintainer"`
+	Enabled                bool   `toml:"enabled" json:"enabled"`
+	CutoffTime             string `toml:"cutoff_time" json:"cutoff_time"`
+	MinEpisodeMsgs         int    `toml:"min_episode_msgs" json:"min_episode_msgs"`
+	MaxEpisodesInCtx       int    `toml:"max_episodes_in_ctx" json:"max_episodes_in_ctx"`
+	MaxSelfChars           int    `toml:"max_self_chars" json:"max_self_chars"`
+	ExportDir              string `toml:"export_dir" json:"export_dir"`
 }
 
-// Config 是 config.toml 的全部内容。字段的初始值见各模块文件的“配置”一节。
+type AutonomyConfig struct {
+	Enabled                bool     `toml:"enabled" json:"enabled"`
+	AttentionEnabled       bool     `toml:"attention_enabled" json:"attention_enabled"`
+	PlansEnabled           bool     `toml:"plans_enabled" json:"plans_enabled"`
+	FreeTimeEnabled        bool     `toml:"free_time_enabled" json:"free_time_enabled"`
+	ActiveSendEnabled      bool     `toml:"active_send_enabled" json:"active_send_enabled"`
+	ApprovalEnabled        bool     `toml:"approval_enabled" json:"approval_enabled"`
+	AttentionAllowChats    []string `toml:"attention_allow_chats" json:"attention_allow_chats"`
+	PlanAllowChats         []string `toml:"plan_allow_chats" json:"plan_allow_chats"`
+	ActiveSendAllowChats   []string `toml:"active_send_allow_chats" json:"active_send_allow_chats"`
+	CheckMinInterval       Duration `toml:"check_min_interval" json:"check_min_interval"`
+	CheckMaxInterval       Duration `toml:"check_max_interval" json:"check_max_interval"`
+	CheckDefaultInterval   Duration `toml:"check_default_interval" json:"check_default_interval"`
+	CheckPerChatDaily      int      `toml:"check_per_chat_daily" json:"check_per_chat_daily"`
+	CheckGlobalDaily       int      `toml:"check_global_daily" json:"check_global_daily"`
+	CheckSpeakCooldown     Duration `toml:"check_speak_cooldown" json:"check_speak_cooldown"`
+	ActiveSendGlobalDaily  int      `toml:"active_send_global_daily" json:"active_send_global_daily"`
+	ActiveSendPerChatDaily int      `toml:"active_send_per_chat_daily" json:"active_send_per_chat_daily"`
+	PlanMaxActive          int      `toml:"plan_max_active" json:"plan_max_active"`
+	PlanMaxPerChat         int      `toml:"plan_max_per_chat" json:"plan_max_per_chat"`
+	PlanDailyGlobal        int      `toml:"plan_daily_global" json:"plan_daily_global"`
+	PlanDailyPerChat       int      `toml:"plan_daily_per_chat" json:"plan_daily_per_chat"`
+	PlanNoReplyLimit       int      `toml:"plan_no_reply_limit" json:"plan_no_reply_limit"`
+	ApprovalExpireDays     int      `toml:"approval_expire_days" json:"approval_expire_days"`
+}
+
+type ScheduleConfig struct {
+	Enabled            bool     `toml:"enabled" json:"enabled"`
+	QuietHours         string   `toml:"quiet_hours" json:"quiet_hours"`
+	QuietAllowMentions bool     `toml:"quiet_allow_mentions" json:"quiet_allow_mentions"`
+	FreeTimeSlots      []string `toml:"free_time_slots" json:"free_time_slots"`
+}
+
+// Config 是 config.toml 的全部内容。
 type Config struct {
+	Autonomy AutonomyConfig `toml:"autonomy" json:"autonomy"`
+	Schedule ScheduleConfig `toml:"schedule" json:"schedule"`
+	Usage struct {
+		Limits map[string]int64 `toml:"limits" json:"limits"`
+	} `toml:"usage" json:"usage"`
 	Reflect ReflectConfig `toml:"reflect" json:"reflect"`
 	Identity struct {
 		SelfQQ       int64    `toml:"self_qq" json:"self_qq"`
@@ -368,6 +407,26 @@ type EmbeddingConfig struct {
 // Defaults 返回所有初始值。config.toml 中没写的项保持这些值。
 func Defaults() Config {
 	var c Config
+	c.Autonomy.AttentionAllowChats = []string{}
+	c.Autonomy.PlanAllowChats = []string{}
+	c.Autonomy.ActiveSendAllowChats = []string{}
+	c.Autonomy.CheckMinInterval = dur(15 * time.Minute)
+	c.Autonomy.CheckMaxInterval = dur(6 * time.Hour)
+	c.Autonomy.CheckDefaultInterval = dur(60 * time.Minute)
+	c.Autonomy.CheckPerChatDaily = 12
+	c.Autonomy.CheckGlobalDaily = 40
+	c.Autonomy.CheckSpeakCooldown = dur(30 * time.Minute)
+	c.Autonomy.ActiveSendGlobalDaily = 8
+	c.Autonomy.ActiveSendPerChatDaily = 3
+	c.Autonomy.PlanMaxActive = 30
+	c.Autonomy.PlanMaxPerChat = 5
+	c.Autonomy.PlanDailyGlobal = 6
+	c.Autonomy.PlanDailyPerChat = 2
+	c.Autonomy.PlanNoReplyLimit = 2
+	c.Autonomy.ApprovalExpireDays = 7
+	c.Schedule.QuietHours = "23:30-07:30"
+	c.Schedule.FreeTimeSlots = []string{"10:30", "16:30", "21:30"}
+	c.Usage.Limits = map[string]int64{"plan": 250_000, "check": 300_000, "check_floor": 150_000, "free_time": 200_000}
 	c.Identity.Names = []string{"c小姐", "c 小姐", "C小姐", "C 小姐"}
 	c.Identity.Timezone = "Asia/Shanghai"
 	c.Paths.Data = "data"
@@ -446,6 +505,11 @@ func Load(path string) (Config, error) {
 	if und := md.Undecoded(); len(und) > 0 {
 		return c, fmt.Errorf("配置中有不认识的项：%v", und)
 	}
+	if !c.Autonomy.Enabled {
+		a := &c.Autonomy
+		a.AttentionEnabled, a.PlansEnabled, a.FreeTimeEnabled = false, false, false
+		a.ActiveSendEnabled, a.ApprovalEnabled, c.Reflect.DailyBriefToMaintainer = false, false, false
+	}
 	return c, c.Validate()
 }
 
@@ -453,6 +517,53 @@ func Load(path string) (Config, error) {
 func (c Config) Validate() error {
 	var errs []error
 	bad := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
+	a := c.Autonomy
+	for _, d := range []time.Duration{a.CheckMinInterval.Duration, a.CheckDefaultInterval.Duration, a.CheckMaxInterval.Duration} {
+		if d < time.Minute || d%time.Minute != 0 {
+			bad("autonomy 查看间隔必须为至少一分钟的整分钟数")
+			break
+		}
+	}
+	if a.CheckGlobalDaily < 0 || a.CheckPerChatDaily < 0 || a.ActiveSendGlobalDaily < 0 || a.ActiveSendPerChatDaily < 0 || a.CheckSpeakCooldown.Duration < 0 {
+		bad("autonomy 查看和主动发送次数上限、冷却时间不能为负")
+	}
+	if a.CheckMinInterval.Duration > a.CheckDefaultInterval.Duration || a.CheckDefaultInterval.Duration > a.CheckMaxInterval.Duration {
+		bad("autonomy 要求 0 < check_min_interval <= check_default_interval <= check_max_interval")
+	}
+	for _, chats := range [][]string{a.AttentionAllowChats, a.PlanAllowChats, a.ActiveSendAllowChats} {
+		for _, chat := range chats {
+			if _, _, err := core.ParseChat(core.ChatKey(chat)); err != nil {
+				bad("autonomy 白名单无效：%v", err)
+			}
+		}
+	}
+	validTime := func(s string) bool {
+		_, err := time.Parse("15:04", s)
+		return len(s) == 5 && err == nil
+	}
+	start, end, ok := strings.Cut(c.Schedule.QuietHours, "-")
+	if !ok || !validTime(start) || !validTime(end) || start == end {
+		bad("schedule.quiet_hours 需要不同的起止时间 HH:MM-HH:MM")
+	}
+	for _, slot := range c.Schedule.FreeTimeSlots {
+		if !validTime(slot) {
+			bad("schedule.free_time_slots 无效：%q", slot)
+		}
+	}
+	for scope, limit := range c.Usage.Limits {
+		switch scope {
+		case "plan", "check", "check_floor", "free_time", "private", "mention", "follow_up", "reflection", "maintenance", "digest", "replay", "total":
+			if limit < 0 {
+				bad("usage.limits.%s 不能为负数", scope)
+			}
+		default:
+			bad("usage.limits 未知范围 %q", scope)
+		}
+	}
+	// 按默认权重，新会话零输入最低预留 2×20000 + 4000 + 7500。
+	if total, ok := c.Usage.Limits["total"]; ok && a.Enabled && total-total/5 < 55_500 {
+		bad("usage.limits.total 扣除直接聊天保护额后不足以启动新会话")
+	}
 	if c.Identity.SelfQQ <= 0 {
 		bad("identity.self_qq 未填写")
 	}

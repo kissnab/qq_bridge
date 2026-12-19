@@ -121,7 +121,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		valError string
 	)
 	if exists {
-		loaded, err := config.Load(cfgPath)
+		loaded, err := validateRawTOML(rawBytes)
 		cfg = loaded
 		if err != nil {
 			valid = false

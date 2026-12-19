@@ -79,6 +79,7 @@ func (nopAlerts) Resolve(context.Context, string)                              {
 
 // Deps 是 Processor 的依赖。没有提供的使用空实现。
 type Deps struct {
+	OnEpochChanged func(context.Context, *store.Tx, core.ChatKey, int64) error
 	DB       *store.DB
 	Channel  Channel
 	Identity core.Identity
@@ -133,20 +134,7 @@ func New(d Deps) *Processor {
 
 // EnsureMaintainerChat 让维护者私聊总是准入（01 §5.2）。
 func (p *Processor) EnsureMaintainerChat(ctx context.Context) error {
-	k := p.d.Identity.MaintainerChat()
-	now := p.d.Clock.Now()
-	return p.d.DB.Write(ctx, func(tx *store.Tx) error {
-		c, err := tx.EnsureChat(ctx, k, core.ChatPrivate, "", now)
-		if err != nil {
-			return err
-		}
-		if c.Status != store.ChatActive {
-			if _, _, err := tx.SetChatStatus(ctx, k, store.ChatActive, "config", now); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	return p.SetStatus(ctx, p.d.Identity.MaintainerChat(), store.ChatActive, "config")
 }
 
 func (p *Processor) decide(ctx context.Context, tx *store.Tx, subjType, subjID, outcome string, reason core.ReasonCode, detail map[string]any) error {
@@ -556,6 +544,13 @@ func (p *Processor) handleRequest(ctx context.Context, e onebot.Event) {
 
 // SetStatus 改变会话的准入状态（12 的 /allow、/deny，以及退群通知）。离开 active 时在同一个事务中调用各模块的停用回调（01 §5.2）。
 func (p *Processor) SetStatus(ctx context.Context, k core.ChatKey, st store.ChatStatus, by string) error {
+	return p.d.DB.Write(ctx, func(tx *store.Tx) error {
+		return p.SetStatusTx(ctx, tx, k, st, by, p.d.Clock.Now())
+	})
+}
+
+// SetStatusTx 在调用方的写事务内完成准入、代次变更和清理回调。
+func (p *Processor) SetStatusTx(ctx context.Context, tx *store.Tx, k core.ChatKey, st store.ChatStatus, by string, now time.Time) error {
 	if p.d.Identity.IsMaintainerChat(k) && st != store.ChatActive {
 		return errors.New("维护者私聊始终准入，不能停用")
 	}
@@ -563,34 +558,36 @@ func (p *Processor) SetStatus(ctx context.Context, k core.ChatKey, st store.Chat
 	if err != nil {
 		return err
 	}
-	now := p.d.Clock.Now()
-	return p.d.DB.Write(ctx, func(tx *store.Tx) error {
-		if _, err := tx.EnsureChat(ctx, k, typ, "", now); err != nil {
+	if _, err := tx.EnsureChat(ctx, k, typ, "", now); err != nil {
+		return err
+	}
+	prev, chat, err := tx.SetChatStatus(ctx, k, st, by, now)
+	if err != nil {
+		return err
+	}
+	if prev == st {
+		return nil
+	}
+	if p.d.OnEpochChanged != nil {
+		if err := p.d.OnEpochChanged(ctx, tx, k, chat.ChatEpoch); err != nil {
 			return err
 		}
-		prev, _, err := tx.SetChatStatus(ctx, k, st, by, now)
-		if err != nil {
-			return err
+	}
+	reason := core.ReasonCode("CHAT_ACTIVATED")
+	if st != store.ChatActive {
+		reason = "CHAT_DEACTIVATED"
+		if st == store.ChatLeft {
+			reason = "CHAT_LEFT"
 		}
-		if prev == st {
-			return nil
-		}
-		reason := core.ReasonCode("CHAT_ACTIVATED")
-		if st != store.ChatActive {
-			reason = "CHAT_DEACTIVATED"
-			if st == store.ChatLeft {
-				reason = "CHAT_LEFT"
-			}
-			if prev == store.ChatActive {
-				for _, h := range p.d.Chats {
-					if err := h.OnDeactivated(ctx, tx, k); err != nil {
-						return err
-					}
+		if prev == store.ChatActive {
+			for _, h := range p.d.Chats {
+				if err := h.OnDeactivated(ctx, tx, k); err != nil {
+					return err
 				}
 			}
 		}
-		return p.decide(ctx, tx, "chat", string(k), string(st), reason, map[string]any{"from": string(prev), "by": by})
-	})
+	}
+	return p.decide(ctx, tx, "chat", string(k), string(st), reason, map[string]any{"from": string(prev), "by": by})
 }
 
 // SetHooks 在创建之后接上发送模块（两者互相引用）。必须在开始处理事件之前调用。
