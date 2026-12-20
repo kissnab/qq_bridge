@@ -79,6 +79,8 @@ func (id Identity) MaintainerChat() ChatKey { return PrivateChat(id.MaintainerQQ
 func (id Identity) IsMaintainerChat(k ChatKey) bool { return k == id.MaintainerChat() }
 
 const (
+	JobFreeTime = "free_time"
+	JobDailyBrief = "daily_brief"
 	JobChatCheck = "chat_check"
 	JobFloorScan = "floor_scan"
 	JobSleepResume = "sleep_resume"

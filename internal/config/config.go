@@ -426,7 +426,7 @@ func Defaults() Config {
 	c.Autonomy.ApprovalExpireDays = 7
 	c.Schedule.QuietHours = "23:30-07:30"
 	c.Schedule.FreeTimeSlots = []string{"10:30", "16:30", "21:30"}
-	c.Usage.Limits = map[string]int64{"plan": 250_000, "check": 300_000, "check_floor": 150_000, "free_time": 200_000}
+	c.Usage.Limits = map[string]int64{"plan": 250_000, "check": 1_000_000, "check_floor": 150_000, "free_time": 200_000}
 	c.Identity.Names = []string{"c小姐", "c 小姐", "C小姐", "C 小姐"}
 	c.Identity.Timezone = "Asia/Shanghai"
 	c.Paths.Data = "data"
@@ -523,6 +523,9 @@ func (c Config) Validate() error {
 			bad("autonomy 查看间隔必须为至少一分钟的整分钟数")
 			break
 		}
+	}
+	if a.PlanMaxActive < 0 || a.PlanMaxPerChat < 0 || a.PlanDailyGlobal < 0 || a.PlanDailyPerChat < 0 || a.PlanNoReplyLimit < 0 {
+		bad("autonomy 计划数量、每日额度和无人回复上限不能为负")
 	}
 	if a.CheckGlobalDaily < 0 || a.CheckPerChatDaily < 0 || a.ActiveSendGlobalDaily < 0 || a.ActiveSendPerChatDaily < 0 || a.CheckSpeakCooldown.Duration < 0 {
 		bad("autonomy 查看和主动发送次数上限、冷却时间不能为负")

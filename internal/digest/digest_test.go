@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/ctxbuild"
@@ -137,5 +138,58 @@ func TestDigestAdmissionWriteFailureRollsBack(t *testing.T) {
 	}
 	if n, err := store.Count[store.Reservation](t.Context(), db, ""); err != nil || n != 0 {
 		t.Fatalf("reservations=%d err=%v", n, err)
+	}
+}
+
+type softCapDriver struct{}
+
+func (softCapDriver) Name() string { return "antigravity" }
+func (softCapDriver) Capabilities() brain.Capabilities {
+	return brain.Capabilities{SupportsResume: true, SupportsSystemFile: true, SupportsHardOutCap: false}
+}
+func (softCapDriver) ReadyCheck() error                { return nil }
+func (softCapDriver) CheckHealth(context.Context) error { return nil }
+func (softCapDriver) Invoke(context.Context, brain.InvokeRequest, brain.InvokeSink) brain.InvokeResult {
+	return brain.InvokeResult{}
+}
+
+type capRunner struct {
+	fakeRunner
+	reg *brain.Registry
+}
+
+func (c *capRunner) Registry() *brain.Registry { return c.reg }
+
+func TestDigestAllowSoftOutCapAndTimeout(t *testing.T) {
+	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "soft.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	reg := brain.NewRegistry(softCapDriver{})
+	r := &capRunner{fakeRunner: fakeRunner{res: brain.Result{OK: true, Text: `{"summary":"ok"}`}}, reg: reg}
+	s := New(db, r, usage.New(db, usage.DefaultConfig(), nil, nil), DefaultConfig(), nil, nil)
+
+	// 默认不允许软输出上限（积压概要路径保持跳过）
+	base := ctxbuild.DigestInput{ForAttempt: "att_soft", Scope: string(usage.ScopeDigest), Provider: "antigravity", Model: "gemini-4-hydrogen-low", System: []byte("s"), Prompt: []byte("p")}
+	if _, err := s.Digest(t.Context(), base); err == nil || len(r.specs) != 0 {
+		t.Fatalf("expected skip without AllowSoftOutCap, err=%v calls=%d", err, len(r.specs))
+	} else {
+		var de *ctxbuild.DigestError
+		if !errors.As(err, &de) || de.Reason != "CTX_DIGEST_SKIPPED" {
+			t.Fatalf("unexpected err: %v", err)
+		}
+	}
+
+	// 开启 AllowSoftOutCap + 自定义超时（summarize 路径兼容 agy）
+	soft := base
+	soft.AllowSoftOutCap = true
+	soft.Timeout = 60 * time.Second
+	out, err := s.Digest(t.Context(), soft)
+	if err != nil || out.Text != `{"summary":"ok"}` || len(r.specs) != 1 {
+		t.Fatalf("out=%+v err=%v calls=%d", out, err, len(r.specs))
+	}
+	if rem := time.Until(r.specs[0].Deadline); rem < 50*time.Second || rem > 65*time.Second {
+		t.Fatalf("expected ~60s deadline, got %v", rem)
 	}
 }

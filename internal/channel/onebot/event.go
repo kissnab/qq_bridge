@@ -32,6 +32,8 @@ type Event struct {
 	MessageType string           `json:"message_type"`
 	SubType     string           `json:"sub_type"`
 	NoticeType  string           `json:"notice_type"`
+	Flag        string           `json:"flag"`
+	Comment     string           `json:"comment"`
 	RequestType string           `json:"request_type"`
 	MetaType    string           `json:"meta_event_type"`
 	Time        int64            `json:"time"`

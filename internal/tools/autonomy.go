@@ -77,7 +77,7 @@ func (p Autonomy) list(ctx context.Context, c gateway.Call) (gateway.Result, err
 	var result gateway.Result
 	for _, st := range rows {
 		result.Items = append(result.Items, gateway.Item{Text: fmt.Sprintf("%s 每 %d 分钟，备注 %s", st.Chat, st.IntervalMin, st.Note),
-			Sources: []string{"attention:"+string(st.Chat)}})
+			Sources: []string{"attention:"+string(st.Chat)+"@"+st.VerID}})
 	}
 	return result, nil
 }

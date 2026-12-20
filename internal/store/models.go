@@ -176,6 +176,14 @@ type ApprovalEvent struct {
 
 func (ApprovalEvent) TableName() string { return "approval_events" }
 
+type AttemptExposure struct {
+	AttID string `gorm:"column:att_id;primaryKey"`
+	ExposureComplete bool `gorm:"column:exposure_complete"`
+	UpdatedAt time.Time `gorm:"column:updated_at;serializer:millis"`
+}
+
+func (AttemptExposure) TableName() string { return "attempt_exposures" }
+
 type Approval struct {
 	ApvID           string    `gorm:"column:apv_id;primaryKey"`
 	Revision        int64     `gorm:"column:revision"`
@@ -194,6 +202,7 @@ type Approval struct {
 	ExpiresAt       time.Time `gorm:"column:expires_at;serializer:millis"`
 	CreatedAt       time.Time `gorm:"column:created_at;serializer:millis"`
 	UpdatedAt       time.Time `gorm:"column:updated_at;serializer:millis"`
+	TargetEpoch     int64     `gorm:"column:target_epoch"`
 }
 
 func (Approval) TableName() string { return "approvals" }

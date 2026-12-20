@@ -261,12 +261,13 @@ func (s *Service) prompt(ctx context.Context, x *Snapshot, self bool) ([]byte, e
 			processed++
 		}
 		x.Episodes = x.Episodes[:processed]
-		for _, id := range x.Notes {
+		for i, id := range x.Notes {
 			v, err := version[store.SelfNoteVersion](ctx, s.DB, id)
 			if err != nil {
 				return nil, err
 			}
 			if !add(left-x.InputBytes/3, "便签 %s %s\n", v.NoteID, v.Content) {
+				x.Notes=x.Notes[:i]
 				break
 			}
 		}
@@ -275,12 +276,13 @@ func (s *Service) prompt(ctx context.Context, x *Snapshot, self bool) ([]byte, e
 		if len(ids) > 0 {
 			reserve = max(x.InputBytes/6, 2500)
 		}
-		for _, id := range x.Diaries {
+		for i, id := range x.Diaries {
 			v, err := version[store.MindDocVersion](ctx, s.DB, id)
 			if err != nil {
 				return nil, err
 			}
 			if !add(left-reserve, "%s %s\n", v.DocID, v.Content) {
+				x.Diaries=x.Diaries[:i]
 				break
 			}
 		}
@@ -339,6 +341,7 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 	aud := audience(r)
 	if !self {
 		aud.Attention = x.Attention
+		aud.Plans = x.Plans
 	}
 	if self {
 		aud.Kind = "self"
@@ -350,6 +353,35 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 	att := core.NewID("att")
 	if k.Name == "reflection_main" && s.Config.Autonomy.Enabled && s.Config.Autonomy.AttentionEnabled {
 		k.Tools = append(append([]string{}, k.Tools...), "attention_set", "attention_list")
+	}
+	if !self {
+		if s.Config.Autonomy.Enabled && s.Config.Autonomy.PlansEnabled {
+			k.Tools = append(append([]string{}, k.Tools...), "plan_create", "plan_update", "plan_cancel", "plan_list")
+		}
+		if err := s.DB.Write(ctx, func(tx *store.Tx) error {
+			log := visibility.ExposureLog{Ctx: ctx, Tx: tx, Att: att, At: s.Clock.Now()}
+			if err := log.BeginAttempt(); err != nil {
+				return err
+			}
+			if x.Self != "" {
+				log.Add("mind_doc", "self", x.Self)
+			}
+			for _, id := range x.Diaries {
+				log.Add("mind_doc", "", id)
+			}
+			for _, id := range x.Notes {
+				log.Add("note", "", id)
+			}
+			for _, id := range x.Memories {
+				log.Add("memory", "", id)
+			}
+			for _, id := range x.Episodes {
+				log.Add("episode", "", id)
+			}
+			return log.Finish()
+		}); err != nil {
+			return err
+		}
 	}
 	open := gateway.OpenSpec{Att: att, Wak: r.WakID, Ses: core.NewID("ses"), BatID: r.BatID, Kind: k.Name, Allowed: k.Tools, MaxCalls: 40,
 		CanWriteBatch: true, Audience: aud, WriteFence: memory.DefaultWriteFence(r.BatID), RollbackToolCall: memory.RollbackToolCallTx,
@@ -366,6 +398,11 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 	if err != nil {
 		return err
 	}
+	return s.invoke(ctx, open, spec, tracker)
+}
+
+func (s *Service) invoke(ctx context.Context, open gateway.OpenSpec, spec brain.RunSpec, tracker *usage.Tracker) error {
+	att := open.Att
 	if tracker != nil {
 		open.Usage, spec.Usage = tracker, tracker
 	}
@@ -381,10 +418,13 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 		}
 	}
 	if res.ErrorClass == brain.ErrContentBlocked {
-		return fmt.Errorf("%s 运行失败 %w", k.Name, errContentBlocked)
+		return fmt.Errorf("%s 运行失败 %w", open.Kind, errContentBlocked)
 	}
-	if !res.OK || len([]rune(strings.TrimSpace(res.Text))) > 1000 {
-		return fmt.Errorf("%s 运行失败 %s", k.Name, res.ErrorClass)
+	if open.Kind == core.JobFreeTime && !res.Delivered() {
+		return errors.New("自由时间未交付")
+	}
+	if !res.OK || open.Kind != core.JobFreeTime && len([]rune(strings.TrimSpace(res.Text))) > 1000 {
+		return fmt.Errorf("%s 运行失败 %s", open.Kind, res.ErrorClass)
 	}
 	return nil
 }
@@ -394,7 +434,7 @@ func (s *Service) commitMemories(ctx context.Context, tx *store.Tx, ses, att str
 	for _, row := range rows {
 		ms = append(ms, memory.DeliveredMemory(row))
 	}
-	if a.Kind == "self" {
+	if a.Kind == "self" || a.Kind == "reflection" && !a.FrozenReflection() {
 		bat = ""
 	}
 	return s.Memory.CommitDeliveredMemoriesTx(ctx, tx, ses, att, a, bat, ms, now)
@@ -442,6 +482,14 @@ func (s *Service) publish(ctx context.Context, r store.ReflectionRun, x Snapshot
 		}
 		if _, err := store.Update[store.Batch](ctx, tx, map[string]any{"state": "published", "committed_at": store.Ms(now), "published_at": store.Ms(now)}, "bat_id=?", r.BatID); err != nil {
 			return err
+		}
+		if r.TriggerKind == "daily" && s.Config.Autonomy.Enabled && s.Config.Reflect.DailyBriefToMaintainer {
+			if _, err := s.Scheduler.Schedule(ctx, tx, scheduler.JobSpec{
+				Kind: core.JobDailyBrief, DedupeKey: "daily_brief:" + r.BusinessDay, OnExists: scheduler.Keep,
+				Payload: r.BusinessDay, DueAt: now, CreatedBy: "08",
+			}); err != nil {
+				return err
+			}
 		}
 		return finishRun(ctx, tx, r, now, len(x.Memories))
 	})

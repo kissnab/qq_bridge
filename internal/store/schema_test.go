@@ -18,13 +18,13 @@ var allModels = []any{
 	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &Media{}, &MediaRef{}, &ChatDigest{},
 	&EntityHead{}, &BatchEntity{}, &BatchEntityOp{}, &EntityPublish{}, &MemoryVersion{}, &Memory{}, &SourceLink{}, &GrantRequest{}, &Grant{}, &MemoryVector{}, &MemoryAccess{}, &SelfNoteVersion{}, &SelfNote{},
 	&EpisodeVersion{}, &Episode{}, &MindDocVersion{}, &MindDoc{}, &MindExportState{}, &ReflectionRun{}, &DailyStat{},
-	&SessionExposure{}, &AttentionVersion{}, &AttentionState{}, &AttentionRuntime{}, &PlanVersion{}, &Plan{}, &PlanContactItem{}, &PlanDispatch{}, &PlanNotification{}, &AutonomyEvent{}, &ApprovalEvent{}, &Approval{}, &ApprovalAction{},
+	&AttemptExposure{}, &SessionExposure{}, &AttentionVersion{}, &AttentionState{}, &AttentionRuntime{}, &PlanVersion{}, &Plan{}, &PlanContactItem{}, &PlanDispatch{}, &PlanNotification{}, &AutonomyEvent{}, &ApprovalEvent{}, &Approval{}, &ApprovalAction{},
 }
 
 func TestModelsMatchSchema(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
-	if LatestVersion() != 16 {
+	if LatestVersion() != 17 {
 		t.Fatalf("schema %d", LatestVersion())
 	}
 	for _, m := range allModels {
@@ -48,6 +48,38 @@ func TestModelsMatchSchema(t *testing.T) {
 	}
 }
 
+func TestUpgradeP3B17(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v16.db")
+	w, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (&DB{wsql: w}).migrateTo(ctx, 16); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExecContext(ctx, "INSERT INTO approvals VALUES('a',1,'friend',1,2,'','','pending','','',0,0,0,0,0,1,1)"); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	for range 2 {
+		db, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v, err := db.SchemaVersion(ctx); err != nil || v != 17 {
+			t.Fatal(v, err)
+		}
+		if a, ok, err := Get[Approval](ctx, db, "apv_id='a'"); err != nil || !ok || a.TargetEpoch != 0 {
+			t.Fatal(a, err)
+		}
+		if _, err := Count[AttemptExposure](ctx, db, "1=1"); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+	}
+}
+
 func TestUpgradeAutonomy16(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "v15.db")
@@ -67,6 +99,13 @@ func TestUpgradeAutonomy16(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := (&DB{wsql: w}).migrateTo(ctx, 16); err != nil {
+		t.Fatal(err)
+	}
+	var epoch, complete int
+	if err := w.QueryRowContext(ctx, "SELECT chat_epoch, exposure_complete FROM chats JOIN sessions USING(chat) WHERE ses_id='s'").Scan(&epoch, &complete); err != nil || epoch != 1 || complete != 0 {
+		t.Fatal(epoch, complete, err)
+	}
 	w.Close()
 	for range 2 {
 		db, err := Open(ctx, path)
@@ -81,7 +120,7 @@ func TestUpgradeAutonomy16(t *testing.T) {
 		if err != nil || !ok || s.ExposureComplete {
 			t.Fatalf("session %+v %v", s, err)
 		}
-		if v, err := db.SchemaVersion(ctx); err != nil || v != 16 {
+		if v, err := db.SchemaVersion(ctx); err != nil || v != 17 {
 			t.Fatalf("version %d %v", v, err)
 		}
 		db.Close()

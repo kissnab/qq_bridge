@@ -250,3 +250,33 @@ func TestActiveCoverLeavesPassiveQueued(t *testing.T) {
 		t.Fatal(w, err)
 	}
 }
+
+func TestFreeTimeSharesActiveSlot(t *testing.T) {
+	f := autonomyFixture(t)
+	o := f.o
+	release, err := o.FreeTimeSlot(f.ctx)
+	if release == nil || err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []Kind{KindCheck, KindPlan} {
+		if o.takeSlot(store.Wake{Kind: k.Name, Chat: core.GroupChat(1)}) {
+			t.Fatal(k)
+		}
+	}
+	if !o.takeSlot(store.Wake{Kind: KindPrivate.Name, Chat: f.chat}) {
+		t.Fatal("私聊槽位被占用")
+	}
+	o.releaseSlot(f.chat)
+	release()
+	o.d.Config.Slots = 1
+	r := f.enqueue(f.msg("优先私聊"))
+	if err := f.db.Write(f.ctx, func(tx *store.Tx) error {
+		_, err := store.Update[store.Wake](f.ctx, tx, map[string]any{"not_before": 0}, "wak_id=?", r.Wake)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if release, err := o.FreeTimeSlot(f.ctx); err != nil || release != nil {
+		t.Fatal("未让出单槽", err)
+	}
+}

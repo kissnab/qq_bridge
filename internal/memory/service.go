@@ -86,6 +86,7 @@ func ConfigFromEmbedding(ec config.EmbeddingConfig) Config {
 
 // Service 是记忆与公开授权的核心业务服务。
 type Service struct {
+	PublishPlanTx func(context.Context, *store.Tx, store.BatchEntity, time.Time) error
 	PublishAttentionTx func(context.Context, *store.Tx, store.BatchEntity, time.Time) error
 	OnPublished func(context.Context, *store.Tx) error
 	db    *store.DB
@@ -242,6 +243,12 @@ func RollbackToolCallTx(ctx context.Context, tx *store.Tx, batID, tcID string) e
 	if _, err := store.Delete[store.BatchEntityOp](ctx, tx, "bat_id = ? AND tc_id = ?", batID, tcID); err != nil {
 		return err
 	}
+	if _, err := store.Delete[store.PlanContactItem](ctx, tx, "ver_id IN (SELECT ver_id FROM plan_versions WHERE bat_id=? AND tc_id=?)", batID, tcID); err != nil {
+		return err
+	}
+	if _, err := store.Delete[store.PlanVersion](ctx, tx, "bat_id=? AND tc_id=?", batID, tcID); err != nil {
+		return err
+	}
 	// 删除该 tc_id 产生的 memory_versions 与 source_links
 	mvs, err := store.List[store.MemoryVersion](ctx, tx, "", 0, "bat_id = ? AND tc_id = ?", batID, tcID)
 	if err != nil {
@@ -286,7 +293,7 @@ func (s *Service) PublishEntitiesTx(ctx context.Context, tx *store.Tx, batID str
 	if batID == "" {
 		return 0, nil
 	}
-	ents, err := store.List[store.BatchEntity](ctx, tx, "entity_type, entity_id", 0, "bat_id = ? AND entity_type IN ?", batID, []string{"memory", "self_note", "mind_doc", "attention"})
+	ents, err := store.List[store.BatchEntity](ctx, tx, "entity_type, entity_id", 0, "bat_id = ? AND entity_type IN ?", batID, []string{"memory", "self_note", "mind_doc", "attention", "plan"})
 	if err != nil || len(ents) == 0 {
 		return 0, err
 	}
@@ -340,6 +347,14 @@ func (s *Service) PublishEntitiesTx(ctx context.Context, tx *store.Tx, batID str
 	published := 0
 	for _, be := range ents {
 		switch be.EntityType {
+		case "plan":
+			if s.PublishPlanTx == nil {
+				return 0, ErrWriteFenced
+			}
+			if err := s.PublishPlanTx(ctx, tx, be, now); err != nil {
+				return 0, err
+			}
+			published++
 		case "attention":
 			if s.PublishAttentionTx == nil {
 				return 0, ErrWriteFenced

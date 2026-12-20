@@ -478,15 +478,13 @@ func (c *Client) deliver(r Response) {
 	if ok {
 		delete(c.waiters, r.Echo)
 		ch, late = p.ch, p.late
+		// 单次响应、带缓冲通道。在超时分支观察到 waiter 被移除前完成投递。
+		if ch != nil {
+			ch <- r
+			late = nil
+		}
 	}
 	c.mu.Unlock()
-	if !ok {
-		return
-	}
-	if ch != nil {
-		ch <- r
-		return
-	}
 	if late != nil {
 		go late(r)
 	}

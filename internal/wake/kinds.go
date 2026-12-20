@@ -32,7 +32,7 @@ func ChatKinds() []string { return []string{KindPrivate.Name, KindMention.Name, 
 var (
 	KindPlan           = Kind{Name: "chat_plan", Priority: 4, Scope: usage.ScopePlan, Tools: chatTools}
 	KindCheck          = Kind{Name: "chat_check", Priority: 6, Scope: usage.ScopeCheck, Tools: chatTools}
-	KindFreeTime       = Kind{Name: "free_time", Priority: 7, Scope: usage.ScopeFreeTime, Tools: []string{"attention_set", "attention_list"}}
+	KindFreeTime       = Kind{Name: "free_time", Priority: 7, Scope: usage.ScopeFreeTime, Tools: []string{"memory_search", "note_save", "mind_write"}}
 	KindReflectionMain = Kind{Name: "reflection_main", Priority: 8, Scope: usage.ScopeReflection, Tools: []string{"memory_search", "memory_save", "note_archive", "mind_write", "history_search"}}
 	KindReflectionSelf = Kind{Name: "reflection_self", Priority: 8, Scope: usage.ScopeReflection, Tools: []string{"memory_search", "mind_write"}}
 	KindPrivate        = Kind{Name: "chat_private", Priority: 2, Scope: usage.ScopePrivate, Quiet: 3 * time.Second, MaxWait: 10 * time.Second, Tools: chatTools}

@@ -179,3 +179,25 @@ func (o *Orchestrator) CheckHealthyTx(ctx context.Context, tx *store.Tx) bool {
 	bs, err := o.brain.effectiveIn(ctx, tx, snap.Provider)
 	return err == nil && bs.State == BrainHealthy
 }
+
+// FreeTimeSlot 与聊天调度共用同一槽位表。返回 nil 表示稍后再试。
+func (o *Orchestrator) FreeTimeSlot(ctx context.Context) (func(), error) {
+	const key core.ChatKey = "free_time"
+	if !o.takeSlot(store.Wake{Chat: key, Kind: KindFreeTime.Name}) {
+		return nil, nil
+	}
+	release := func() {
+		o.releaseSlot(key)
+		o.wakeUp()
+	}
+	if o.d.Config.Slots == 1 {
+		n, err := store.Count[store.Wake](ctx, o.d.DB,
+			"state IN ? AND not_before<=? AND priority<?", []string{StateQueued, StateDeferred},
+			store.Ms(o.d.Clock.Now()), KindFreeTime.Priority)
+		if err != nil || n > 0 {
+			release()
+			return nil, err
+		}
+	}
+	return release, nil
+}

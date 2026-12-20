@@ -212,6 +212,18 @@ func (g *Gateway) MaxTimeout() time.Duration {
 	return d
 }
 
+// DisableKind 在生产工具注册完成后移除未开启活动的全部权限。
+func (g *Gateway) DisableKind(kind string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for name, def := range g.tools {
+		if slices.Contains(def.Kinds, kind) {
+			def.Kinds = slices.DeleteFunc(slices.Clone(def.Kinds), func(k string) bool { return k == kind })
+			g.tools[name] = def
+		}
+	}
+}
+
 // Open 为一次尝试签发令牌（05 §3.2）：32 字节随机数；只保存哈希。返回令牌和本次实际开放的工具（唤醒类型允许、并且已登记）。
 // 没有可开放的工具时返回空令牌，这次运行不带 MCP。
 func (g *Gateway) Open(spec OpenSpec) (string, []string) {
@@ -321,6 +333,7 @@ func (g *Gateway) handler(a *attempt, t ToolDef) mcp.ToolHandler {
 const maxArgsBytes = 16 << 10
 
 type deliveredPayload struct {
+	sources []string
 	backfill []BackfillMeta
 	text       string
 	images     []ImagePart
@@ -335,6 +348,10 @@ func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.Raw
 	defer a.mu.Unlock()
 	now := g.clock.Now()
 	s := a.spec
+	// MCP HTTP 请求不会继承模型运行的 context。
+	if s.Kind == core.JobFreeTime {
+		ctx = core.WithoutQQ(ctx)
+	}
 	tc := store.ToolCall{ID: core.NewID("tc"), AttID: s.Att, WakID: s.Wak, Chat: s.Chat, Tool: t.Name, Args: clipArgs(args), Status: "ok",
 		Meta: map[string]any{}, VersionIDs: json.RawMessage(`[]`), StartedAt: now}
 	var payload deliveredPayload
@@ -497,11 +514,55 @@ func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.To
 	}
 
 	// IMG-04 复核 & V-C03 & M-C03/M-C04：在同一写事务内完成交付前撤回/归属复查与会话级接触集持久登记（session_injections）
-	needImgTx := len(payload.imgSources) > 0 && (a.spec.VisibilityTx != nil || a.spec.Ses != "")
-	needMemTx := len(payload.memories) > 0 && (a.spec.CommitMemoriesTx != nil || a.spec.Ses != "")
-	if needImgTx || needMemTx || len(payload.backfill) > 0 {
+	needImgTx := len(payload.imgSources) > 0 && (a.spec.VisibilityTx != nil || a.spec.Ses != "" || a.spec.Kind == "free_time" || a.spec.Kind == "reflection_main")
+	needMemTx := len(payload.memories) > 0 && (a.spec.CommitMemoriesTx != nil || a.spec.Ses != "" || a.spec.Kind == "free_time" || a.spec.Kind == "reflection_main")
+	track := tc.Tool == "history_search" || tc.Tool == "plan_list" || tc.Tool == "attention_list"
+	if needImgTx || needMemTx || len(payload.backfill) > 0 || track && len(payload.sources) > 0 {
 		now := g.clock.Now()
 		err := g.db.Write(ctx, func(tx *store.Tx) error {
+			log := visibility.ExposureLog{Ctx: ctx, Tx: tx, Ses: visibility.ExposureKey(a.spec.Kind, a.spec.Ses, a.spec.Att), Att: a.spec.Att, At: now}
+			for _, dm := range payload.memories {
+				log.Add("memory", dm.MemID, dm.VerID)
+			}
+			imageSources := 0
+			for _, src := range payload.imgSources {
+				if ref, ok := strings.CutPrefix(src, "msg:"); ok {
+					log.Add("image", ref, "")
+					imageSources++
+				}
+			}
+			if imageSources < len(payload.images) {
+				log.Incomplete = true
+			}
+			versions := make(map[string]string, len(payload.backfill))
+			for _, row := range payload.backfill {
+				versions[fmt.Sprintf("msg:%d", row.MsgSeq)] = row.MsgRef
+			}
+			for _, src := range payload.sources {
+				switch tc.Tool {
+				case "history_search":
+					log.Add("message", strings.TrimPrefix(src, "msg:"), versions[src])
+				case "attention_list":
+					chat, ver, _ := strings.Cut(strings.TrimPrefix(src, "attention:"), "@")
+					log.Add("attention", chat, ver)
+				case "plan_list":
+					if key, ok := strings.CutPrefix(src, "plan:"); ok {
+						id, ver, _ := strings.Cut(key, "@")
+						if a.spec.Audience.Kind != "maintainer" && a.spec.Kind != "reflection_main" && a.spec.Kind != "free_time" {
+							p, found, err := store.Get[store.PlanVersion](ctx, tx, `plan_id=? AND ver_id=? AND target_chat=? AND state='scheduled'
+								AND (ver_id IN (SELECT ver_id FROM plans WHERE state='scheduled') OR ver_id IN
+								(SELECT staged_ver_id FROM batch_entities WHERE bat_id=? AND entity_type='plan'))`, id, ver, a.spec.Chat, a.spec.BatID)
+							if err != nil || !found || !visibility.PlanVisible(ctx, tx, id, ver, p.ExposureComplete, a.spec.Chat) {
+								return errVisibilityDenied
+							}
+						}
+						log.Add("plan", id, ver)
+					}
+				}
+			}
+			if err := log.Finish(); err != nil {
+				return err
+			}
 			if len(payload.backfill) > 0 {
 				if a.spec.VisibilityTx != nil {
 					src := make([]string, 0, len(payload.backfill))
@@ -680,8 +741,12 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 	}
 
 	// 先逐条拼入纯文字项，精确跟踪未被 maxResultTokens 截断淘汰的记忆交付集（M-C03）
+	var sources []string
 	var backfill []BackfillMeta
 	addBackfill := func(it validItem, delivered string) {
+		if delivered != "" {
+			sources = append(sources, it.sources...)
+		}
 		if it.backfill == nil || delivered == "" {
 			return
 		}
@@ -765,7 +830,7 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 	if text == "" && len(imgs) == 0 {
 		text = controlText[CtlNotFound]
 	}
-	return deliveredPayload{backfill: backfill, text: text, images: imgs, imgSources: imgSources, memories: memories, imgTokens: imgTokens}, withheldNoSrc, withheldVis
+	return deliveredPayload{sources: sources, backfill: backfill, text: text, images: imgs, imgSources: imgSources, memories: memories, imgTokens: imgTokens}, withheldNoSrc, withheldVis
 }
 
 // tokens 和 04 的估算一致：按字节数的一半（00 §6.4）。

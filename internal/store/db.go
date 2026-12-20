@@ -41,7 +41,16 @@ type DB struct {
 }
 
 // Tx 是一个写事务。只能在 DB.Write 的回调中使用。
-type Tx struct{ g *gorm.DB }
+type Tx struct {
+	g *gorm.DB
+	rollbackAudit []Decision
+}
+
+// AuditDecision 即使调用方因拒绝操作回滚，仍保留安全审计。
+func (t *Tx) AuditDecision(ctx context.Context, d Decision) error {
+	t.rollbackAudit = append(t.rollbackAudit, d)
+	return t.InsertDecision(ctx, d)
+}
 
 // ErrSchemaNewer 表示数据库版本高于程序版本，拒绝启动（00 §4.2）。
 var ErrSchemaNewer = errors.New("数据库版本高于程序版本")
@@ -135,7 +144,19 @@ func (db *DB) Write(ctx context.Context, fn func(*Tx) error) error {
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return db.w.WithContext(ctx).Transaction(func(g *gorm.DB) error { return fn(&Tx{g}) })
+	var tx Tx
+	err := db.w.WithContext(ctx).Transaction(func(g *gorm.DB) error {
+		tx.g = g
+		return fn(&tx)
+	})
+	if err != nil && len(tx.rollbackAudit) > 0 {
+		c := context.WithoutCancel(ctx)
+		audit := Tx{g: db.w}
+		for _, d := range tx.rollbackAudit {
+			err = errors.Join(err, audit.InsertDecision(c, d))
+		}
+	}
+	return err
 }
 
 // q 返回事务中带 ctx 的查询。

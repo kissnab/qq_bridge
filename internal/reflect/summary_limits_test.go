@@ -19,11 +19,19 @@ import (
 type summaryRunner struct {
 	class brain.ErrorClass
 	calls int
+	text  string
+	reg   *brain.Registry
 }
+
+func (r *summaryRunner) Registry() *brain.Registry { return r.reg }
 
 func (r *summaryRunner) Run(ctx context.Context, spec brain.RunSpec) brain.Result {
 	r.calls++
-	return brain.Result{OK: r.class == brain.ErrNone, ErrorClass: r.class, Text: `{"summary":"摘要"}`}
+	txt := r.text
+	if txt == "" {
+		txt = `{"summary":"摘要"}`
+	}
+	return brain.Result{OK: r.class == brain.ErrNone, ErrorClass: r.class, Text: txt}
 }
 
 func summaryFixture(t *testing.T, limit int64) (*Service, *fake, *summaryRunner) {
@@ -32,7 +40,7 @@ func summaryFixture(t *testing.T, limit int64) (*Service, *fake, *summaryRunner)
 	s.Config.Reflect.MinEpisodeMsgs = 1
 	cfg := usage.DefaultConfig()
 	cfg.Limits[usage.ScopeDigest] = limit
-	r := &summaryRunner{}
+	r := &summaryRunner{reg: brain.NewRegistry(fakeSoftDriver{name: "claude", hardCap: true}, fakeSoftDriver{name: "antigravity", hardCap: false})}
 	s.Digest = digest.New(s.DB, r, usage.New(s.DB, cfg, f, nil), digest.DefaultConfig(), f, nil)
 	return s, f, r
 }
@@ -174,5 +182,36 @@ func TestConcurrentSummaryProbeIsSingleAndModelScoped(t *testing.T) {
 	var deferred *scheduler.DeferError
 	if r.calls != 4 || errors.As(first, &deferred) == errors.As(second, &deferred) || !deferred.Until.Equal(f.now.Add(5*time.Minute)) {
 		t.Fatalf("calls=%d errors=(%v, %v)", r.calls, first, second)
+	}
+}
+
+type fakeSoftDriver struct {
+	name    string
+	hardCap bool
+}
+
+func (d fakeSoftDriver) Name() string { return d.name }
+func (d fakeSoftDriver) Capabilities() brain.Capabilities {
+	return brain.Capabilities{SupportsHardOutCap: d.hardCap}
+}
+func (d fakeSoftDriver) ReadyCheck() error                { return nil }
+func (d fakeSoftDriver) CheckHealth(context.Context) error { return nil }
+func (d fakeSoftDriver) Invoke(context.Context, brain.InvokeRequest, brain.InvokeSink) brain.InvokeResult {
+	return brain.InvokeResult{}
+}
+
+func TestSummaryCompatibleWithAntigravityAndFencedJSON(t *testing.T) {
+	s, _, r := summaryFixture(t, 300_000)
+	s.Config.Brain.Provider = "antigravity"
+	s.Config.Brain.DigestProvider = ""
+	s.Config.Brain.Antigravity.ModelDigest = "gemini-4-hydrogen-low"
+	r.text = "```json\n{\"summary\":\"聊了周末安排\",\"topics\":[\"周末\"]}\n```"
+	addSummarySession(t, s, "agy_ses")
+	if j := runSummary(t, s, "agy_ses"); j.State != "done" || r.calls != 1 {
+		t.Fatalf("job=%+v calls=%d", j, r.calls)
+	}
+	ep := get[store.Episode](t, s, "ses_id=?", "agy_ses")
+	if ep.Summary != "聊了周末安排" || len(ep.Topics) != 1 || ep.Topics[0] != "周末" {
+		t.Fatalf("unexpected episode: %+v", ep)
 	}
 }

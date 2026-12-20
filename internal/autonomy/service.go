@@ -196,12 +196,16 @@ func (s *Service) ListForCall(ctx context.Context, call gateway.Call) ([]store.A
 }
 
 func (s *Service) List(ctx context.Context, kind string) ([]store.AttentionState, error) {
+	return s.ListAttention(ctx, s.DB, kind)
+}
+
+func (s *Service) ListAttention(ctx context.Context, qh store.Querier, kind string) ([]store.AttentionState, error) {
 	if !s.Enabled() || !Internal(kind) {
 		return nil, ErrDenied
 	}
 	q := "EXISTS (SELECT 1 FROM chats c WHERE c.chat = attention_state.chat AND c.chat_epoch = attention_state.chat_epoch AND c.status = 'active' AND c.type = 'group')"
 	if list := s.Config.Autonomy.AttentionAllowChats; len(list) != 0 {
-		return store.List[store.AttentionState](ctx, s.DB, "chat", 0, q+" AND chat IN ?", list)
+		return store.List[store.AttentionState](ctx, qh, "chat", 0, q+" AND chat IN ?", list)
 	}
-	return store.List[store.AttentionState](ctx, s.DB, "chat", 0, q)
+	return store.List[store.AttentionState](ctx, qh, "chat", 0, q)
 }

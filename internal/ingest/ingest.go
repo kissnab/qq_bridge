@@ -535,8 +535,14 @@ func (p *Processor) otherNotice(ctx context.Context, e onebot.Event) {
 	}
 }
 
-// handleRequest：P1 只记录并告警，由维护者在手机上处理（01 §5.9、12 §9）。不保存申请附带的说明。
+// handleRequest 仅在审核开启时保存申请，关闭时保留 P1 手机处理流程。
 func (p *Processor) handleRequest(ctx context.Context, e onebot.Event) {
+	if p.approvalEnabled() {
+		if err := p.collectApproval(ctx, e); err != nil {
+			p.d.Log.Error("保存申请失败")
+		}
+		return
+	}
 	p.decideNow(ctx, "request", e.RequestType, "received", "REQUEST_RECEIVED", map[string]any{"request_type": e.RequestType, "sub_type": e.SubType})
 	p.d.Alerts.Open(ctx, "request", "request:"+e.RequestType+":"+strconv.FormatInt(e.UserID, 10)+":"+strconv.FormatInt(e.GroupID, 10), "normal",
 		map[string]any{"request_type": e.RequestType})
@@ -544,9 +550,25 @@ func (p *Processor) handleRequest(ctx context.Context, e onebot.Event) {
 
 // SetStatus 改变会话的准入状态（12 的 /allow、/deny，以及退群通知）。离开 active 时在同一个事务中调用各模块的停用回调（01 §5.2）。
 func (p *Processor) SetStatus(ctx context.Context, k core.ChatKey, st store.ChatStatus, by string) error {
-	return p.d.DB.Write(ctx, func(tx *store.Tx) error {
+	var full bool
+	err := p.d.DB.Write(ctx, func(tx *store.Tx) error {
+		typ, _, _ := core.ParseChat(k)
+		if typ == core.ChatGroup && st == store.ChatActive {
+			ok, err := groupCapacity(ctx, tx, k)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				full = true
+				return p.decide(ctx, tx, "chat", string(k), "denied", "APPROVAL_CAPACITY_LIMIT", nil)
+			}
+		}
 		return p.SetStatusTx(ctx, tx, k, st, by, p.d.Clock.Now())
 	})
+	if err == nil && full {
+		return errors.New("APPROVAL_CAPACITY_LIMIT")
+	}
+	return err
 }
 
 // SetStatusTx 在调用方的写事务内完成准入、代次变更和清理回调。
@@ -554,7 +576,7 @@ func (p *Processor) SetStatusTx(ctx context.Context, tx *store.Tx, k core.ChatKe
 	if p.d.Identity.IsMaintainerChat(k) && st != store.ChatActive {
 		return errors.New("维护者私聊始终准入，不能停用")
 	}
-	typ, _, err := core.ParseChat(k)
+	typ, id, err := core.ParseChat(k)
 	if err != nil {
 		return err
 	}
@@ -565,8 +587,22 @@ func (p *Processor) SetStatusTx(ctx context.Context, tx *store.Tx, k core.ChatKe
 	if err != nil {
 		return err
 	}
+	if st != store.ChatActive && typ == core.ChatPrivate && p.approvalEnabled() {
+		friend := false
+		if err := tx.TouchPerson(ctx, core.QQPerson(id), "", &friend, now); err != nil {
+			return err
+		}
+	}
 	if prev == st {
-		return nil
+		if st == store.ChatActive || !p.approvalEnabled() {
+			return nil
+		}
+		// 重复停用也是新的决定，必须挡住其间抢占的批准。
+		chat.ChatEpoch++
+		if _, err := store.Update[store.Chat](ctx, tx, map[string]any{"chat_epoch": chat.ChatEpoch,
+			"status_by": by, "status_at": store.Ms(now)}, "chat=?", k); err != nil {
+			return err
+		}
 	}
 	if p.d.OnEpochChanged != nil {
 		if err := p.d.OnEpochChanged(ctx, tx, k, chat.ChatEpoch); err != nil {

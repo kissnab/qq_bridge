@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -40,6 +41,11 @@ func typing(text string) time.Duration {
 
 // Stage 实现 wake.Stager：在发布事务中把回复写成待发消息（06 §2）。只能发往这次唤醒所属的会话。
 func (s *Sender) Stage(ctx context.Context, tx *store.Tx, in wake.StageInput) (int, error) {
+	if core.QQForbidden(ctx) || in.Kind == core.JobFreeTime {
+		err := tx.AuditDecision(ctx, store.Decision{Module: "06", SubjectType: "wake", SubjectID: in.Wak,
+			Outcome: "blocked", Reason: "FREE_TIME_EGRESS_BLOCKED"})
+		return 0, errors.Join(errors.New("内部任务禁止 QQ 外发"), err)
+	}
 	now := s.clock.Now()
 	typ, _, _ := core.ParseChat(in.Chat)
 	expire := 2 * time.Minute // 06 §5.5

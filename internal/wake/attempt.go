@@ -274,9 +274,22 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	att.BatID = bat.ID
 	var ses store.Session
 	var newSes bool
+	var plans []store.Plan
 	err = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 		var reason string
 		var err error
+		if w.Kind == KindPlan.Name && o.d.Active != nil {
+			source, ok := o.d.Active.(interface {
+				PlanContextTx(context.Context, *store.Tx, store.Wake, string) ([]store.Plan, error)
+			})
+			if !ok {
+				return errors.New("missing plan policy")
+			}
+			plans, err = source.PlanContextTx(ctx, tx, w, att.ID)
+			if err != nil {
+				return err
+			}
+		}
 		ses, newSes, reason, err = o.chooseSession(ctx, tx, w.Chat, snap.Provider, model, sysHash, parts)
 		if err != nil {
 			return err
@@ -303,7 +316,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	}
 	// 第 4a 步：取舍（04 §4.7.2）。只读，不调用模型；需要积压概要时估算中已按上限计入
 	dt := ResolveDigestTarget(snap, o.rt.Config())
-	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
+	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Plans: plans, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
 		DigestProvider: dt.Provider, DigestModel: dt.Model, DigestIndependent: dt.Independent,
 		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers, VisionEnabled: visionEnabled})
 	if err != nil {
@@ -417,6 +430,9 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		if typ, _, _ := core.ParseChat(w.Chat); typ == core.ChatGroup && o.enabled(KindCheck.Name, w.Chat) {
 			allowed = append(allowed, "attention_set")
 		}
+		if o.enabled(KindPlan.Name, w.Chat) || o.d.Identity.IsMaintainerChat(w.Chat) && o.rt.Config().Autonomy.Enabled && o.rt.Config().Autonomy.PlansEnabled {
+			allowed = append(allowed, "plan_create", "plan_update", "plan_cancel", "plan_list")
+		}
 		aud := o.buildAudience(ctx, w, ses.ID)
 		var commitMemoriesTx gateway.TxMemoryCommitter
 		type memoryCommitter interface {
@@ -450,7 +466,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		defer o.d.Gateway.Close(att.ID)
 	}
 	promptBytes := built.Prompt
-	if len(inlineImgs) > 0 {
+	if len(inlineImgs) > 0 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(snap.Provider)), "api:") {
 		refs := make([]string, len(inlineImgs))
 		for i, im := range inlineImgs {
 			refs[i] = im.Ref
@@ -475,6 +491,13 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 					}
 					nowDel := o.d.Clock.Now()
 					if err := o.d.Builder.MarkSubmitted(ctx, tx, built.ManifestID, nowDel); err != nil {
+						return err
+					}
+					log := visibility.ExposureLog{Ctx: ctx, Tx: tx, Att: att.ID, Ses: ses.ID, At: nowDel}
+					for _, im := range inlineImgs {
+						log.Add("image", strconv.FormatInt(im.MsgSeq, 10), "")
+					}
+					if err := log.Finish(); err != nil {
 						return err
 					}
 					for _, im := range inlineImgs {
@@ -622,7 +645,7 @@ func (o *Orchestrator) publish(ctx context.Context, w store.Wake, att store.Atte
 				}
 			}
 		}
-		n, err := o.d.Stager.Stage(ctx, tx, StageInput{Wak: w.ID, Att: att.ID, Bat: bat.ID, Ses: ses.ID, Chat: w.Chat, Reply: res.Reply, Deps: deps, TriggerAt: triggerAt})
+		n, err := o.d.Stager.Stage(ctx, tx, StageInput{Kind: w.Kind, Wak: w.ID, Att: att.ID, Bat: bat.ID, Ses: ses.ID, Chat: w.Chat, Reply: res.Reply, Deps: deps, TriggerAt: triggerAt})
 		if err != nil {
 			return err
 		}
@@ -669,7 +692,7 @@ func (o *Orchestrator) publish(ctx context.Context, w store.Wake, att store.Atte
 		if err := o.cover(ctx, tx, w); err != nil {
 			return err
 		}
-		if w.Kind == KindCheck.Name && o.d.Active != nil {
+		if (w.Kind == KindCheck.Name || w.Kind == KindPlan.Name) && o.d.Active != nil {
 			if err := o.d.Active.Finish(ctx, tx, w, true); err != nil {
 				return err
 			}
@@ -776,7 +799,7 @@ func (o *Orchestrator) requeue(ctx context.Context, w store.Wake, reason string,
 }
 
 func (o *Orchestrator) backToPending(ctx context.Context, tx *store.Tx, w store.Wake, state, reason string, counted int, notBefore time.Time) error {
-	if w.Kind == KindCheck.Name && o.d.Active != nil {
+	if (w.Kind == KindCheck.Name || w.Kind == KindPlan.Name && reason == "WAKE_QUIET_HOURS") && o.d.Active != nil {
 		w.DeferReason = reason
 		return o.withdraw(ctx, tx, w)
 	}
@@ -835,7 +858,7 @@ func (o *Orchestrator) abandon(ctx context.Context, w store.Wake, class string, 
 	ctx = context.WithoutCancel(ctx)
 	now := o.d.Clock.Now()
 	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
-		if w.Kind == KindCheck.Name && o.d.Active != nil {
+		if (w.Kind == KindCheck.Name || w.Kind == KindPlan.Name) && o.d.Active != nil {
 			if err := o.checkGate(ctx, tx, w); err != nil {
 				w.DeferReason = err.Error()
 				return o.withdraw(ctx, tx, w)
@@ -850,7 +873,7 @@ func (o *Orchestrator) abandon(ctx context.Context, w store.Wake, class string, 
 			"wak_id = ?", w.ID); err != nil {
 			return err
 		}
-		if w.Kind != KindCheck.Name {
+		if !isActive(w.Kind) {
 			if err := o.cover(ctx, tx, w); err != nil {
 				return err
 			}
@@ -980,7 +1003,8 @@ const maxAutoInlineImages = 6
 // - 私聊：对方在本轮新消息中发出的图片（取最新最多 6 张）；
 // - 群聊：仅触发消息（@她/引用她/点名她）及其所引用的消息中的图片（群里普通闲聊图仍按需走 view_image）。
 func (o *Orchestrator) collectInlineImages(ctx context.Context, w store.Wake, triggers []int64, provider string, visionEnabled bool) ([]brain.InlineImage, int64) {
-	if !visionEnabled || o.d.Media == nil || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(provider)), "api:") {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if !visionEnabled || o.d.Media == nil || (!strings.HasPrefix(p, "api:") && p != "antigravity" && p != "agy") {
 		return nil, 0
 	}
 	if w.RangeToSeq <= w.RangeFromSeq {

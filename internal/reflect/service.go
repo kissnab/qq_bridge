@@ -31,6 +31,8 @@ type Deps struct {
 	Runtime *wake.RuntimeStore
 	Gate func(context.Context, string) error
 	Slot func(context.Context) (func(), error)
+	FreeSlot func(context.Context) (func(), error)
+	AttentionList func(context.Context, store.Querier, string) ([]store.AttentionState, error)
 }
 
 type Service struct {

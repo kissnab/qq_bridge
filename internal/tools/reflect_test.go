@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 
@@ -22,5 +23,18 @@ func TestReflectionToolScopes(t *testing.T) {
 				t.Fatal(k.Name, names)
 			}
 		} else if slices.Contains(names, "mind_write") || slices.Contains(names, "note_archive") { t.Fatal(k.Name, names) }
+	}
+}
+
+func TestFreeTimeSchema(t *testing.T) {
+	d := (Reflection{}).Tools()[0]
+	d.ForKind(&d, "free_time")
+	var schema struct {
+		Properties map[string]struct{ Enum []string }
+	}
+	if err := json.Unmarshal(d.InputSchema, &schema); err != nil ||
+		!slices.Equal(schema.Properties["doc"].Enum, []string{"diary"}) ||
+		!slices.Equal(schema.Properties["op"].Enum, []string{"append"}) {
+		t.Fatal(string(d.InputSchema), err)
 	}
 }

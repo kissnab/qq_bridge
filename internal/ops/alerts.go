@@ -78,6 +78,10 @@ func (a *Alerter) Open(ctx context.Context, typ, key, level string, detail map[s
 		return
 	}
 	a.log.Warn("告警", "type", typ, "alert", al.ID)
+	if typ == "approval" {
+		a.notify(ctx, al, fmt.Sprintf("%s %s 待审 %d /pending", detail["apv_id"], detail["kind"], detail["pending"]))
+		return
+	}
 	a.notify(ctx, al, fmt.Sprintf("[告警] %s\n%s\n编号 %s%s", typ, alertText[typ], al.ID, detailLine(detail)))
 }
 

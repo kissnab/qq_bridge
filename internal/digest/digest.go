@@ -121,7 +121,7 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 		}
 		caps := drv.Capabilities()
-		if !caps.SupportsHardOutCap {
+		if !caps.SupportsHardOutCap && !in.AllowSoftOutCap {
 			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 		}
 		supportsRateLimit = caps.SupportsRateLimitWindow
@@ -176,8 +176,12 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 		}
 		return ctxbuild.DigestOutput{}, &ctxbuild.DigestError{Reason: reason, Provider: prov, Cause: err}
 	}
+	timeout := s.cfg.Timeout
+	if in.Timeout > 0 {
+		timeout = in.Timeout
+	}
 	res := s.runner.Run(ctx, brain.RunSpec{Provider: prov, Wak: "digest", Att: runID, Model: in.Model, SystemPrompt: in.System, Prompt: in.Prompt,
-		Deadline: s.clock.Now().Add(s.cfg.Timeout), MaxTurns: 1, Usage: tracker, Raw: true, NoPersist: true, MaxOutputTokens: s.cfg.OutCap})
+		Deadline: s.clock.Now().Add(timeout), MaxTurns: 1, Usage: tracker, Raw: true, NoPersist: true, MaxOutputTokens: s.cfg.OutCap})
 	// 同一个收尾：运行记录、结算。账本结算只看 Delivered / UsageKnown（R2-b）。
 	wake.RecordRuns(ctx, s.db, runID, res)
 	if err := tracker.Settle(context.WithoutCancel(ctx)); err != nil {

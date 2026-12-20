@@ -37,14 +37,16 @@ type Digester interface {
 
 // DigestInput 是一次概要运行的输入。System 和 Prompt 在 Plan 中已经固定，原样使用。
 type DigestInput struct {
-	ForAttempt  string // 所属的主尝试，只用于关联和日志
-	Scope       string // 额度范围：积压概要，或回放
-	Provider    string
-	Model       string
-	Independent bool // 是否独立于当前活动主聊天驱动
-	System      []byte
-	Prompt      []byte
-	OnReserved  func(*store.Tx) error // 在预留事务内执行，失败则一并回滚
+	ForAttempt      string // 所属的主尝试，只用于关联和日志
+	Scope           string // 额度范围：积压概要，或回放
+	Provider        string
+	Model           string
+	Independent     bool // 是否独立于当前活动主聊天驱动
+	AllowSoftOutCap bool // 允许不支持硬输出上限的驱动（如 antigravity CLI）通过提示词软约束输出
+	Timeout         time.Duration // 可选：覆盖默认概要运行超时（0 时使用服务默认值）
+	System          []byte
+	Prompt          []byte
+	OnReserved      func(*store.Tx) error // 在预留事务内执行，失败则一并回滚
 }
 
 // DigestOutput 是概要运行的结果。

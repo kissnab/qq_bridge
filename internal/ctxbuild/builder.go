@@ -180,6 +180,7 @@ func (b *Builder) SystemFor(visionEnabled bool) ([]byte, string, map[string]stri
 
 // BuildSpec 是一次组装的输入（04 §2）。
 type BuildSpec struct {
+	Plans []store.Plan
 	Att               string
 	Ses               string
 	NewSession        bool
@@ -397,6 +398,18 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 
 	// <context>
 	var ctxText strings.Builder
+	if spec.Kind == "chat_plan" {
+		ctxText.WriteString("到了计划找对方的时间。可以选择沉默。\n")
+		for _, p := range spec.Plans {
+			if p.Note == "" {
+				continue
+			}
+			fmt.Fprintf(&ctxText, "计划备注：%s\n", esc(p.Note))
+			items = append(items, item{section: "context", kind: "plan", key: p.PlanID, ref: p.VerID, outcome: "included"})
+		}
+	} else if spec.Kind == "chat_check" {
+		ctxText.WriteString("这是你主动翻看群里的新消息。看到感兴趣或顺嘴能接的话题可以自然插一句；没什么想说或插不上话就输出 [沉默]。\n")
+	}
 	if typ == core.ChatPrivate {
 		name := "对方"
 		if len(msgs) > 0 {
@@ -891,11 +904,14 @@ func (b *Builder) Deps(ctx context.Context, q store.Querier, manifest string) ([
 // MarkSubmitted 在 03 的交付登记事务中调用（04 §2、03 §5 第 6 步）：清单标为已提交，
 // 并在同一写事务内对实际进入上下文（outcome='included'）的记忆完成来源复查、接触集登记与私聊注入标记（M-C03 / M-C04）。
 func (b *Builder) MarkSubmitted(ctx context.Context, tx *store.Tx, manifest string, at time.Time) error {
-	if _, err := store.Update[store.Manifest](ctx, tx, map[string]any{"delivery": "submitted", "submitted_at": store.Ms(at)}, "manifest_id = ? AND delivery = ?", manifest, "built"); err != nil {
+	if n, err := store.Update[store.Manifest](ctx, tx, map[string]any{"delivery": "submitted", "submitted_at": store.Ms(at)}, "manifest_id = ? AND delivery = ?", manifest, "built"); err != nil || n == 0 {
 		return err
 	}
 	m, ok, err := store.Get[store.Manifest](ctx, tx, "manifest_id = ?", manifest)
 	if err != nil || !ok {
+		return err
+	}
+	if err := b.recordExposure(ctx, tx, m, at); err != nil {
 		return err
 	}
 	its, err := store.List[store.ManifestItem](ctx, tx, "idx", 0, "manifest_id = ? AND item_kind IN ? AND outcome = ?", manifest, []string{"memory", "private_memory"}, "included")

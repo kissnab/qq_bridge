@@ -55,7 +55,7 @@ func DefaultConfig() Config {
 	return Config{WIn: 1, WCW: 1.25, WCR: 0.1, WOut: 5, OutCap: 4000, Protocol: 500, NewSessionExtraIn: 2000, NewSessionExtraOut: 1000,
 		OverrunFraction: 0.2, RejectedBackoff: 30 * time.Minute, StaleAfter: 6 * time.Hour,
 		Limits: map[Scope]int64{ScopeTotal: 10_000_000, ScopePrivate: 3_000_000, ScopeMention: 5_000_000, ScopeFollowUp: 1_000_000,
-			ScopePlan: 250_000, ScopeCheck: 300_000, ScopeCheckFloor: 150_000, ScopeFreeTime: 200_000,
+			ScopePlan: 250_000, ScopeCheck: 1_000_000, ScopeCheckFloor: 150_000, ScopeFreeTime: 200_000,
 			ScopeReplay: 300_000, ScopeMaintenance: 100_000, ScopeDigest: 1_000_000, ScopeReflection: 1_500_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
 }
 

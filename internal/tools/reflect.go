@@ -21,7 +21,11 @@ func (p Reflection) Tools() []gateway.ToolDef {
 				var schema map[string]any
 				_ = json.Unmarshal(t.InputSchema, &schema)
 				props := schema["properties"].(map[string]any)
-				if k == "reflection_self" {
+				if k == "free_time" {
+					t.Description = "仅可追加当日日记（diary + append）。"
+					props["doc"].(map[string]any)["enum"] = []string{"diary"}
+					props["op"].(map[string]any)["enum"] = []string{"append"}
+				} else if k == "reflection_self" {
 					props["doc"].(map[string]any)["enum"] = []string{"self"}
 					props["op"].(map[string]any)["enum"] = []string{"replace"}
 					schema["required"] = []string{"doc", "op", "content", "change_note"}
@@ -31,7 +35,7 @@ func (p Reflection) Tools() []gateway.ToolDef {
 				}
 				t.InputSchema, _ = json.Marshal(schema)
 			},
-			Kinds: []string{"reflection_main", "reflection_self"}, Timeout: 10*time.Second, MaxResultTokens: 200,
+			Kinds: []string{"reflection_main", "reflection_self", "free_time"}, Timeout: 10*time.Second, MaxResultTokens: 200,
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"doc":{"type":"string","enum":["diary","overview","self"]},"op":{"type":"string","enum":["replace","append"]},"content":{"type":"string"},"change_note":{"type":"string"},"source_refs":{"type":"array","items":{"type":"string"}}},"required":["doc","op","content"],"additionalProperties":false}`),
 			Handler: func(ctx context.Context, c gateway.Call) (gateway.Result, error) {
 				var a review.MindWriteArgs

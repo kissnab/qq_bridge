@@ -121,7 +121,7 @@ quiet_allow_mentions = false
 free_time_slots = ["10:30", "16:30", "21:30"]
 
 [usage.limits]
-check = 300000
+check = 1000000
 check_floor = 150000
 plan = 250000
 free_time = 200000

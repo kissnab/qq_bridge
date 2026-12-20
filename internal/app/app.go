@@ -174,6 +174,11 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Ingest.SetAlerts(a.Alerter)
 	a.Status = ops.NewStatusWriter(db, p.Status, nil, log)
 	a.Ops = ops.New(db, a.Ingest, a.Alerter, a.Sender, a.Status, id, cfg, nil, log)
+	approvals := &ingest.Approvals{Processor: a.Ingest, Client: a.Client, Sched: a.Sched}
+	approvals.Register()
+	if cfg.Autonomy.Enabled && cfg.Autonomy.ApprovalEnabled {
+		a.Ops.RegisterApprovals(approvals)
+	}
 	a.Ingest.SetCommands(a.Ops)
 	if err := a.Ingest.EnsureMaintainerChat(ctx); err != nil {
 		db.Close()
@@ -240,7 +245,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
 	a.Gateway = gateway.New(db, nil, log)
 	chatKinds := wake.ChatKinds()
-	if a.Autonomy.Enabled() {
+	if a.Autonomy.Enabled() || a.Autonomy.PlansEnabled() {
 		chatKinds = append(chatKinds, wake.KindCheck.Name, wake.KindPlan.Name)
 	}
 	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: chatKinds, Web: searcher(cfg, db, a.Alerter), Media: a.Media, Memory: a.Memory})...)
@@ -319,16 +324,26 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 	a.Builder.SetDigester(a.Digest)
 	a.Autonomy.Ledger = a.Ledger
+	if a.Autonomy.PlansEnabled() {
+		a.Memory.PublishPlanTx = a.Autonomy.PublishPlanTx
+		a.Gateway.Register(tools.Plans{Service: a.Autonomy})
+	}
 	if a.Autonomy.Enabled() {
 		a.Memory.PublishAttentionTx = a.Autonomy.PublishAttentionTx
 		a.Gateway.Register(tools.Autonomy{Service: a.Autonomy})
 		a.Builder.AttentionEnabled = a.Autonomy.Allows
 	}
 	var onClose func(context.Context, *store.Tx, string) error
+	internalTasks := review.New(review.Deps{DB: db, Config: cfg, Scheduler: a.Sched, Memory: a.Memory, Digest: a.Digest,
+		Brain: a.Engine, Gateway: a.Gateway, Ledger: a.Ledger, Runtime: a.Runtime, AttentionList: a.Autonomy.ListAttention})
+	if cfg.Reflect.Enabled || cfg.Autonomy.Enabled && cfg.Autonomy.FreeTimeEnabled {
+		a.Gateway.Register(tools.Reflection{Service: internalTasks})
+	}
+	if !cfg.Autonomy.Enabled || !cfg.Autonomy.FreeTimeEnabled {
+		a.Gateway.DisableKind(core.JobFreeTime)
+	}
 	if cfg.Reflect.Enabled {
-		a.Reflect = review.New(review.Deps{DB: db, Config: cfg, Scheduler: a.Sched, Memory: a.Memory, Digest: a.Digest,
-			Brain: a.Engine, Gateway: a.Gateway, Ledger: a.Ledger, Runtime: a.Runtime})
-		a.Gateway.Register(tools.Reflection{Service: a.Reflect})
+		a.Reflect = internalTasks
 		a.Memory.OnPublished = a.Reflect.Changed
 		onClose = a.Reflect.ScheduleSummary
 		a.Ops.RegisterReflect(a.Reflect)
@@ -337,8 +352,10 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Wake = wake.New(wake.Deps{DB: db, Active: a.Autonomy, OnReturnToSchedule: a.Autonomy.Return, OnSessionClosed: onClose, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Memory: a.Memory, Media: a.Media, Identity: id, Config: wcfg, Log: log})
 	a.Autonomy.Wake = a.Wake
 	a.Autonomy.Register()
+	internalTasks.Gate = a.Wake.ReflectionGate
+	internalTasks.FreeSlot = a.Wake.FreeTimeSlot
+	a.Sched.Register(scheduler.Handler{Kind: core.JobFreeTime, Timeout: 6*time.Minute, Run: internalTasks.FreeTime})
 	if a.Reflect != nil {
-		a.Reflect.Gate = a.Wake.ReflectionGate
 		a.Reflect.Slot = a.Wake.ReflectionSlot
 	}
 	a.Digest.AllowProd = a.Runtime.AllowProd
@@ -465,6 +482,16 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		}
 	}
 	if err := a.Sched.Recover(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := internalTasks.RecoverFreeTime(ctx); err != nil {
+		a.gwLn.Close()
+		db.Close()
+		return nil, err
+	}
+	if err := approvals.Recover(ctx); err != nil {
+		a.gwLn.Close()
 		db.Close()
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
@@ -54,6 +55,9 @@ func (s *Service) Return(ctx context.Context, tx *store.Tx, w store.Wake) error 
 }
 
 func (s *Service) finish(ctx context.Context, tx *store.Tx, w store.Wake, success, failed bool) error {
+	if w.Kind == planEvent {
+		return s.finishPlans(ctx, tx, w, success, failed)
+	}
 	if w.Kind != JobChatCheck {
 		return nil
 	}
@@ -156,6 +160,13 @@ func (s *Service) canSend(ctx context.Context, tx *store.Tx, w store.Wake) (bool
 			return false, nil
 		}
 	case wake.KindPlan.Name:
+		if _, sent, err := store.Get[store.AutonomyEvent](ctx, tx, "event_key=? AND state='consumed'", contact + ":" + w.ID); err != nil {
+			return false, err
+		} else if !sent {
+			if paused, err := s.noReply(ctx, tx, w.Chat); err != nil || paused {
+				return false, err
+			}
+		}
 		if !a.PlansEnabled || !allowed(w.Chat, a.PlanAllowChats) {
 			return false, nil
 		}
@@ -218,6 +229,11 @@ func (s *Service) ReserveMessagesTx(ctx context.Context, tx *store.Tx, w store.W
 }
 
 func (s *Service) BeforeSend(ctx context.Context, tx *store.Tx, o store.Outbox) (bool, error) {
+	if o.Source == "system" && strings.HasPrefix(o.ID, briefPrefix) {
+		e, ok, err := store.Get[store.AutonomyEvent](ctx, tx, "event_kind='brief' AND ref_id=? AND state='reserved'", o.ID)
+		return ok && e.Chat == o.Chat && s.briefEnabled() && o.Chat == s.Config.IdentityInfo().MaintainerChat() &&
+			wake.QuietUntil(s.Config.Schedule, s.Clock.Now()).IsZero(), err
+	}
 	if o.WakID == "" {
 		return true, nil
 	}
@@ -241,7 +257,20 @@ func (s *Service) BeforeSend(ctx context.Context, tx *store.Tx, o store.Outbox) 
 
 // SettleSend 在 outbox 状态变更事务内结算。首条成功或未知即消耗一次联系。
 func (s *Service) SettleSend(ctx context.Context, tx *store.Tx, o store.Outbox, state store.OutState) error {
-	if o.WakID == "" || state == store.OutSending || state == store.OutPending {
+	if state == store.OutSending || state == store.OutPending {
+		return nil
+	}
+	if o.Source == "system" && strings.HasPrefix(o.ID, briefPrefix) {
+		result := "released"
+		if state == store.OutSent || state == store.OutUnknown {
+			result = "consumed"
+		}
+		_, err := store.Update[store.AutonomyEvent](ctx, tx, map[string]any{
+			"state": result, "updated_at": store.Ms(s.Clock.Now()),
+		}, "event_kind='brief' AND ref_id=? AND state='reserved'", o.ID)
+		return err
+	}
+	if o.WakID == "" {
 		return nil
 	}
 	_, ok, err := store.Get[store.AutonomyEvent](ctx, tx, "event_key = ? AND state = 'reserved'", message+":"+o.ID)
@@ -273,7 +302,7 @@ func (s *Service) releaseOrphans(ctx context.Context, tx *store.Tx) error {
 	_, err := store.Update[store.AutonomyEvent](ctx, tx, map[string]any{"state":"released", "updated_at": store.Ms(s.Clock.Now())},
 		"state = 'reserved' AND ((event_kind = ? AND ref_id NOT IN (SELECT wak_id FROM outbox WHERE bat_id IN (SELECT bat_id FROM change_batches WHERE state = 'published'))) OR "+
 			"(event_kind = ? AND ref_id NOT IN (SELECT out_id FROM outbox WHERE bat_id IN (SELECT bat_id FROM change_batches WHERE state = 'published'))) OR "+
-			"(event_kind = ? AND ref_id NOT IN (SELECT wak_id FROM wakes WHERE state IN ('queued','deferred','running','publish_pending'))))",
+			"(event_kind IN ('chat_plan',?) AND ref_id NOT IN (SELECT wak_id FROM wakes WHERE state IN ('queued','deferred','running','publish_pending'))))",
 		contact, message, JobChatCheck)
 	return err
 }

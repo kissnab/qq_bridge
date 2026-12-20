@@ -25,6 +25,7 @@ type Brain interface {
 
 // StageInput 是交给 06 结果处理器的内容（06 §2）。
 type StageInput struct {
+	Kind string
 	Wak, Att, Bat, Ses string
 	Chat               core.ChatKey
 	Reply              brain.ChatReply
@@ -283,7 +284,7 @@ func (o *Orchestrator) EnqueueTx(ctx context.Context, tx *store.Tx, req Request)
 	}
 	var res EnqueueResult
 	err := func() error {
-		if req.Kind == KindCheck.Name {
+		if req.Kind == KindCheck.Name || req.Kind == KindPlan.Name {
 			_, running, err := store.Get[store.Wake](ctx, tx, "chat = ? AND state IN ?", req.Chat, []string{StateRunning, StatePublishPending})
 			if err != nil {
 				return err
@@ -479,7 +480,7 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 		}
 		snap, g := o.gate(ctx, tx, cur, firstAtt)
 		if g != "" {
-			if cur.Kind == KindCheck.Name && o.d.Active != nil {
+			if (cur.Kind == KindCheck.Name || cur.Kind == KindPlan.Name) && o.d.Active != nil {
 				cur.DeferReason = g
 				return o.withdraw(ctx, tx, cur)
 			}
@@ -499,7 +500,7 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 			}
 			return o.decide(ctx, tx, "wake", cur.ID, "deferred", core.ReasonCode(g), nil)
 		}
-		// 自由时间的内部执行器由 P3-b 接入，禁止借用聊天发布路径。
+		// 自由时间只由独立定时处理器执行，禁止借用聊天发布路径。
 		if cur.Kind == KindFreeTime.Name {
 			return o.withdraw(ctx, tx, cur)
 		}
@@ -625,7 +626,7 @@ type checkDeferred string
 func (d checkDeferred) Error() string { return string(d) }
 
 func (o *Orchestrator) checkGate(ctx context.Context, tx *store.Tx, w store.Wake) error {
-	if w.Kind != KindCheck.Name || o.d.Active == nil {
+	if (w.Kind != KindCheck.Name && w.Kind != KindPlan.Name) || o.d.Active == nil {
 		return nil
 	}
 	reason, err := o.d.Active.CheckGateTx(ctx, tx, w)

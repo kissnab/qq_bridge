@@ -29,6 +29,11 @@ type payload struct {
 func day(t time.Time) string { return t.In(time.Local).Format(time.DateOnly) }
 
 func (s *Service) Register() {
+	s.Sched.Register(scheduler.Handler{Kind: core.JobDailyBrief, Run: s.DailyBrief})
+	s.Sched.Register(scheduler.Handler{Kind: JobPlanDue, Run: s.PlanDue})
+	if s.PlansEnabled() {
+		s.Sched.Register(scheduler.Handler{Kind: JobPlanReconcile, Every: 15*time.Minute, Run: s.ReconcilePlans})
+	}
 	if s.Enabled() {
 		s.Sched.Register(scheduler.Handler{Kind: JobChatCheck, Run: s.Check})
 		s.Sched.Register(scheduler.Handler{Kind: JobFloorScan, DailyAt: "20:00", Run: s.Scan})
@@ -54,6 +59,19 @@ func (s *Service) schedule(ctx context.Context, tx *store.Tx, r store.AttentionR
 }
 
 func (s *Service) OnEpochChanged(ctx context.Context, tx *store.Tx, chat core.ChatKey, epoch int64) error {
+	if err := s.reconcilePlans(ctx, tx, chat); err != nil {
+		return err
+	}
+	if c, ok, err := tx.GetChat(ctx, chat); err != nil {
+		return err
+	} else if ok && c.Status != store.ChatActive {
+		// 同时终止 running 任务的续排。执行中的处理器仍由代次检查拦截。
+		if _, err := store.Update[store.Job](ctx, tx, map[string]any{"state": "cancelled",
+			"ended_at": store.Ms(s.Clock.Now()), "followup_spec": ""},
+			"chat=? AND kind IN ? AND state IN ('pending','running')", chat, []string{JobPlanDue, JobChatCheck}); err != nil {
+			return err
+		}
+	}
 	typ, _, _ := core.ParseChat(chat)
 	if typ != core.ChatGroup {
 		return nil
@@ -110,6 +128,14 @@ func (s *Service) OnEpochChanged(ctx context.Context, tx *store.Tx, chat core.Ch
 
 func (s *Service) Recover(ctx context.Context) error {
 	return s.DB.Write(ctx, func(tx *store.Tx) error {
+		if !s.PlansEnabled() {
+			if err := s.Sched.CancelByKey(ctx, tx, "periodic:" + JobPlanReconcile); err != nil {
+				return err
+			}
+		}
+		if err := s.reconcilePlans(ctx, tx, ""); err != nil {
+			return err
+		}
 		if err := s.releaseOrphans(ctx, tx); err != nil {
 			return err
 		}
@@ -224,6 +250,9 @@ func (s *Service) checkMessages(ctx context.Context, tx *store.Tx, chat core.Cha
 }
 
 func (s *Service) CheckGateTx(ctx context.Context, tx *store.Tx, w store.Wake) (string, error) {
+	if w.Kind == planEvent {
+		return s.planGate(ctx, tx, w)
+	}
 	c, ok, err := tx.GetChat(ctx, w.Chat)
 	if err != nil || !ok || !s.eligible(c) || len(w.Triggers) == 0 {
 		return "CHECK_EPOCH_STALE", err

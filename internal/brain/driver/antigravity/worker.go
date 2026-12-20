@@ -267,7 +267,7 @@ func (d *Driver) spawnWorker(req brain.InvokeRequest, authHome string, promptHas
 		return nil, fmt.Errorf("stderr_open: %w", err)
 	}
 
-	cmd := exec.Command(d.cfg.Bin, d.args(req, settingsPath)...)
+	cmd := exec.Command(d.cfg.Bin, d.args(req, authHome, settingsPath)...)
 	cmd.Dir = dir
 	cmd.Env = d.env(authHome)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -697,7 +697,7 @@ func PrepareIsolatedAuthHome(srcHome, dstHome string) error {
 	return nil
 }
 
-const agyOffloadVisionHint = "\n\n（看图补充：当你调用 view_image 后，如果工具返回了 `[Resource offloaded to file:///...]` 路径，请立刻调用 `view_file` 查看该路径以读取图片内容；严禁使用 `view_file` 读取其他任何本地文件。）\n"
+const agyOffloadVisionHint = "\n\n（看图补充：若 `<system_notice>` 已列出本轮预加载的本地图片路径，请直接调用 `view_file` 查看（多图可同时并行调用），无需再调用 `view_image`；若需查看更早的图片，再调用 `view_image`，其返回 `[Resource offloaded to file:///...]` 路径时再用 `view_file` 查看；严禁使用 `view_file` 读取上述以外的任何本地文件。）\n"
 
 func writeAgentFile(workDir string, systemPrompt []byte, allowOffloadImageRead bool) error {
 	dir := filepath.Join(workDir, ".agents", "agents", agentName)

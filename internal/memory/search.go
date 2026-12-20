@@ -412,7 +412,7 @@ func (s *Service) CommitDeliveredMemoriesTx(ctx context.Context, tx *store.Tx, s
 		if err != nil {
 			return err
 		}
-		if s.vis != nil && (aud.Chat != "" || aud.CutoffPublishedAt > 0) {
+		if s.vis != nil && (aud.Chat != "" || aud.CutoffPublishedAt > 0 || aud.Kind == "reflection") {
 			vr, err := s.vis.Check(ctx, tx, visibility.MemoryViewFromVersion(mvRow), lks, aud)
 			if err != nil {
 				return err

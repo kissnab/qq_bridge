@@ -15,6 +15,7 @@ import (
 var zone = time.FixedZone("Asia/Shanghai", 8*3600)
 
 type Snapshot struct {
+	Plans []store.PlanVersion `json:"plans"`
 	Attention []store.AttentionState `json:"attention"`
 	// 冻结两段各自的可变资料上限，降级重试只可收紧。
 	InputBytes int `json:"input_bytes"`
@@ -85,6 +86,21 @@ func (s *Service) prepare(ctx context.Context, r *store.ReflectionRun) (Snapshot
 	err = s.DB.View(ctx, func(q store.Querier) error {
 		var err error
 		snap, err = freeze(ctx, q, *r)
+		if err == nil && s.Config.Autonomy.Enabled && s.Config.Autonomy.PlansEnabled {
+			pubs, e := store.LatestPublishes(ctx, q, "plan", r.CutoffAt)
+			if e != nil {
+				return e
+			}
+			for _, p := range pubs {
+				v, e := version[store.PlanVersion](ctx, q, p.VerID)
+				if e != nil {
+					return e
+				}
+				if v.State == "scheduled" {
+					snap.Plans = append(snap.Plans, v)
+				}
+			}
+		}
 		if err == nil && s.Config.Autonomy.Enabled && s.Config.Autonomy.AttentionEnabled {
 			snap.Attention, err = freezeAttention(ctx, q, r.CutoffAt, int64(s.Config.Autonomy.CheckDefaultInterval.Duration/time.Minute), s.Config.Autonomy.AttentionAllowChats)
 		}

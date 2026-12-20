@@ -55,6 +55,7 @@ type StatusSource interface {
 }
 
 type pendingConfirm struct {
+	run     func(context.Context) (string, error)
 	args    []string
 	entry   Entry
 	expires time.Time
@@ -179,7 +180,7 @@ func (o *Ops) Exec(ctx context.Context, entry Entry, args []string, subject stri
 	default:
 		req := Request{Entry: entry, Args: args[1:]}
 		if c.Confirm != nil && c.Confirm(req) {
-			out, reason = o.askConfirm(entry, args), "OPS_CONFIRM_REQUIRED"
+			out, reason = o.askConfirm(entry, args, nil), "OPS_CONFIRM_REQUIRED"
 		} else {
 			out, err = c.Run(ctx, req)
 			if err != nil {
@@ -194,11 +195,21 @@ func (o *Ops) Exec(ctx context.Context, entry Entry, args []string, subject stri
 	return out
 }
 
-func (o *Ops) askConfirm(entry Entry, args []string) string {
-	n, _ := rand.Int(rand.Reader, big.NewInt(1_000_000))
-	code := fmt.Sprintf("%06d", n.Int64())
+func (o *Ops) askConfirm(entry Entry, args []string, run func(context.Context) (string, error)) string {
 	o.mu.Lock()
-	o.confirms[code] = pendingConfirm{args: args, entry: entry, expires: o.clock.Now().Add(o.cfg.Ops.ConfirmTTL.Duration)}
+	var code string
+	for {
+		n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+		if err != nil {
+			o.mu.Unlock()
+			return "无法生成确认码"
+		}
+		code = fmt.Sprintf("%06d", n.Int64())
+		if p, exists := o.confirms[code]; !exists || o.clock.Now().After(p.expires) {
+			break
+		}
+	}
+	o.confirms[code] = pendingConfirm{run: run, args: append([]string(nil), args...), entry: entry, expires: o.clock.Now().Add(o.cfg.Ops.ConfirmTTL.Duration)}
 	o.mu.Unlock()
 	return fmt.Sprintf("将要执行：/%s\n%d 分钟内发 /confirm %s 确认", strings.Join(args, " "), int(o.cfg.Ops.ConfirmTTL.Minutes()), code)
 }
@@ -209,7 +220,7 @@ func (o *Ops) confirm(ctx context.Context, r Request) (string, error) {
 	}
 	o.mu.Lock()
 	p, ok := o.confirms[r.Args[0]]
-	if ok {
+	if ok && p.entry == r.Entry {
 		delete(o.confirms, r.Args[0])
 	}
 	o.mu.Unlock()
@@ -221,6 +232,9 @@ func (o *Ops) confirm(ctx context.Context, r Request) (string, error) {
 			return tx.InsertDecision(ctx, store.Decision{Module: "12", SubjectType: "command", SubjectID: "confirm", Outcome: "expired", Reason: "OPS_CONFIRM_EXPIRED"})
 		})
 		return "确认码已过期，请重新执行命令", nil
+	}
+	if p.run != nil {
+		return p.run(ctx)
 	}
 	o.mu.Lock()
 	c := o.cmds[p.args[0]]
@@ -424,7 +438,7 @@ func (o *Ops) traceCmd(ctx context.Context, r Request) (string, error) {
 		if len(m.Flags) > 0 {
 			fmt.Fprintf(&b, " 标记 %s", strings.Join(m.Flags, ","))
 		}
-		if content {
+		if content && !strings.HasPrefix(m.Text, approvalListHeader) {
 			fmt.Fprintf(&b, "\n正文：%s", m.Text)
 		}
 		subjType = "message"
@@ -434,7 +448,7 @@ func (o *Ops) traceCmd(ctx context.Context, r Request) (string, error) {
 			return "没有这条待发消息", nil
 		}
 		fmt.Fprintf(&b, "%s 来源 %s 会话 %s 状态 %s 原因 %s 平台 ID %s", id, ob.Source, ob.Chat, ob.State, ob.Reason, ob.PlatformMessageID)
-		if content {
+		if content && !strings.HasPrefix(ob.Text, approvalListHeader) {
 			fmt.Fprintf(&b, "\n正文：%s", ob.Text)
 		}
 		subjType = "outbox"

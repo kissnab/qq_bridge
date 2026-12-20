@@ -15,6 +15,7 @@ import (
 
 // Audience 表示当前读取/检索记忆的受众与边界上下文（07 §3.2）。
 type Audience struct {
+	Plans []store.PlanVersion `json:"-"`
 	Attention []store.AttentionState `json:"-"` // reflection_main 冻结的群设置
 	PublicVersions map[string]bool // reflection_self 冻结的公开版本
 	Chat                   core.ChatKey

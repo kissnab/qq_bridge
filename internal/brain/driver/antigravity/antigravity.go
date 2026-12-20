@@ -266,19 +266,27 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 		}
 	}
 
-	inputLine, err := marshalUserInput(req.Prompt)
+	stagedFiles, promptBytes, inlineAllowed := stageInlineImages(authHome, req)
+	if len(stagedFiles) > 0 {
+		defer func() {
+			for _, p := range stagedFiles {
+				_ = os.Remove(p)
+			}
+		}()
+	}
+	inputLine, err := marshalUserInput(promptBytes)
 	if err != nil {
 		return fail(brain.ErrConfig, "marshal_input: "+err.Error())
 	}
 
 	usePersistent := !d.cfg.DisablePool && !req.NoPersist && req.ConfigDir == "" && req.WorkDir == ""
 	if usePersistent {
-		return d.invokePersistent(ctx, req, sink, authHome, inputLine, logPath)
+		return d.invokePersistent(ctx, req, sink, authHome, inputLine, inlineAllowed, logPath)
 	}
-	return d.invokeOneShot(ctx, req, sink, authHome, inputLine, logPath)
+	return d.invokeOneShot(ctx, req, sink, authHome, inputLine, inlineAllowed, logPath)
 }
 
-func (d *Driver) invokePersistent(ctx context.Context, req brain.InvokeRequest, sink brain.InvokeSink, authHome string, inputLine []byte, logPath string) brain.InvokeResult {
+func (d *Driver) invokePersistent(ctx context.Context, req brain.InvokeRequest, sink brain.InvokeSink, authHome string, inputLine []byte, inlineAllowed map[string]bool, logPath string) brain.InvokeResult {
 	out := brain.InvokeResult{LogPath: logPath}
 	fail := func(c brain.ErrorClass, stop string) brain.InvokeResult {
 		out.ErrorClass, out.LocalStop = c, stop
@@ -436,7 +444,7 @@ func (d *Driver) invokePersistent(ctx context.Context, req brain.InvokeRequest, 
 				}
 				st.markActivity()
 				fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(ev.data))
-				d.handle(req, authHome, ev.data, st, sink, stopWith)
+				d.handle(req, authHome, inlineAllowed, ev.data, st, sink, stopWith)
 				if st.hasStop() || st.hasResult() {
 					break turnLoop
 				}
@@ -457,7 +465,7 @@ func (d *Driver) invokePersistent(ctx context.Context, req brain.InvokeRequest, 
 		for ev := range w.lines {
 			if ev.err == nil && len(ev.data) > 0 {
 				fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(ev.data))
-				d.handle(req, authHome, ev.data, st, sink, stopWith)
+				d.handle(req, authHome, inlineAllowed, ev.data, st, sink, stopWith)
 			}
 		}
 		<-w.done
@@ -483,7 +491,7 @@ func (d *Driver) invokePersistent(ctx context.Context, req brain.InvokeRequest, 
 	return out
 }
 
-func (d *Driver) invokeOneShot(ctx context.Context, req brain.InvokeRequest, sink brain.InvokeSink, authHome string, inputLine []byte, logPath string) brain.InvokeResult {
+func (d *Driver) invokeOneShot(ctx context.Context, req brain.InvokeRequest, sink brain.InvokeSink, authHome string, inputLine []byte, inlineAllowed map[string]bool, logPath string) brain.InvokeResult {
 	out := brain.InvokeResult{LogPath: logPath}
 	fail := func(c brain.ErrorClass, stop string) brain.InvokeResult {
 		out.ErrorClass, out.LocalStop = c, stop
@@ -535,7 +543,7 @@ func (d *Driver) invokeOneShot(ctx context.Context, req brain.InvokeRequest, sin
 	}
 	defer logf.Close()
 
-	cmd := exec.Command(d.cfg.Bin, d.args(req, settingsPath)...)
+	cmd := exec.Command(d.cfg.Bin, d.args(req, authHome, settingsPath)...)
 	cmd.Dir = workDir
 	cmd.Env = d.env(authHome)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -613,7 +621,7 @@ func (d *Driver) invokeOneShot(ctx context.Context, req brain.InvokeRequest, sin
 		if len(line) > 0 {
 			st.markActivity()
 			fmt.Fprintf(logf, "{\"at\":%d,\"ev\":%s}\n", time.Now().UnixMilli(), brain.SanitizeStreamEvent(line))
-			d.handle(req, authHome, line, st, sink, stopWith)
+			d.handle(req, authHome, inlineAllowed, line, st, sink, stopWith)
 		}
 		if errors.Is(rerr, errLineTooLong) {
 			stopWith("line_too_long", brain.ErrCrash)
@@ -750,10 +758,16 @@ func (d *Driver) writeSettingsForTools(path, authHome string, tools []string) er
 		deny = append(deny, "read_file(*)")
 	}
 	perms := map[string]any{"deny": deny}
+	var allow []string
 	if len(tools) > 0 {
-		allow := make([]string, 0, len(tools))
+		allow = make([]string, 0, len(tools)+1)
 		for _, t := range tools {
 			allow = append(allow, "mcp(bridge/"+t+")")
+		}
+		if hasViewImageTool(tools) {
+			if root := inlineMediaRoot(authHome); root != "" {
+				allow = append(allow, "read_file("+root+"/*)")
+			}
 		}
 		perms["allow"] = allow
 	} else {
@@ -915,13 +929,101 @@ func (d *Driver) env(authHome string) []string {
 	return append(e, d.cfg.ExtraEnv...)
 }
 
-func (d *Driver) args(req brain.InvokeRequest, settingsPath string) []string {
+func inlineMediaRoot(authHome string) string {
+	home := strings.TrimSpace(authHome)
+	if home == "" {
+		home = strings.TrimSpace(os.Getenv("HOME"))
+	}
+	if home == "" {
+		return ""
+	}
+	// 放在 .gemini 之外，避免命中 agy 针对 ~/.gemini/antigravity-cli 的硬编码系统保护边界。
+	return filepath.Join(filepath.Clean(home), "inline_media")
+}
+
+func inlineImageExt(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "image/png":
+		return ".png"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	default:
+		return ".jpg"
+	}
+}
+
+// stageInlineImages 把已通过可见性校验的本轮压缩图落盘到独立单层临时文件，供 agy 首轮直接调用 view_file，
+// 省去 MCP view_image 往返与 offload 落盘，将看图从 3 跳降为 2 跳（支持多图并行查看）。
+func stageInlineImages(authHome string, req brain.InvokeRequest) ([]string, []byte, map[string]bool) {
+	if req.Kind == "format_fix" || len(req.InlineImages) == 0 || !hasViewImageTool(normalizeTools(req.AllowedTools)) {
+		return nil, req.Prompt, nil
+	}
+	root := inlineMediaRoot(authHome)
+	if root == "" {
+		return nil, req.Prompt, nil
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, req.Prompt, nil
+	}
+	allowed := make(map[string]bool, len(req.InlineImages))
+	var staged []string
+	var lines []string
+	cleanup := func() {
+		for _, p := range staged {
+			_ = os.Remove(p)
+		}
+	}
+	for i, im := range req.InlineImages {
+		if len(im.Data) == 0 {
+			continue
+		}
+		f, err := os.CreateTemp(root, fmt.Sprintf("media_%d_*%s", i, inlineImageExt(im.MIME)))
+		if err != nil {
+			cleanup()
+			return nil, req.Prompt, nil
+		}
+		p := filepath.Clean(f.Name())
+		_, werr := f.Write(im.Data)
+		cerr := f.Close()
+		if werr != nil || cerr != nil {
+			_ = os.Remove(p)
+			cleanup()
+			return nil, req.Prompt, nil
+		}
+		staged = append(staged, p)
+		allowed[p] = true
+		ref := im.Ref
+		if ref == "" {
+			ref = fmt.Sprintf("img#%d", i)
+		}
+		lines = append(lines, fmt.Sprintf("- %s: %s", ref, p))
+	}
+	if len(lines) == 0 {
+		cleanup()
+		return nil, req.Prompt, nil
+	}
+	note := "\n<system_notice>\n以下本轮图片已预加载到本地文件，请直接调用 view_file 查看（多张图可同时并行调用），无需再调用 view_image：\n" +
+		strings.Join(lines, "\n") + "\n</system_notice>\n"
+	prompt := append(append([]byte(nil), req.Prompt...), []byte(note)...)
+	return staged, prompt, allowed
+}
+
+func (d *Driver) args(req brain.InvokeRequest, authHome, settingsPath string) []string {
 	a := []string{
 		"--agent", agentName,
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--disable-slash-commands",
 		"--settings", settingsPath,
+	}
+	if req.Kind != "format_fix" && hasViewImageTool(normalizeTools(req.AllowedTools)) {
+		if root := inlineMediaRoot(authHome); root != "" {
+			if err := os.MkdirAll(root, 0o700); err == nil {
+				a = append(a, "--add-dir", root)
+			}
+		}
 	}
 	if req.Model != "" {
 		a = append(a, "--model", req.Model)
@@ -932,7 +1034,7 @@ func (d *Driver) args(req brain.InvokeRequest, settingsPath string) []string {
 	return a
 }
 
-func (d *Driver) handle(req brain.InvokeRequest, authHome string, line []byte, st *runState, sink brain.InvokeSink, stop func(string, brain.ErrorClass)) {
+func (d *Driver) handle(req brain.InvokeRequest, authHome string, inlineAllowed map[string]bool, line []byte, st *runState, sink brain.InvokeSink, stop func(string, brain.ErrorClass)) {
 	var e agyEvent
 	if json.Unmarshal(line, &e) != nil {
 		d.cfg.Log.Warn("无法解析 agy 输出行", "module", "05", "run", req.RunNo)
@@ -999,7 +1101,11 @@ func (d *Driver) handle(req brain.InvokeRequest, authHome string, line []byte, s
 			}
 			if su.ToolName == "read_file" || su.ToolName == "view_file" {
 				target := extractReadFilePath(su.ToolInfo)
-				if !hasViewImageTool(normalizeTools(req.AllowedTools)) || !isAllowedOffloadMediaPath(authHome, target) {
+				cleanTarget := ""
+				if filepath.IsAbs(target) {
+					cleanTarget = filepath.Clean(target)
+				}
+				if !hasViewImageTool(normalizeTools(req.AllowedTools)) || (!isAllowedOffloadMediaPath(authHome, target) && !inlineAllowed[cleanTarget]) {
 					stop("unallowed_read_file", brain.ErrInvalidOutput)
 					return
 				}

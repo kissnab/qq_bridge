@@ -65,21 +65,38 @@ func (s *Service) Archive(ctx context.Context, c gateway.Call, id string) error 
 }
 
 func (s *Service) WriteMind(ctx context.Context, c gateway.Call, a MindWriteArgs) error {
+	free := c.Kind == core.JobFreeTime
+	if free && (a.Doc != "diary" || a.Op != "append") {
+		return memory.ErrWriteFenced
+	}
 	if a.Doc != "diary" && a.Doc != "overview" && a.Doc != "self" {
 		return gateway.ArgError{Msg: "文档参数无效：缺少或错误的 doc（须为 diary、overview 或 self），请同时传 op（replace/append）和 content"}
 	}
 	self := c.Kind == "reflection_self" && c.Audience.Kind == "self" && a.Doc == "self"
 	main := c.Kind == "reflection_main" && c.Audience.Kind == "reflection" && (a.Doc == "diary" || a.Doc == "overview")
-	if !self && !main {
+	if !self && !main && !free {
 		return memory.ErrWriteFenced
 	}
 	if strings.TrimSpace(a.Content) == "" || (a.Op != "replace" && a.Op != "append") || (self && (a.Op != "replace" || strings.TrimSpace(a.ChangeNote) == "")) {
 		return gateway.ArgError{Msg: "文档参数无效：op 须为 replace 或 append，content 不能为空，更新 self 只能 replace 且须提供 change_note"}
 	}
 	return s.DB.Write(ctx, func(tx *store.Tx) error {
-		r, x, err := writable(ctx, tx, c)
-		if err != nil {
-			return err
+		var r store.ReflectionRun
+		var x Snapshot
+		if free {
+			if !c.CanWriteBatch || c.WriteFence == nil || c.ID == "" {
+				return memory.ErrWriteFenced
+			}
+			if err := c.WriteFence(ctx, tx, c.ID); err != nil {
+				return err
+			}
+			r.BusinessDay = s.Clock.Now().In(zone).Format(time.DateOnly)
+		} else {
+			var err error
+			r, x, err = writable(ctx, tx, c)
+			if err != nil {
+				return err
+			}
 		}
 		v := store.MindDocVersion{DocID: a.Doc, DocKind: a.Doc, VerID: core.NewID("ver"), BatID: c.BatID, TcID: c.ID, Op: a.Op,
 			Content: a.Content, ChangeNote: a.ChangeNote, RiskFlags: []string{}, CreatedAt: s.Clock.Now()}
