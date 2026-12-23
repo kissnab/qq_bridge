@@ -128,6 +128,54 @@ def scan_stream_logs(wakes_dir: pathlib.Path, since_ms: int) -> Dict[str, Any]:
                             c["outcome"] = "failed"
                         elif c["outcome"] != "failed":
                             c["outcome"] = "ok"
+                    else:
+                        inner = ev.get("ev")
+                        if isinstance(inner, dict):
+                            # 1) Gemini SSE: ev.candidates[].finishReason / ev.promptFeedback.blockReason
+                            pf = inner.get("promptFeedback")
+                            if isinstance(pf, dict) and pf.get("blockReason") == "PROHIBITED_CONTENT":
+                                c["end_at"] = at
+                                c["outcome"] = "failed"
+                            cands = inner.get("candidates")
+                            if isinstance(cands, list):
+                                for cand in cands:
+                                    if not isinstance(cand, dict):
+                                        continue
+                                    fr = cand.get("finishReason") or cand.get("finish_reason") or ""
+                                    if not fr:
+                                        continue
+                                    c["end_at"] = at
+                                    if fr == "MAX_TOKENS":
+                                        stats["max_tokens_truncs"] += 1
+                                        c["outcome"] = "failed"
+                                    elif fr in ("PROHIBITED_CONTENT", "SAFETY", "BLOCKLIST", "RECITATION"):
+                                        c["outcome"] = "failed"
+                                    elif c["outcome"] != "failed":
+                                        c["outcome"] = "ok"
+                            # 2) OpenAI SSE: ev.choices[].finish_reason
+                            choices = inner.get("choices")
+                            if isinstance(choices, list):
+                                for ch in choices:
+                                    if not isinstance(ch, dict):
+                                        continue
+                                    fr = ch.get("finish_reason") or ""
+                                    if not fr:
+                                        continue
+                                    c["end_at"] = at
+                                    if fr == "length":
+                                        stats["max_tokens_truncs"] += 1
+                                        c["outcome"] = "failed"
+                                    elif fr == "content_filter":
+                                        c["outcome"] = "failed"
+                                    elif c["outcome"] != "failed":
+                                        c["outcome"] = "ok"
+                            # 3) Antigravity / CLI 嵌套事件: ev.event == "result"
+                            if inner.get("event") == "result" or inner.get("type") == "result":
+                                c["end_at"] = at
+                                if inner.get("error") or inner.get("is_error") or inner.get("status") == "error":
+                                    c["outcome"] = "failed"
+                                elif c["outcome"] != "failed":
+                                    c["outcome"] = "ok"
                     if "PROHIBITED_CONTENT" in line or ev.get("block_reason") == "PROHIBITED_CONTENT":
                         stats["prohibited_blocks"] += 1
                         c["outcome"] = "failed"
@@ -390,6 +438,20 @@ def collect(data_dir: pathlib.Path, days: int) -> Tuple[Dict[str, Any], Dict[str
                 (since_ms, since_ms),
             )
         }
+        media_inj_row = cur.execute(
+            """
+            SELECT
+              SUM(CASE WHEN item_ref LIKE 'inline:%' THEN 1 ELSE 0 END) AS preloaded_inline,
+              SUM(CASE WHEN item_ref NOT LIKE 'inline:%' THEN 1 ELSE 0 END) AS tool_view_image
+            FROM session_injections
+            WHERE kind='tool_media' AND (?=0 OR at>=?)
+            """,
+            (since_ms, since_ms),
+        ).fetchone()
+        media_views = {
+            "preloaded_inline": (media_inj_row["preloaded_inline"] or 0) if media_inj_row else 0,
+            "tool_view_image": (media_inj_row["tool_view_image"] or 0) if media_inj_row else 0,
+        }
 
         # 6. P2-b: 修正为真实 Job 名 (summarize, reflection, reflection_daily, mind_export) 并限制观测窗口
         p2b_jobs = {
@@ -413,10 +475,22 @@ def collect(data_dir: pathlib.Path, days: int) -> Tuple[Dict[str, Any], Dict[str
                 "state": r["state"],
                 "scale": r["scale"],
                 "retries": r["retries"],
+                "docs_pub": r["docs_pub"] or 0,
+                "mems_pub": r["mems_pub"] or 0,
+                "outcome": r["outcome_tag"] or "",
                 "err": (r["error_text"] or "")[:48],
             }
             for r in cur.execute(
-                "SELECT business_day, trigger_kind, state, scale, retries, error_text FROM reflection_runs WHERE (?=0 OR cutoff_at>=?) ORDER BY cutoff_at DESC LIMIT 7",
+                """
+                SELECT
+                  rr.business_day, rr.trigger_kind, rr.state, rr.scale, rr.retries, rr.error_text,
+                  (SELECT COUNT(*) FROM entity_publishes ep WHERE ep.bat_id = rr.bat_id AND ep.entity_type = 'mind_doc') AS docs_pub,
+                  (SELECT COUNT(*) FROM entity_publishes ep WHERE ep.bat_id = rr.bat_id AND ep.entity_type = 'memory') AS mems_pub,
+                  (SELECT d.outcome FROM decisions d WHERE d.module='08' AND d.subject_id = rr.run_id AND d.reason_code = 'REFLECT_OUTCOME' ORDER BY d.at DESC LIMIT 1) AS outcome_tag
+                FROM reflection_runs rr
+                WHERE (?=0 OR rr.cutoff_at>=?)
+                ORDER BY rr.cutoff_at DESC LIMIT 7
+                """,
                 (since_ms, since_ms),
             )
         ]
@@ -554,6 +628,7 @@ def collect(data_dir: pathlib.Path, days: int) -> Tuple[Dict[str, Any], Dict[str
         },
         "tools_and_memory": {
             "tool_calls": tools_breakdown,
+            "media_views": media_views,
             "counts": mem_counts,
             "memory_access": mem_access_outcomes,
         },
@@ -622,7 +697,7 @@ def render_l0_md(l0: Dict[str, Any]) -> str:
         f"- 消息：{cs['messages']}；Outbox：{cs['outbox']}",
         f"- 路由(02)：{cs['route_02']}",
         f"- 唤醒：{cs['wakes']}；非成功原因：{cs['wake_end_reasons']}；聊天成功/明确沉默：{cs['chat_wakes_ok']}/{cs['explicit_silence']}",
-        f"- 工具调用：{tm['tool_calls']}；实体存量：{tm['counts']}；记忆访问：{tm['memory_access']}",
+        f"- 工具调用：{tm['tool_calls']}；看图拆解(预加载/工具)：{tm['media_views']}；实体存量：{tm['counts']}；记忆访问：{tm['memory_access']}",
         "",
         "## 4. P2-b 复盘与摘要",
         f"- Jobs：{p2['jobs']}；零外发违例：{p2['zero_egress_violations']}",
