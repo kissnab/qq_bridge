@@ -247,6 +247,7 @@ func dur(d time.Duration) Duration { return Duration{d} }
 // ReflectConfig 控制阶段摘要、每日复盘与阅读版导出。
 type ReflectConfig struct {
 	DailyBriefToMaintainer bool   `toml:"daily_brief_to_maintainer" json:"daily_brief_to_maintainer"`
+	DailyBriefTime         string `toml:"daily_brief_time" json:"daily_brief_time"`
 	Enabled                bool   `toml:"enabled" json:"enabled"`
 	CutoffTime             string `toml:"cutoff_time" json:"cutoff_time"`
 	MinEpisodeMsgs         int    `toml:"min_episode_msgs" json:"min_episode_msgs"`
@@ -552,6 +553,9 @@ func (c Config) Validate() error {
 		if !validTime(slot) {
 			bad("schedule.free_time_slots 无效：%q", slot)
 		}
+	}
+	if t := strings.TrimSpace(c.Reflect.DailyBriefTime); t != "" && !validTime(t) {
+		bad("reflect.daily_brief_time 无效：%q（需要 HH:MM 或留空）", c.Reflect.DailyBriefTime)
 	}
 	for scope, limit := range c.Usage.Limits {
 		switch scope {

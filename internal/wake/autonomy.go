@@ -14,7 +14,7 @@ import (
 )
 
 func isActive(kind string) bool {
-	return kind == KindPlan.Name || kind == KindCheck.Name || kind == KindFreeTime.Name
+	return kind == KindPlan.Name || kind == KindBrief.Name || kind == KindCheck.Name || kind == KindFreeTime.Name
 }
 
 func incompatible(a, b string) bool {
@@ -30,6 +30,8 @@ func (o *Orchestrator) enabled(kind string, chat core.ChatKey) bool {
 	switch kind {
 	case KindPlan.Name:
 		return a.Enabled && a.PlansEnabled && allowed(chat, a.PlanAllowChats)
+	case KindBrief.Name:
+		return a.Enabled && o.rt.Config().Reflect.DailyBriefToMaintainer && o.d.Identity.IsMaintainerChat(chat)
 	case KindCheck.Name:
 		return a.Enabled && a.AttentionEnabled && allowed(chat, a.AttentionAllowChats)
 	case KindFreeTime.Name:
@@ -52,7 +54,7 @@ func brake(kind string, pro usage.ProState) bool {
 		return true
 	}
 	switch kind {
-	case KindPlan.Name, KindFreeTime.Name, "replay":
+	case KindPlan.Name, KindBrief.Name, KindFreeTime.Name, "replay":
 		return tier >= .60
 	case KindCheck.Name, KindReflectionMain.Name, KindReflectionSelf.Name:
 		return tier >= .75

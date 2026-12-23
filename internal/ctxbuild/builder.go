@@ -180,7 +180,8 @@ func (b *Builder) SystemFor(visionEnabled bool) ([]byte, string, map[string]stri
 
 // BuildSpec 是一次组装的输入（04 §2）。
 type BuildSpec struct {
-	Plans []store.Plan
+	Plans             []store.Plan
+	BriefDay          string // chat_brief 目标业务日期 YYYY-MM-DD
 	Att               string
 	Ses               string
 	NewSession        bool
@@ -407,6 +408,8 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 			fmt.Fprintf(&ctxText, "计划备注：%s\n", esc(p.Note))
 			items = append(items, item{section: "context", kind: "plan", key: p.PlanID, ref: p.VerID, outcome: "included"})
 		}
+	} else if spec.Kind == "chat_brief" {
+		ctxText.WriteString(b.briefText(ctx, spec.Chat, spec.BriefDay))
 	} else if spec.Kind == "chat_check" {
 		ctxText.WriteString("这是你主动翻看群里的新消息。看到感兴趣或顺嘴能接的话题可以自然插一句；没什么想说或插不上话就输出 [沉默]。\n")
 	}
@@ -1079,4 +1082,60 @@ func (b *Builder) attentionText(ctx context.Context, c store.Chat) string {
 		return ""
 	}
 	return fmt.Sprintf("\n当前每 %d 分钟查看一次，下次查看 %s。无需重复设置，调整时请使用 attention_set。", st.IntervalMin, r.NextDueAt.In(time.Local).Format("01-02 15:04"))
+}
+
+// briefText 为每日早间维护者汇报组装指引、昨日概览与仅限群聊/维护者私聊的阶段摘要。
+// 严禁把第三方私聊的阶段摘要塞进维护者汇报上下文。
+func (b *Builder) briefText(ctx context.Context, maintainerChat core.ChatKey, day string) string {
+	var sb strings.Builder
+	sb.WriteString("现在是每日早间向维护者汇报的时间。系统已经先发出昨日运行状态小卡片，不要重复逐项背诵数字。\n")
+	sb.WriteString("请用你平时和维护者聊天的自然口吻发 1–2 条简短轻松的消息：有选择地聊聊昨天在群里或和大家聊过什么有意思的事，再说说今天想对维护者说的话。你写在日记里的私人碎碎念不用照搬；朋友私下跟你说的话要不要提由你自己拿捏。\n")
+	if day == "" {
+		return sb.String()
+	}
+	if doc, ok, err := store.Get[store.MindDoc](ctx, b.db, "doc_id = ?", "overview:"+day); err == nil && ok && strings.TrimSpace(doc.Content) != "" {
+		fmt.Fprintf(&sb, "\n昨日（%s）概览：\n%s\n", esc(day), esc(trimRunes(strings.TrimSpace(doc.Content), 500)))
+	}
+	eps, err := store.List[store.Episode](ctx, b.db, "to_time DESC", 8,
+		"deleted = 0 AND reflected_day = ? AND (chat LIKE 'qq:g:%' OR chat = ?)", day, string(maintainerChat))
+	if err == nil && len(eps) == 0 {
+		if d, perr := time.ParseInLocation(time.DateOnly, day, time.Local); perr == nil {
+			from := time.Date(d.Year(), d.Month(), d.Day(), 4, 0, 0, 0, time.Local)
+			to := from.Add(24 * time.Hour)
+			eps, _ = store.List[store.Episode](ctx, b.db, "to_time DESC", 8,
+				"deleted = 0 AND to_time >= ? AND to_time < ? AND (chat LIKE 'qq:g:%' OR chat = ?)",
+				store.Ms(from), store.Ms(to), string(maintainerChat))
+		}
+	}
+	if len(eps) > 0 {
+		sb.WriteString("\n昨日可见互动摘要（供挑选，不必全说）：\n")
+		chatNames := map[core.ChatKey]string{}
+		for _, ep := range eps {
+			label, ok := chatNames[ep.Chat]
+			if !ok {
+				if ep.Chat == maintainerChat {
+					label = "和维护者私聊"
+				} else if c, found, _ := b.db.GetChat(ctx, ep.Chat); found && c.DisplayName != "" {
+					label = "群「" + c.DisplayName + "」"
+				} else {
+					label = string(ep.Chat)
+				}
+				chatNames[ep.Chat] = label
+			}
+			sum := strings.TrimSpace(strings.ReplaceAll(ep.Summary, "\n", " "))
+			if sum == "" {
+				continue
+			}
+			fmt.Fprintf(&sb, "- %s：%s\n", esc(label), esc(trimRunes(sum, 140)))
+		}
+	}
+	return sb.String()
+}
+
+func trimRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }

@@ -316,7 +316,11 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	}
 	// 第 4a 步：取舍（04 §4.7.2）。只读，不调用模型；需要积压概要时估算中已按上限计入
 	dt := ResolveDigestTarget(snap, o.rt.Config())
-	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Plans: plans, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
+	briefDay := ""
+	if w.Kind == KindBrief.Name {
+		briefDay = w.OriginReason
+	}
+	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Plans: plans, BriefDay: briefDay, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
 		DigestProvider: dt.Provider, DigestModel: dt.Model, DigestIndependent: dt.Independent,
 		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers, VisionEnabled: visionEnabled})
 	if err != nil {

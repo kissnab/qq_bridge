@@ -31,6 +31,7 @@ func ChatKinds() []string { return []string{KindPrivate.Name, KindMention.Name, 
 // P1 的唤醒类型（03 §2）。
 var (
 	KindPlan           = Kind{Name: "chat_plan", Priority: 4, Scope: usage.ScopePlan, Tools: chatTools}
+	KindBrief          = Kind{Name: "chat_brief", Priority: 5, Scope: usage.ScopePlan, Tools: chatTools}
 	KindCheck          = Kind{Name: "chat_check", Priority: 6, Scope: usage.ScopeCheck, Tools: chatTools}
 	KindFreeTime       = Kind{Name: "free_time", Priority: 7, Scope: usage.ScopeFreeTime, Tools: []string{"memory_search", "note_save", "mind_write"}}
 	KindReflectionMain = Kind{Name: "reflection_main", Priority: 8, Scope: usage.ScopeReflection, Tools: []string{"memory_search", "memory_save", "note_archive", "mind_write", "history_search"}}
@@ -43,6 +44,7 @@ var (
 // Kinds 按名字查找唤醒类型。
 var Kinds = map[string]Kind{
 	KindPlan.Name: KindPlan,
+	KindBrief.Name: KindBrief,
 	KindCheck.Name: KindCheck,
 	KindFreeTime.Name: KindFreeTime,
 	KindReflectionMain.Name: KindReflectionMain,

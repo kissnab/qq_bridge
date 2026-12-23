@@ -245,8 +245,8 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
 	a.Gateway = gateway.New(db, nil, log)
 	chatKinds := wake.ChatKinds()
-	if a.Autonomy.Enabled() || a.Autonomy.PlansEnabled() {
-		chatKinds = append(chatKinds, wake.KindCheck.Name, wake.KindPlan.Name)
+	if a.Autonomy.Enabled() || a.Autonomy.PlansEnabled() || cfg.Autonomy.Enabled {
+		chatKinds = append(chatKinds, wake.KindCheck.Name, wake.KindPlan.Name, wake.KindBrief.Name)
 	}
 	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: chatKinds, Web: searcher(cfg, db, a.Alerter), Media: a.Media, Memory: a.Memory})...)
 	var gwURL string
