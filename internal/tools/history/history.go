@@ -56,8 +56,8 @@ func (p Provider) Tools() []gateway.ToolDef {
 			if k != "reflection_main" {
 				return
 			}
-			t.Description = "只读查证截止前的聊天消息。提供 chat（准入会话键）或 ref（m123）。"
-			t.InputSchema = json.RawMessage(strings.Replace(schema, `"properties": {`, `"properties": {"chat":{"type":"string"},"ref":{"type":"string","pattern":"^m[0-9]+$"},`, 1))
+			t.Description = "只读查证截止前的聊天消息。必须提供 chat（原样复制本轮摘要中的准入会话键，如 qq:g:123456 或 qq:p:123456，切勿编造）或 ref（单条消息编号，如 m1234）。"
+			t.InputSchema = json.RawMessage(strings.Replace(schema, `"properties": {`, `"properties": {"chat":{"type":"string","description":"准入会话键，原样复制摘要中的 qq:g:... 或 qq:p:..."},"ref":{"type":"string","pattern":"^m[0-9]+$","description":"单条消息编号，如 m1234"},`, 1))
 		},
 		Timeout: 10 * time.Second, MaxPerAttempt: 3, MaxResultTokens: 2000, Handler: p.run}}
 }
@@ -72,13 +72,16 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 	spec := ctxbuild.HistorySpec{Att: c.Att, Manifest: c.Manifest, TcID: c.ID, Chat: c.Chat, Query: strings.TrimSpace(a.Query), Limit: a.Limit, VisionEnabled: c.VisionEnabled}
 	if c.Kind == "reflection_main" && c.Audience.Kind == "reflection" {
 		if a.Chat == "" && a.Ref == "" {
-			return gateway.Result{}, gateway.ArgError{Msg: "需提供 chat 或 ref"}
+			return gateway.Result{}, gateway.ArgError{Msg: "复盘查证必须提供 chat（原样复制摘要中的 qq:g:... 或 qq:p:...）或 ref（单条消息编号如 m1234）"}
 		}
 		spec.Reflection, spec.Chat, spec.Cutoff, spec.CutoffAt = true, a.Chat, c.Audience.Cutoff, c.Audience.CutoffPublishedAt
 		if a.Ref != "" {
+			if strings.Contains(a.Ref, "..") {
+				return gateway.Result{}, gateway.ArgError{Msg: "ref 只能是单条消息编号（如 m1234），不能传范围；查时间段请传 chat 与关键词 query"}
+			}
 			n, err := strconv.ParseInt(strings.TrimPrefix(a.Ref, "m"), 10, 64)
 			if err != nil || n <= 0 || !strings.HasPrefix(a.Ref, "m") {
-				return gateway.Result{}, gateway.ArgError{Msg: "ref 格式错误"}
+				return gateway.Result{}, gateway.ArgError{Msg: "ref 格式错误（应为 m1234）"}
 			}
 			spec.Ref = n
 		}

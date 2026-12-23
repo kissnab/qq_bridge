@@ -438,3 +438,39 @@ func TestReflectionFreezesAttentionAtCutoff(t *testing.T) {
 		t.Fatal(retry.Attention)
 	}
 }
+
+func TestReflectOutcomeAuditAndEmptyPublicNotice(t *testing.T) {
+	ctx := t.Context()
+	s, f := setup(t)
+	at := f.now.Add(-2 * time.Hour)
+	g := core.GroupChat(77)
+	put(t, s, store.Chat{Key: g, Status: store.ChatActive})
+	put(t, s, store.Episode{Topics: []string{}, Speakers: []string{}, EpID: "ep_o1", SesID: "ses_o1", VerID: "ver_ep_o1", ToTime: at})
+	put(t, s, store.EpisodeVersion{Topics: []string{}, Speakers: []string{}, EpID: "ep_o1", VerID: "ver_ep_o1", Summary: "聊了周末安排", Chat: g, FromSeq: 1, ToSeq: 5})
+
+	var sawMainEvidence, sawSelfEmptyNotice bool
+	f.run = func(spec brain.RunSpec) bool {
+		body := string(spec.Prompt)
+		if f.open.Kind == "reflection_main" {
+			sawMainEvidence = strings.Contains(body, "evidence_kind") && strings.Contains(body, "禁止传摘要区间")
+		}
+		if f.open.Kind == "reflection_self" {
+			sawSelfEmptyNotice = strings.Contains(body, "公开记忆候选为空")
+		}
+		// 模拟全程未调用写工具，直接返回空总结
+		return true
+	}
+	check(t, s.Daily(ctx, store.Job{}))
+	check(t, s.Run(ctx, "2026-12-09"))
+	if !sawMainEvidence {
+		t.Fatal("reflection_main prompt missing evidence_kind / single-ref guidance")
+	}
+	if !sawSelfEmptyNotice {
+		t.Fatal("reflection_self prompt missing empty public candidate notice")
+	}
+	ds, err := s.DB.DecisionsByReason(ctx, "REFLECT_OUTCOME")
+	check(t, err)
+	if len(ds) != 1 || ds[0].Outcome != "no_write_attempt" {
+		t.Fatalf("want 1 REFLECT_OUTCOME=no_write_attempt, got %+v", ds)
+	}
+}

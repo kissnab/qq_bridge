@@ -245,10 +245,14 @@ func (s *Service) prompt(ctx context.Context, x *Snapshot, self bool) ([]byte, e
 	}
 	ids := x.Public
 	if self {
-		b.WriteString("只参考公开信息，必要时调用 mind_write（参数 doc=\"self\"、op=\"replace\"、content、change_note）更新 self 并注明理由。\n")
+		if len(ids) == 0 {
+			b.WriteString("只参考公开信息。当前公开记忆候选为空（0 条），没有新的公开记忆资料；无需反复调用 memory_search 空查，若无需更新 self 请直接输出简短总结或留空结束。\n")
+		} else {
+			b.WriteString("只参考公开信息，必要时调用 mind_write（参数 doc=\"self\"、op=\"replace\"、content、change_note）更新 self 并注明理由。\n")
+		}
 	} else {
 		ids = x.Memories
-		b.WriteString("整理记忆（memory_save 参数 op/category/title/content/source_refs，category 为 fact|preference|event|impression|relationship|habit）、归档便签（note_archive 参数 note_id），调用 mind_write（参数 doc=\"diary\" 或 \"overview\"、op=\"replace\" 或 \"append\"、content）写日记和概览。必要时通过 history_search 查证。\n")
+		b.WriteString("整理记忆（memory_save：create/update 必填 op/category/evidence_kind/title/content/source_refs；category 为 fact|preference|event|impression|relationship|habit，evidence_kind 为 self_report|third_party|impression|event|playful；source_refs 必须是单条消息编号数组如 [\"m1234\"]，禁止传摘要区间 m100..m150）、归档便签（note_archive 参数 note_id），调用 mind_write（参数 doc=\"diary\" 或 \"overview\"、op=\"replace\" 或 \"append\"、content）写日记和概览。如需查单条消息编号再建记忆，调用 history_search 并原样复制本轮摘要中的会话键 chat（qq:g:... 或 qq:p:...）或传单条 ref（m1234）；查不到单条证据时直接跳过，不要硬造。\n")
 		processed := 0
 		for _, id := range x.Episodes {
 			v, err := version[store.EpisodeVersion](ctx, s.DB, id)
@@ -483,6 +487,9 @@ func (s *Service) publish(ctx context.Context, r store.ReflectionRun, x Snapshot
 		if _, err := store.Update[store.Batch](ctx, tx, map[string]any{"state": "published", "committed_at": store.Ms(now), "published_at": store.Ms(now)}, "bat_id=?", r.BatID); err != nil {
 			return err
 		}
+		if err := recordReflectOutcome(ctx, tx, r, x, now); err != nil {
+			return err
+		}
 		if r.TriggerKind == "daily" && s.Config.Autonomy.Enabled && s.Config.Reflect.DailyBriefToMaintainer {
 			if _, err := s.Scheduler.Schedule(ctx, tx, scheduler.JobSpec{
 				Kind: core.JobDailyBrief, DedupeKey: "daily_brief:" + r.BusinessDay, OnExists: scheduler.Keep,
@@ -492,6 +499,67 @@ func (s *Service) publish(ctx context.Context, r store.ReflectionRun, x Snapshot
 			}
 		}
 		return finishRun(ctx, tx, r, now, len(x.Memories))
+	})
+}
+
+func recordReflectOutcome(ctx context.Context, tx *store.Tx, r store.ReflectionRun, x Snapshot, now time.Time) error {
+	docsPub, err := store.Count[store.EntityPublish](ctx, tx, "bat_id=? AND entity_type='mind_doc'", r.BatID)
+	if err != nil {
+		return err
+	}
+	memsPub, err := store.Count[store.EntityPublish](ctx, tx, "bat_id=? AND entity_type='memory'", r.BatID)
+	if err != nil {
+		return err
+	}
+	notesPub, err := store.Count[store.EntityPublish](ctx, tx, "bat_id=? AND entity_type='self_note'", r.BatID)
+	if err != nil {
+		return err
+	}
+	writeAttempts, err := store.Count[store.ToolCall](ctx, tx, "wak_id=? AND tool IN ('mind_write','memory_save','note_archive')", r.WakID)
+	if err != nil {
+		return err
+	}
+	writeErrors, err := store.Count[store.ToolCall](ctx, tx, "wak_id=? AND tool IN ('mind_write','memory_save','note_archive') AND status IN ('error','denied')", r.WakID)
+	if err != nil {
+		return err
+	}
+	budgetClosing, err := store.Count[store.ToolCall](ctx, tx, "wak_id=? AND reason_code IN ('TOOL_BUDGET_CLOSING','TOOL_LIMIT','TOOL_AFTER_CLOSING')", r.WakID)
+	if err != nil {
+		return err
+	}
+	outcome := "skipped"
+	switch {
+	case docsPub+memsPub+notesPub > 0:
+		outcome = "published"
+	case len(x.Episodes) == 0 && len(x.Notes) == 0 && len(x.Memories) == 0:
+		outcome = "no_material"
+	case budgetClosing > 0:
+		outcome = "budget_closing"
+	case writeErrors > 0:
+		outcome = "write_error"
+	case writeAttempts == 0:
+		outcome = "no_write_attempt"
+	}
+	return tx.InsertDecision(ctx, store.Decision{
+		At:          now,
+		Module:      "08",
+		SubjectType: "reflection",
+		SubjectID:   r.RunID,
+		Outcome:     outcome,
+		Reason:      "REFLECT_OUTCOME",
+		Detail: map[string]any{
+			"day":               r.BusinessDay,
+			"episodes":          len(x.Episodes),
+			"notes":             len(x.Notes),
+			"memories":          len(x.Memories),
+			"public_candidates": len(x.Public),
+			"docs_pub":          docsPub,
+			"mems_pub":          memsPub,
+			"notes_pub":         notesPub,
+			"write_attempts":    writeAttempts,
+			"write_errors":      writeErrors,
+			"budget_closing":    budgetClosing,
+		},
 	})
 }
 

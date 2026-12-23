@@ -71,10 +71,10 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 	}
 	if op != "delete" {
 		if !AllowedCategories[req.Category] {
-			return SaveMemoryResult{}, fmt.Errorf("不支持的 category：%q", req.Category)
+			return SaveMemoryResult{}, fmt.Errorf("缺少或不支持的 category：%q（必填，可选：fact|preference|event|impression|relationship|habit）", req.Category)
 		}
 		if _, ok := EvidenceConfidenceCap[req.EvidenceKind]; !ok {
-			return SaveMemoryResult{}, fmt.Errorf("不支持的 evidence_kind：%q", req.EvidenceKind)
+			return SaveMemoryResult{}, fmt.Errorf("缺少或不支持的 evidence_kind：%q（必填，可选：self_report|third_party|impression|event|playful）", req.EvidenceKind)
 		}
 		req.Title = strings.TrimSpace(req.Title)
 		req.Content = strings.TrimSpace(req.Content)
@@ -352,9 +352,12 @@ func (s *Service) resolveMessageSourcesTx(ctx context.Context, tx *store.Tx, ref
 	var maxPos int64
 	var firstSender core.PersonKey
 	for _, raw := range refs {
+		if strings.Contains(raw, "..") {
+			return nil, 0, "", fmt.Errorf("来源消息编号不能是区间 %q，必须提供单条消息编号（如 m1234）；可先用 history_search 查证", raw)
+		}
 		seq, err := parseMsgRef(raw)
 		if err != nil {
-			return nil, 0, "", fmt.Errorf("来源消息编号无效：%q", raw)
+			return nil, 0, "", fmt.Errorf("来源消息编号无效：%q（格式应为 m1234）", raw)
 		}
 		m, ok, err := store.Get[store.Message](ctx, tx, "msg_seq = ?", seq)
 		if err != nil {

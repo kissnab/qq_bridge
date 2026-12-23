@@ -39,6 +39,8 @@ func (p Provider) Tools() []gateway.ToolDef {
 				_ = json.Unmarshal(t.InputSchema, &schema)
 				delete(schema["properties"].(map[string]any), "include_private_for_relay")
 				t.InputSchema, _ = json.Marshal(schema)
+				t.Description = "只读检索全局公开长期记忆（若当前无公开候选，不要反复检索）。"
+				t.MaxPerAttempt = 1
 			},
 			Description:     "检索关于人、事、偏好与经历的长期记忆。返回已经过隐私可见性过滤的记忆条目。",
 			InputSchema:     json.RawMessage(schemaSearch),
@@ -130,14 +132,14 @@ const schemaSave = `{
       },
       "description": "仅复盘可用：合并多条旧记忆"
     },
-    "category": {"type": "string", "enum": ["fact", "preference", "event", "impression", "relationship", "habit"]},
-    "evidence_kind": {"type": "string", "enum": ["self_report", "third_party", "impression", "event", "playful"]},
+    "category": {"type": "string", "enum": ["fact", "preference", "event", "impression", "relationship", "habit"], "description": "create/update 必填：记忆类别"},
+    "evidence_kind": {"type": "string", "enum": ["self_report", "third_party", "impression", "event", "playful"], "description": "create/update 必填：证据来源类型"},
     "subjects": {"type": "array", "items": {"type": "string"}},
     "title": {"type": "string", "description": "简短标题（不超过 60 字）"},
-    "content": {"type": "string", "description": "记忆正文（不超过 500 字）"},
+    "content": {"type": "string", "description": "create/update 必填：记忆正文（不超过 500 字）"},
     "tags": {"type": "array", "items": {"type": "string"}},
     "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-    "source_refs": {"type": "array", "items": {"type": "string"}, "description": "来源消息编号，如 [\"m1234\"]"}
+    "source_refs": {"type": "array", "items": {"type": "string"}, "description": "单条来源消息编号数组，如 [\"m1234\"]（禁止传 m100..m150 范围；无确切单条编号请先用 history_search 查证或跳过）"}
   },
   "required": ["op"],
   "additionalProperties": false
@@ -216,6 +218,12 @@ func (p Provider) runSearch(ctx context.Context, c gateway.Call) (gateway.Result
 	if c.Kind == "reflection_self" {
 		if a.IncludePrivateForRelay || aud.Kind != "self" {
 			return gateway.Result{}, gateway.ArgError{Msg: "仅可读取公开记忆"}
+		}
+		if len(aud.PublicVersions) == 0 {
+			return gateway.Result{
+				Items: []gateway.Item{{Text: "当前公开记忆候选为空，没有可检索的公开记忆，请不要继续检索，直接结束即可。"}},
+				Meta:  map[string]any{"hits": 0, "public_empty": true},
+			}, nil
 		}
 		c.BatID = ""
 	}
