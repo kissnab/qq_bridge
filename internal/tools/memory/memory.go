@@ -28,6 +28,10 @@ func (p Provider) Tools() []gateway.ToolDef {
 		{
 			Name:            "memory_search",
 			ForKind: func(t *gateway.ToolDef, k string) {
+				if k == "reflection_main" {
+					t.MaxPerAttempt = 12
+					return
+				}
 				if k != "reflection_self" {
 					return
 				}

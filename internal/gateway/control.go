@@ -8,6 +8,7 @@ const (
 	CtlPrivateSource ControlID = "private_source"
 	CtlNotFound      ControlID = "not_found"
 	CtlLimit         ControlID = "limit"
+	CtlToolLimit     ControlID = "tool_limit"
 	CtlBudgetClosing ControlID = "budget_closing"
 	CtlClosing       ControlID = "closing"
 	CtlTimeout       ControlID = "timeout"
@@ -42,6 +43,7 @@ var controlText = map[ControlID]string{
 	CtlPrivateSource: "SELF_DOC_PRIVATE_SOURCE_FORBIDDEN",
 	CtlNotFound:      "没有找到。",
 	CtlLimit:         "这次能用的工具次数已经用完了，请根据已有的信息直接给出回复。",
+	CtlToolLimit:     "这个工具本次的调用次数已达上限，不能再调用它；但其他工具仍可继续使用，或者直接根据已有信息给出回复。",
 	CtlBudgetClosing: "额度不够再继续查了，请根据已有的信息直接给出回复。",
 	CtlClosing:       "已经不能再用工具了，请直接给出回复。",
 	CtlTimeout:       "这次调用超时了，没有结果。",

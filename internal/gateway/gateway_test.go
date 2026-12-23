@@ -254,3 +254,47 @@ func TestBackfillFinalDelivery(t *testing.T) {
 		} else if len(rows) != 1 || rows[0].Key != "2" || rows[0].Outcome != "partial" || rows[0].RenderedExcerpt != first[:100] || !strings.HasPrefix(body, rows[0].RenderedExcerpt) { t.Fatal(body, rows) }
 	}
 }
+
+func TestPerToolLimitDoesNotCloseOtherTools(t *testing.T) {
+	search := def("search", func(context.Context, Call) (Result, error) {
+		return Result{Items: []Item{{Text: "hit", Sources: []string{"m1"}}}}, nil
+	})
+	search.MaxPerAttempt = 2
+	write := def("write", func(context.Context, Call) (Result, error) {
+		return Result{Items: []Item{{Text: "saved", Sources: []string{"m1"}}}}, nil
+	})
+	g, db, url := setup(t, search, write)
+	tok, _ := g.Open(OpenSpec{Att: "att_per_tool", Wak: "wak_1", Kind: "chat", Allowed: []string{"search", "write"}, MaxCalls: 10, Usage: &fakeUsage{}})
+	cs, err := connect(t, url, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	for i := 0; i < 2; i++ {
+		if s, e := call(t, cs, "search"); e || s != "hit" {
+			t.Fatalf("search #%d: err=%v body=%q", i+1, e, s)
+		}
+	}
+	// 第 3 次触发单工具上限，但不能锁死整次尝试
+	if s, e := call(t, cs, "search"); !e || !strings.Contains(s, "其他工具仍可继续使用") {
+		t.Fatalf("expected per-tool limit hint, err=%v body=%q", e, s)
+	}
+	// 仍可继续调用其他工具
+	if s, e := call(t, cs, "write"); e || s != "saved" {
+		t.Fatalf("expected other tool to still work after per-tool limit, err=%v body=%q", e, s)
+	}
+
+	tcs, err := store.List[store.ToolCall](context.Background(), db, "started_at, tc_id", 0, "att_id = ?", "att_per_tool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(tcs))
+	for _, c := range tcs {
+		got = append(got, c.Tool+":"+c.Status+"/"+c.Reason)
+	}
+	want := "search:ok/,search:ok/,search:denied/TOOL_LIMIT,write:ok/"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("records=%v want=%s", got, want)
+	}
+}

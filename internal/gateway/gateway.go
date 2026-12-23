@@ -400,13 +400,19 @@ func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.Raw
 		tc.Status, tc.Reason, payload.text, isErr = "denied", "TOOL_AFTER_CLOSING", controlText[CtlClosing], true
 		return record()
 	}
-	a.calls++
-	a.perTool[t.Name]++
-	if (s.MaxCalls > 0 && a.calls > s.MaxCalls) || (t.MaxPerAttempt > 0 && a.perTool[t.Name] > t.MaxPerAttempt) {
+	if s.MaxCalls > 0 && a.calls+1 > s.MaxCalls {
+		a.calls++
 		a.closing = true
 		tc.Status, tc.Reason, payload.text, isErr = "denied", "TOOL_LIMIT", controlText[CtlLimit], true
 		return g.reserveAndCommit(ctx, a, &tc, &payload, &isErr, &needRollback, record)
 	}
+	if t.MaxPerAttempt > 0 && a.perTool[t.Name]+1 > t.MaxPerAttempt {
+		// 仅该工具达到单工具上限，不锁死整次尝试，允许继续调用其他未达上限的工具（如 mind_write / memory_save）。
+		tc.Status, tc.Reason, payload.text, isErr = "denied", "TOOL_LIMIT", controlText[CtlToolLimit], true
+		return g.reserveAndCommit(ctx, a, &tc, &payload, &isErr, &needRollback, record)
+	}
+	a.calls++
+	a.perTool[t.Name]++
 	// MR-03：若启用了写栅栏，执行前先将 tool_calls 登记为 running，供单写事务内 WriteFence 校验
 	if s.WriteFence != nil {
 		tc.Status = "running"
