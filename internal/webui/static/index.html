@@ -50,6 +50,9 @@
         <button class="nav-item" data-tab="brain">
           <span class="nav-icon">◈</span><span>大脑与 API</span>
         </button>
+        <button class="nav-item" data-tab="autonomy">
+          <span class="nav-icon">◎</span><span>自主与准入</span>
+        </button>
         <button class="nav-item" data-tab="system">
           <span class="nav-icon">⚙</span><span>系统参数</span>
         </button>
@@ -306,7 +309,225 @@
           </div>
         </section>
 
-        <!-- Tab 3: 系统参数 -->
+        <!-- Tab 3: 自主与准入 -->
+        <section id="tab-autonomy" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>群聊与私聊准入管理</h3>
+                <p class="muted small">左侧「会话准入」操作（准入/静音/停用）实时生效；右侧「自主白名单」勾选保存到 <code>config.toml</code>，重启 <code>bridge</code> 后生效。</p>
+              </div>
+              <div class="btn-row">
+                <div class="seg-control">
+                  <button type="button" class="seg-btn active" data-chat-filter="all">全部</button>
+                  <button type="button" class="seg-btn" data-chat-filter="group">仅群聊</button>
+                  <button type="button" class="seg-btn" data-chat-filter="private">仅私聊</button>
+                </div>
+                <button type="button" class="btn btn-outline btn-sm" id="btn-autonomy-refresh-chats">刷新会话</button>
+                <button type="button" class="btn btn-outline btn-sm" id="btn-autonomy-validate-top">校验配置</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-autonomy-save-top">保存配置</button>
+              </div>
+            </div>
+
+            <div class="allow-mode-grid">
+              <div class="allow-mode-card">
+                <div class="allow-mode-title">
+                  <span>注意力巡群白名单</span>
+                  <span class="badge badge-gray" id="allow-count-attention">全部已准入群</span>
+                </div>
+                <select id="cfg-allow-mode-attention">
+                  <option value="all">全部已准入群聊（留空 []）</option>
+                  <option value="selected">仅限下方勾选的群聊</option>
+                </select>
+                <p class="muted small">仅对群聊生效；对应 <code>attention_allow_chats</code>。</p>
+              </div>
+              <div class="allow-mode-card">
+                <div class="allow-mode-title">
+                  <span>主动发言白名单</span>
+                  <span class="badge badge-gray" id="allow-count-active-send">全部已准入会话</span>
+                </div>
+                <select id="cfg-allow-mode-active-send">
+                  <option value="all">全部已准入会话（留空 []）</option>
+                  <option value="selected">仅限下方勾选的会话</option>
+                </select>
+                <p class="muted small">控制巡群插话/主动发言范围；对应 <code>active_send_allow_chats</code>。</p>
+              </div>
+              <div class="allow-mode-card">
+                <div class="allow-mode-title">
+                  <span>主动计划 / 私聊找人白名单</span>
+                  <span class="badge badge-gray" id="allow-count-plan">全部已准入会话</span>
+                </div>
+                <select id="cfg-allow-mode-plan">
+                  <option value="all">全部已准入会话（留空 []）</option>
+                  <option value="selected">仅限下方勾选的会话</option>
+                </select>
+                <p class="muted small">控制定时提醒/约定找人（支持群聊与私聊）；对应 <code>plan_allow_chats</code>。</p>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="access-table">
+                <thead>
+                  <tr>
+                    <th>会话（群聊 / 私聊）</th>
+                    <th>准入状态与快捷操作（实时）</th>
+                    <th class="col-center">注意力巡群</th>
+                    <th class="col-center">主动发言</th>
+                    <th class="col-center">主动计划</th>
+                  </tr>
+                </thead>
+                <tbody id="autonomy-chats-tbody">
+                  <tr><td colspan="5" class="select-empty">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="sub-card" style="margin-top:14px">
+              <h4>手动添加群聊或私聊（未出现在列表中的群号 / QQ 号）</h4>
+              <div class="inline-form" style="flex-wrap:wrap">
+                <select id="manual-chat-type" style="width:140px">
+                  <option value="g">群聊 (qq:g:)</option>
+                  <option value="p">私聊 (qq:p:)</option>
+                </select>
+                <input id="manual-chat-id" type="text" placeholder="输入纯数字群号/QQ号，或完整 qq:g:123 / qq:p:456" class="grow" />
+                <button type="button" class="btn btn-outline btn-sm" id="btn-manual-chat-add">加入配置表</button>
+                <button type="button" class="btn btn-success btn-sm" id="btn-manual-chat-allow">直接准入 (/allow)</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>自主能力开关、作息与限额（[autonomy] / [schedule] / [usage.limits]）</h3>
+                <p class="muted small">保存前同样经过 Go 原生 <code>config.Validate()</code> 严格校验；关闭「自主能力总开关」时以下子功能全部不会生效。</p>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-outline btn-sm" id="btn-autonomy-validate">校验配置</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-autonomy-save">保存配置</button>
+              </div>
+            </div>
+
+            <div class="stack-lg">
+              <div class="sub-card">
+                <h4>功能开关</h4>
+                <div class="switch-grid">
+                  <label class="switch-card">
+                    <input type="checkbox" id="cfg-auto-enabled" />
+                    <div>
+                      <div class="switch-card-title">自主能力总开关 (autonomy.enabled)</div>
+                      <div class="muted small">总控开关；关闭时下方所有自主能力均停用</div>
+                    </div>
+                  </label>
+                  <label class="switch-card" data-auto-sub="1">
+                    <input type="checkbox" id="cfg-auto-attention" />
+                    <div>
+                      <div class="switch-card-title">注意力巡群 (attention_enabled)</div>
+                      <div class="muted small">定时翻看群内未 @ 消息</div>
+                    </div>
+                  </label>
+                  <label class="switch-card" data-auto-sub="1">
+                    <input type="checkbox" id="cfg-auto-active-send" />
+                    <div>
+                      <div class="switch-card-title">主动发言 (active_send_enabled)</div>
+                      <div class="muted small">允许在巡群时顺手自然插话</div>
+                    </div>
+                  </label>
+                  <label class="switch-card" data-auto-sub="1">
+                    <input type="checkbox" id="cfg-auto-plans" />
+                    <div>
+                      <div class="switch-card-title">主动计划 / 私聊找人 (plans_enabled)</div>
+                      <div class="muted small">允许创建定时提醒与约定联系计划</div>
+                    </div>
+                  </label>
+                  <label class="switch-card" data-auto-sub="1">
+                    <input type="checkbox" id="cfg-auto-free-time" />
+                    <div>
+                      <div class="switch-card-title">自由时间 (free_time_enabled)</div>
+                      <div class="muted small">按时间槽独自整理日记并视情况安排计划</div>
+                    </div>
+                  </label>
+                  <label class="switch-card" data-auto-sub="1">
+                    <input type="checkbox" id="cfg-auto-approval" />
+                    <div>
+                      <div class="switch-card-title">好友 / 加群审批 (approval_enabled)</div>
+                      <div class="muted small">收到好友或入群请求时经维护者审批处理</div>
+                    </div>
+                  </label>
+                  <label class="switch-card" data-auto-sub="1">
+                    <input type="checkbox" id="cfg-reflect-brief" />
+                    <div>
+                      <div class="switch-card-title">每日维护者早间汇报 (reflect.daily_brief_to_maintainer)</div>
+                      <div class="muted small">早上到点先发昨日状态小卡片，再由 A 小姐亲口聊聊昨日互动与想说的话</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <div class="sub-card">
+                <h4>作息与自由时间槽（[schedule]）</h4>
+                <div class="form-grid-3">
+                  <div style="display:flex;align-items:center;padding-top:18px">
+                    <label class="switch-inline">
+                      <input type="checkbox" id="cfg-sched-enabled" />
+                      <span>启用作息控制 (schedule.enabled)</span>
+                    </label>
+                  </div>
+                  <label class="field">
+                    <span>夜间安静时段 (quiet_hours，HH:MM-HH:MM)</span>
+                    <input id="cfg-sched-quiet" type="text" placeholder="23:30-07:30" />
+                  </label>
+                  <div style="display:flex;align-items:center;padding-top:18px">
+                    <label class="switch-inline">
+                      <input type="checkbox" id="cfg-sched-quiet-mentions" />
+                      <span>安静时段仍回复 @ / 叫名字 (quiet_allow_mentions)</span>
+                    </label>
+                  </div>
+                  <label class="field span-2">
+                    <span>自由时间槽 (free_time_slots，逗号分隔 HH:MM)</span>
+                    <input id="cfg-sched-slots" type="text" placeholder="10:30, 16:30, 21:30" />
+                  </label>
+                  <label class="field">
+                    <span>每日汇报发送时间 (daily_brief_time)</span>
+                    <input id="cfg-reflect-brief-time" type="text" placeholder="09:00（留空跟随作息结束）" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="sub-card">
+                <h4>频次与预算护栏（[autonomy] / [usage.limits]）</h4>
+                <div class="form-grid-4">
+                  <label class="field"><span>主动发言单群每日上限</span><input id="cfg-auto-as-chat" type="number" min="0" /></label>
+                  <label class="field"><span>主动发言全局每日上限</span><input id="cfg-auto-as-global" type="number" min="0" /></label>
+                  <label class="field"><span>主动计划单会话每日上限</span><input id="cfg-auto-plan-chat" type="number" min="0" /></label>
+                  <label class="field"><span>主动计划全局每日上限</span><input id="cfg-auto-plan-global" type="number" min="0" /></label>
+                  <label class="field"><span>巡群默认间隔 (check_default_interval)</span><input id="cfg-auto-chk-def" type="text" placeholder="1h0m0s" /></label>
+                  <label class="field"><span>巡群单群每日上限</span><input id="cfg-auto-chk-chat" type="number" min="0" /></label>
+                  <label class="field"><span>巡群全局每日上限</span><input id="cfg-auto-chk-global" type="number" min="0" /></label>
+                  <label class="field"><span>发言后巡群冷却 (check_speak_cooldown)</span><input id="cfg-auto-chk-cd" type="text" placeholder="30m0s" /></label>
+                  <label class="field"><span>巡群预算上限 (usage.limits.check)</span><input id="cfg-limit-check" type="number" min="0" /></label>
+                  <label class="field"><span>巡群保底预算 (check_floor)</span><input id="cfg-limit-check-floor" type="number" min="0" /></label>
+                  <label class="field"><span>计划预算上限 (usage.limits.plan)</span><input id="cfg-limit-plan" type="number" min="0" /></label>
+                  <label class="field"><span>自由时间预算 (free_time)</span><input id="cfg-limit-free-time" type="number" min="0" /></label>
+                </div>
+              </div>
+
+              <details class="sub-card">
+                <summary class="details-summary">更多自主能力参数（间隔边界 / 计划上限 / 审批有效期）</summary>
+                <div class="form-grid-3" style="margin-top:12px">
+                  <label class="field"><span>巡群最小间隔 (check_min_interval)</span><input id="cfg-auto-chk-min" type="text" placeholder="15m0s" /></label>
+                  <label class="field"><span>巡群最大间隔 (check_max_interval)</span><input id="cfg-auto-chk-max" type="text" placeholder="6h0m0s" /></label>
+                  <label class="field"><span>计划连续未回停发次数 (plan_no_reply_limit)</span><input id="cfg-auto-plan-noreply" type="number" min="0" /></label>
+                  <label class="field"><span>全局活跃计划上限 (plan_max_active)</span><input id="cfg-auto-plan-max" type="number" min="0" /></label>
+                  <label class="field"><span>单会话活跃计划上限 (plan_max_per_chat)</span><input id="cfg-auto-plan-max-chat" type="number" min="0" /></label>
+                  <label class="field"><span>审批待处理过期天数 (approval_expire_days)</span><input id="cfg-auto-apv-days" type="number" min="1" /></label>
+                </div>
+              </details>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 4: 系统参数 -->
         <section id="tab-system" class="tab-panel">
           <div class="card">
             <div class="card-header">

@@ -590,3 +590,62 @@ func TestAutonomyConfigRoundTrip(t *testing.T) {
 			t.Fatal(got.Autonomy, got.Schedule, err)
 		}
 }
+
+func TestAutonomyAllowChatsNormalizeAndReject(t *testing.T) {
+	srv, ts, root := setupTestWebUI(t)
+	auth := map[string]string{"Authorization": "Bearer " + srv.Token()}
+
+	resp, body := doReq(t, http.MethodGet, ts.URL+"/api/config", nil, auth, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/config failed: %d %s", resp.StatusCode, body)
+	}
+	if strings.Contains(string(body), `"plan_allow_chats":null`) || strings.Contains(string(body), `"attention_allow_chats":null`) {
+		t.Fatalf("expected non-nil allow_chats slices in JSON: %s", body)
+	}
+
+	var view struct {
+		Config config.Config `json:"config"`
+	}
+	if err := json.Unmarshal(body, &view); err != nil {
+		t.Fatal(err)
+	}
+	view.Config.Autonomy.Enabled = true
+	view.Config.Autonomy.PlansEnabled = true
+	view.Config.Autonomy.AttentionAllowChats = []string{" qq:g:1001 ", "qq:g:1001", ""}
+	view.Config.Autonomy.PlanAllowChats = []string{"qq:p:10002", " qq:g:1001 ", "qq:p:10002"}
+	view.Config.Autonomy.ActiveSendAllowChats = []string{"qq:g:1001"}
+	view.Config.Usage.Limits["check"] = 1_200_000
+	view.Config.Reflect.DailyBriefToMaintainer = true
+
+	resp, body = doReq(t, http.MethodPut, ts.URL+"/api/config", map[string]any{
+		"mode":   "structured",
+		"config": view.Config,
+	}, auth, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/config failed: %d %s", resp.StatusCode, body)
+	}
+
+	reloaded, err := config.Load(filepath.Join(root, "config.toml"))
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if len(reloaded.Autonomy.AttentionAllowChats) != 1 || reloaded.Autonomy.AttentionAllowChats[0] != "qq:g:1001" {
+		t.Fatalf("unexpected attention_allow_chats: %v", reloaded.Autonomy.AttentionAllowChats)
+	}
+	if len(reloaded.Autonomy.PlanAllowChats) != 2 || reloaded.Autonomy.PlanAllowChats[0] != "qq:p:10002" || reloaded.Autonomy.PlanAllowChats[1] != "qq:g:1001" {
+		t.Fatalf("unexpected plan_allow_chats: %v", reloaded.Autonomy.PlanAllowChats)
+	}
+	if reloaded.Usage.Limits["check"] != 1_200_000 || !reloaded.Reflect.DailyBriefToMaintainer {
+		t.Fatalf("unexpected limits/reflect: limits=%v brief=%v", reloaded.Usage.Limits, reloaded.Reflect.DailyBriefToMaintainer)
+	}
+
+	// 非法会话键必须拦截
+	view.Config.Autonomy.PlanAllowChats = []string{"not-a-chat-key"}
+	resp, body = doReq(t, http.MethodPut, ts.URL+"/api/config", map[string]any{
+		"mode":   "structured",
+		"config": view.Config,
+	}, auth, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid chat key, got %d %s", resp.StatusCode, body)
+	}
+}

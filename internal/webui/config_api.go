@@ -132,18 +132,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		valError = "config.toml 尚未创建"
 	}
 
-	if cfg.Brain.API == nil {
-		cfg.Brain.API = map[string]config.APIBrainConfig{}
-	}
-	if cfg.Identity.Names == nil {
-		cfg.Identity.Names = []string{}
-	}
-	if cfg.Router.IgnoredSenders == nil {
-		cfg.Router.IgnoredSenders = []int64{}
-	}
-	if cfg.Search.Engines == nil {
-		cfg.Search.Engines = []string{}
-	}
+	ensureNonNilConfigFields(&cfg)
 
 	var mtime string
 	if fi, err := os.Stat(cfgPath); err == nil {
@@ -280,9 +269,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if cfg.Brain.API == nil {
-		cfg.Brain.API = map[string]config.APIBrainConfig{}
-	}
+	ensureNonNilConfigFields(&cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
 		"config":           cfg,
@@ -348,6 +335,22 @@ func normalizeConfig(cfg *config.Config) {
 		}
 	}
 	cfg.Search.Engines = cleanEngines
+
+	cfg.Autonomy.AttentionAllowChats = cleanUniqueStrings(cfg.Autonomy.AttentionAllowChats)
+	cfg.Autonomy.PlanAllowChats = cleanUniqueStrings(cfg.Autonomy.PlanAllowChats)
+	cfg.Autonomy.ActiveSendAllowChats = cleanUniqueStrings(cfg.Autonomy.ActiveSendAllowChats)
+	cfg.Schedule.QuietHours = strings.TrimSpace(cfg.Schedule.QuietHours)
+	cfg.Schedule.FreeTimeSlots = cleanUniqueStrings(cfg.Schedule.FreeTimeSlots)
+	cfg.Reflect.DailyBriefTime = strings.TrimSpace(cfg.Reflect.DailyBriefTime)
+	if cfg.Usage.Limits != nil {
+		cleanedLimits := make(map[string]int64, len(cfg.Usage.Limits))
+		for k, v := range cfg.Usage.Limits {
+			if tk := strings.TrimSpace(k); tk != "" {
+				cleanedLimits[tk] = v
+			}
+		}
+		cfg.Usage.Limits = cleanedLimits
+	}
 
 	if len(cfg.Brain.API) == 0 {
 		cfg.Brain.API = nil
@@ -427,6 +430,53 @@ func normalizeConfig(cfg *config.Config) {
 		cleanedAPI[name] = v
 	}
 	cfg.Brain.API = cleanedAPI
+}
+
+func ensureNonNilConfigFields(cfg *config.Config) {
+	if cfg.Brain.API == nil {
+		cfg.Brain.API = map[string]config.APIBrainConfig{}
+	}
+	if cfg.Identity.Names == nil {
+		cfg.Identity.Names = []string{}
+	}
+	if cfg.Router.IgnoredSenders == nil {
+		cfg.Router.IgnoredSenders = []int64{}
+	}
+	if cfg.Search.Engines == nil {
+		cfg.Search.Engines = []string{}
+	}
+	if cfg.Autonomy.AttentionAllowChats == nil {
+		cfg.Autonomy.AttentionAllowChats = []string{}
+	}
+	if cfg.Autonomy.PlanAllowChats == nil {
+		cfg.Autonomy.PlanAllowChats = []string{}
+	}
+	if cfg.Autonomy.ActiveSendAllowChats == nil {
+		cfg.Autonomy.ActiveSendAllowChats = []string{}
+	}
+	if cfg.Schedule.FreeTimeSlots == nil {
+		cfg.Schedule.FreeTimeSlots = []string{}
+	}
+	if cfg.Usage.Limits == nil {
+		cfg.Usage.Limits = map[string]int64{}
+	}
+}
+
+func cleanUniqueStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
 }
 
 func normalizeAnyMap(m map[string]any) map[string]any {

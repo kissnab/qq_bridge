@@ -16,6 +16,12 @@ const state = {
   apiModalFetchedModels: null,
   selectedChat: '',
   selectedAlert: '',
+  bridgeOnline: false,
+  chats: [],
+  manualChats: [],
+  chatFilter: 'all', // 'all' | 'group' | 'private'
+  allowModes: { attention: 'all', active_send: 'all', plan: 'all' },
+  allowSets: { attention: new Set(), active_send: new Set(), plan: new Set() },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -83,6 +89,7 @@ function showApp() {
 const TAB_TITLES = {
   dashboard: '控制台总览',
   brain: '大脑与 API 端点',
+  autonomy: '自主能力与群聊/私聊准入',
   system: '系统参数（config.toml）',
   secrets: '凭证密钥（.env）',
   docs: '身份与关系文档',
@@ -99,6 +106,7 @@ function switchTab(tab) {
   });
   $('sidebar').classList.remove('open');
   if (tab === 'dashboard') refreshStatus(true);
+  if (tab === 'autonomy') Promise.all([refreshStatus(true), loadConfig()]);
   if (tab === 'brain' || tab === 'system') loadConfig();
   if (tab === 'secrets') loadSecrets();
   if (tab === 'docs') loadDocs();
@@ -194,9 +202,12 @@ async function refreshStatus(detail = true) {
     }
 
     if (detail) {
+      state.bridgeOnline = !!data.bridge_online;
+      state.chats = data.bridge_online ? parseChatsText(data.chats_text || '') : [];
       $('dash-brain-text').textContent = data.bridge_online ? (data.brain_text || '（无输出）') : 'bridge 当前离线';
       renderChatsList(data.bridge_online, data.chats_text || '');
       renderAlertsList(data.bridge_online, data.alerts_text || '');
+      renderAutonomyChatsTable();
     }
     return data;
   } catch (e) {
@@ -743,7 +754,285 @@ function renderConfigToUI() {
   $('cfg-ops-reply').value = c.ops.reply_max ?? 500;
   $('cfg-ops-ttl').value = c.ops.confirm_ttl || '2m0s';
 
+  // Autonomy & Schedule tab
+  const au = c.autonomy || {};
+  const sc = c.schedule || {};
+  const lim = c.usage?.limits || {};
+  const rf = c.reflect || {};
+
+  $('cfg-auto-enabled').checked = au.enabled === true;
+  $('cfg-auto-attention').checked = au.attention_enabled === true;
+  $('cfg-auto-active-send').checked = au.active_send_enabled === true;
+  $('cfg-auto-plans').checked = au.plans_enabled === true;
+  $('cfg-auto-free-time').checked = au.free_time_enabled === true;
+  $('cfg-auto-approval').checked = au.approval_enabled === true;
+  $('cfg-reflect-brief').checked = rf.daily_brief_to_maintainer === true;
+  $('cfg-reflect-brief-time').value = rf.daily_brief_time || '';
+  syncAutonomySubCardsState();
+
+  $('cfg-sched-enabled').checked = sc.enabled === true;
+  $('cfg-sched-quiet').value = sc.quiet_hours || '23:30-07:30';
+  $('cfg-sched-quiet-mentions').checked = sc.quiet_allow_mentions === true;
+  $('cfg-sched-slots').value = (sc.free_time_slots || []).join(', ');
+
+  $('cfg-auto-as-chat').value = au.active_send_per_chat_daily ?? 3;
+  $('cfg-auto-as-global').value = au.active_send_global_daily ?? 8;
+  $('cfg-auto-plan-chat').value = au.plan_daily_per_chat ?? 2;
+  $('cfg-auto-plan-global').value = au.plan_daily_global ?? 6;
+  $('cfg-auto-chk-def').value = au.check_default_interval || '1h0m0s';
+  $('cfg-auto-chk-chat').value = au.check_per_chat_daily ?? 12;
+  $('cfg-auto-chk-global').value = au.check_global_daily ?? 40;
+  $('cfg-auto-chk-cd').value = au.check_speak_cooldown || '30m0s';
+
+  $('cfg-auto-chk-min').value = au.check_min_interval || '15m0s';
+  $('cfg-auto-chk-max').value = au.check_max_interval || '6h0m0s';
+  $('cfg-auto-plan-noreply').value = au.plan_no_reply_limit ?? 2;
+  $('cfg-auto-plan-max').value = au.plan_max_active ?? 30;
+  $('cfg-auto-plan-max-chat').value = au.plan_max_per_chat ?? 5;
+  $('cfg-auto-apv-days').value = au.approval_expire_days ?? 7;
+
+  $('cfg-limit-check').value = lim.check ?? 1000000;
+  $('cfg-limit-check-floor').value = lim.check_floor ?? 150000;
+  $('cfg-limit-plan').value = lim.plan ?? 250000;
+  $('cfg-limit-free-time').value = lim.free_time ?? 200000;
+
+  syncAllowStateFromConfig(au);
+  renderAutonomyChatsTable();
+
   $('cfg-raw-editor').value = state.rawToml;
+}
+
+function readNonNegInt(id, fallback) {
+  const raw = $(id)?.value?.trim();
+  if (raw === '' || raw === undefined) return fallback;
+  const n = parseInt(raw, 10);
+  return Number.isNaN(n) ? fallback : n;
+}
+
+function syncAutonomySubCardsState() {
+  const on = $('cfg-auto-enabled')?.checked === true;
+  document.querySelectorAll('[data-auto-sub="1"]').forEach((el) => {
+    el.classList.toggle('muted-card', !on);
+  });
+}
+
+function syncAllowStateFromConfig(au) {
+  const att = Array.isArray(au.attention_allow_chats) ? au.attention_allow_chats : [];
+  const act = Array.isArray(au.active_send_allow_chats) ? au.active_send_allow_chats : [];
+  const pln = Array.isArray(au.plan_allow_chats) ? au.plan_allow_chats : [];
+
+  state.allowSets.attention = new Set(att);
+  state.allowSets.active_send = new Set(act);
+  state.allowSets.plan = new Set(pln);
+
+  state.allowModes.attention = att.length > 0 ? 'selected' : 'all';
+  state.allowModes.active_send = act.length > 0 ? 'selected' : 'all';
+  state.allowModes.plan = pln.length > 0 ? 'selected' : 'all';
+
+  $('cfg-allow-mode-attention').value = state.allowModes.attention;
+  $('cfg-allow-mode-active-send').value = state.allowModes.active_send;
+  $('cfg-allow-mode-plan').value = state.allowModes.plan;
+  updateAllowModeBadges();
+}
+
+function updateAllowModeBadges() {
+  const cfg = [
+    ['attention', 'allow-count-attention', '全部已准入群'],
+    ['active_send', 'allow-count-active-send', '全部已准入会话'],
+    ['plan', 'allow-count-plan', '全部已准入会话'],
+  ];
+  for (const [kind, badgeId, allLabel] of cfg) {
+    const el = $(badgeId);
+    if (!el) continue;
+    if (state.allowModes[kind] === 'all') {
+      el.className = 'badge badge-gray';
+      el.textContent = allLabel;
+    } else {
+      const n = state.allowSets[kind].size;
+      el.className = n > 0 ? 'badge badge-blue' : 'badge badge-warn';
+      el.textContent = `已选 ${n} 个`;
+    }
+  }
+}
+
+function buildCombinedChatRows() {
+  const byKey = new Map();
+  for (const ch of state.chats || []) {
+    byKey.set(ch.key, { ...ch, known: true });
+  }
+  const extraKeys = [
+    ...state.allowSets.attention,
+    ...state.allowSets.active_send,
+    ...state.allowSets.plan,
+    ...state.manualChats,
+  ];
+  const maintQQ = state.config?.identity?.maintainer_qq;
+  for (const key of extraKeys) {
+    if (!key || byKey.has(key)) continue;
+    const isGroup = key.startsWith('qq:g:');
+    const isPrivate = key.startsWith('qq:p:');
+    const isMaint = isPrivate && maintQQ && key === `qq:p:${maintQQ}`;
+    byKey.set(key, {
+      index: '',
+      key,
+      status: 'unknown',
+      last: '—',
+      name: isMaint ? '维护者私聊' : key,
+      kind: isGroup ? '群聊' : isPrivate ? '私聊' : '会话',
+      isMaint,
+      known: false,
+    });
+  }
+
+  const statusOrder = { active: 0, pending: 1, disabled: 2, left: 3, unknown: 4 };
+  const all = [...byKey.values()];
+  all.sort((a, b) => {
+    if (a.isMaint !== b.isMaint) return a.isMaint ? -1 : 1;
+    const sa = statusOrder[a.status] ?? 9;
+    const sb = statusOrder[b.status] ?? 9;
+    if (sa !== sb) return sa - sb;
+    return a.key.localeCompare(b.key);
+  });
+  return all;
+}
+
+function renderAllowCheckCell(item, kind) {
+  if (kind === 'attention' && !item.key.startsWith('qq:g:')) {
+    return '<span class="muted small">—（仅群聊）</span>';
+  }
+  const mode = state.allowModes[kind];
+  const checked = mode === 'selected' && state.allowSets[kind].has(item.key);
+  const hint = mode === 'all' ? '默认允许' : (checked ? '已允许' : '未允许');
+  return `
+    <label class="access-check-cell" title="${mode === 'all' ? '当前为全部已准入会话；勾选任意一项将自动切为仅限勾选模式' : '勾选表示加入白名单'}">
+      <input type="checkbox" data-allow-kind="${kind}" data-chat-key="${escapeHtml(item.key)}" ${checked ? 'checked' : ''} />
+      <span class="access-check-hint">${hint}</span>
+    </label>
+  `;
+}
+
+function renderChatRowHTML(item) {
+  const statusHtml = item.status === 'unknown'
+    ? '<span class="badge badge-gray">未在会话列表</span>'
+    : chatStatusBadge(item.status);
+  let opsHtml = '';
+  if (state.bridgeOnline) {
+    if (item.status !== 'active') {
+      opsHtml += `<button type="button" class="btn btn-success btn-sm" data-row-ctl="allow" data-chat-key="${escapeHtml(item.key)}">准入</button>`;
+    } else {
+      opsHtml += `<button type="button" class="btn btn-outline btn-sm" data-row-ctl="mute" data-chat-key="${escapeHtml(item.key)}">静音1h</button>`;
+      opsHtml += `<button type="button" class="btn btn-outline btn-sm" data-row-ctl="unmute" data-chat-key="${escapeHtml(item.key)}">解禁</button>`;
+      if (!item.isMaint) {
+        opsHtml += `<button type="button" class="btn btn-danger btn-sm" data-row-ctl="deny" data-chat-key="${escapeHtml(item.key)}">停用</button>`;
+      }
+    }
+  } else {
+    opsHtml = '<span class="muted small">bridge 离线</span>';
+  }
+  return `
+    <tr>
+      <td>
+        <div class="access-chat-title">
+          ${item.index ? `<span class="badge badge-gray">#${escapeHtml(item.index)}</span>` : ''}
+          <span>${escapeHtml(item.name)}</span>
+          ${item.isMaint ? '<span class="badge badge-blue">维护者</span>' : `<span class="badge badge-gray">${escapeHtml(item.kind)}</span>`}
+        </div>
+        <div class="access-chat-sub">${escapeHtml(item.key)}${item.last && item.last !== '—' ? ` · 最近 ${escapeHtml(item.last)}` : ''}</div>
+      </td>
+      <td>
+        <div class="access-ops">
+          ${statusHtml}
+          ${opsHtml}
+        </div>
+      </td>
+      <td class="col-center">${renderAllowCheckCell(item, 'attention')}</td>
+      <td class="col-center">${renderAllowCheckCell(item, 'active_send')}</td>
+      <td class="col-center">${renderAllowCheckCell(item, 'plan')}</td>
+    </tr>
+  `;
+}
+
+function renderAutonomyChatsTable() {
+  const tbody = $('autonomy-chats-tbody');
+  if (!tbody) return;
+  updateAllowModeBadges();
+
+  const all = buildCombinedChatRows();
+  const groups = all.filter((it) => it.key.startsWith('qq:g:'));
+  const privates = all.filter((it) => it.key.startsWith('qq:p:'));
+  const others = all.filter((it) => !it.key.startsWith('qq:g:') && !it.key.startsWith('qq:p:'));
+
+  const chunks = [];
+  if (state.chatFilter === 'all' || state.chatFilter === 'group') {
+    if (groups.length > 0) {
+      chunks.push(`<tr class="access-group-sep"><td colspan="5">群聊（${groups.length}）</td></tr>`);
+      chunks.push(...groups.map(renderChatRowHTML));
+    }
+  }
+  if (state.chatFilter === 'all' || state.chatFilter === 'private') {
+    if (privates.length > 0) {
+      chunks.push(`<tr class="access-group-sep"><td colspan="5">私聊（${privates.length}）</td></tr>`);
+      chunks.push(...privates.map(renderChatRowHTML));
+    }
+  }
+  if (state.chatFilter === 'all' && others.length > 0) {
+    chunks.push(`<tr class="access-group-sep"><td colspan="5">其他会话（${others.length}）</td></tr>`);
+    chunks.push(...others.map(renderChatRowHTML));
+  }
+
+  if (chunks.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" class="select-empty">暂无匹配的会话，可在下方手动输入群号或 QQ 号添加。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = chunks.join('');
+
+  tbody.querySelectorAll('input[data-allow-kind]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const kind = cb.dataset.allowKind;
+      const key = cb.dataset.chatKey;
+      if (state.allowModes[kind] === 'all') {
+        state.allowModes[kind] = 'selected';
+        state.allowSets[kind] = new Set();
+        const selId = kind === 'attention' ? 'cfg-allow-mode-attention'
+          : kind === 'active_send' ? 'cfg-allow-mode-active-send' : 'cfg-allow-mode-plan';
+        $(selId).value = 'selected';
+      }
+      if (cb.checked) {
+        state.allowSets[kind].add(key);
+      } else {
+        state.allowSets[kind].delete(key);
+      }
+      renderAutonomyChatsTable();
+    });
+  });
+
+  tbody.querySelectorAll('button[data-row-ctl]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const op = btn.dataset.rowCtl;
+      const key = btn.dataset.chatKey;
+      if (op === 'allow') runCtl(`allow ${key}`);
+      else if (op === 'mute') runCtl(`mute ${key} 1h`);
+      else if (op === 'unmute') runCtl(`unmute ${key}`);
+      else if (op === 'deny') runCtlWithAutoConfirm(`deny ${key}`);
+    });
+  });
+}
+
+function parseManualChatInput() {
+  const raw = ($('manual-chat-id').value || '').trim();
+  if (!raw) {
+    toast('请先输入群号、QQ 号或完整的 qq:g:... / qq:p:...', 'warn');
+    return '';
+  }
+  if (/^qq:[gp]:\d+$/.test(raw)) {
+    return raw;
+  }
+  if (/^\d+$/.test(raw)) {
+    const t = $('manual-chat-type').value === 'p' ? 'p' : 'g';
+    return `qq:${t}:${raw}`;
+  }
+  toast('格式无效：请输入纯数字群号/QQ号，或 qq:g:<群号> / qq:p:<QQ号>', 'err');
+  return '';
 }
 
 function renderApiList() {
@@ -858,14 +1147,78 @@ function collectConfigFromForms() {
   c.ops.reply_max = parseInt($('cfg-ops-reply').value, 10) || 500;
   c.ops.confirm_ttl = $('cfg-ops-ttl').value.trim();
 
+  // Autonomy, Schedule, Usage Limits & Reflect Brief
+  const allowErrs = [];
+  const allowLabel = { attention: '注意力巡群白名单', active_send: '主动发言白名单', plan: '主动计划白名单' };
+  for (const kind of ['attention', 'active_send', 'plan']) {
+    if (state.allowModes[kind] === 'selected' && state.allowSets[kind].size === 0) {
+      allowErrs.push(`${allowLabel[kind]}选择了「仅限下方勾选」，但尚未勾选任何会话`);
+    }
+  }
+  if (allowErrs.length > 0) {
+    throw new Error(allowErrs.join('；') + '。请至少勾选一项，或切换为「全部已准入会话」（若需关闭功能请取消下方对应开关）。');
+  }
+
+  c.autonomy = c.autonomy || {};
+  c.autonomy.enabled = $('cfg-auto-enabled').checked;
+  c.autonomy.attention_enabled = $('cfg-auto-attention').checked;
+  c.autonomy.active_send_enabled = $('cfg-auto-active-send').checked;
+  c.autonomy.plans_enabled = $('cfg-auto-plans').checked;
+  c.autonomy.free_time_enabled = $('cfg-auto-free-time').checked;
+  c.autonomy.approval_enabled = $('cfg-auto-approval').checked;
+  c.autonomy.attention_allow_chats = state.allowModes.attention === 'selected' ? [...state.allowSets.attention] : [];
+  c.autonomy.active_send_allow_chats = state.allowModes.active_send === 'selected' ? [...state.allowSets.active_send] : [];
+  c.autonomy.plan_allow_chats = state.allowModes.plan === 'selected' ? [...state.allowSets.plan] : [];
+
+  c.autonomy.active_send_per_chat_daily = readNonNegInt('cfg-auto-as-chat', 3);
+  c.autonomy.active_send_global_daily = readNonNegInt('cfg-auto-as-global', 8);
+  c.autonomy.plan_daily_per_chat = readNonNegInt('cfg-auto-plan-chat', 2);
+  c.autonomy.plan_daily_global = readNonNegInt('cfg-auto-plan-global', 6);
+  c.autonomy.check_default_interval = $('cfg-auto-chk-def').value.trim();
+  c.autonomy.check_per_chat_daily = readNonNegInt('cfg-auto-chk-chat', 12);
+  c.autonomy.check_global_daily = readNonNegInt('cfg-auto-chk-global', 40);
+  c.autonomy.check_speak_cooldown = $('cfg-auto-chk-cd').value.trim();
+  c.autonomy.check_min_interval = $('cfg-auto-chk-min').value.trim();
+  c.autonomy.check_max_interval = $('cfg-auto-chk-max').value.trim();
+  c.autonomy.plan_no_reply_limit = readNonNegInt('cfg-auto-plan-noreply', 2);
+  c.autonomy.plan_max_active = readNonNegInt('cfg-auto-plan-max', 30);
+  c.autonomy.plan_max_per_chat = readNonNegInt('cfg-auto-plan-max-chat', 5);
+  c.autonomy.approval_expire_days = readNonNegInt('cfg-auto-apv-days', 7);
+
+  c.schedule = c.schedule || {};
+  c.schedule.enabled = $('cfg-sched-enabled').checked;
+  c.schedule.quiet_hours = $('cfg-sched-quiet').value.trim();
+  c.schedule.quiet_allow_mentions = $('cfg-sched-quiet-mentions').checked;
+  c.schedule.free_time_slots = $('cfg-sched-slots').value
+    .split(/[,，\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  c.usage = c.usage || {};
+  c.usage.limits = { ...(c.usage.limits || {}) };
+  c.usage.limits.check = readNonNegInt('cfg-limit-check', 1000000);
+  c.usage.limits.check_floor = readNonNegInt('cfg-limit-check-floor', 150000);
+  c.usage.limits.plan = readNonNegInt('cfg-limit-plan', 250000);
+  c.usage.limits.free_time = readNonNegInt('cfg-limit-free-time', 200000);
+
+  c.reflect = c.reflect || {};
+  c.reflect.daily_brief_to_maintainer = $('cfg-reflect-brief').checked;
+  c.reflect.daily_brief_time = $('cfg-reflect-brief-time').value.trim();
+
   return c;
 }
 
 async function validateOrSaveConfig(save, forceMode = null) {
   const mode = forceMode || (state.activeTab === 'system' && state.sysMode === 'raw' ? 'raw' : 'structured');
-  const payload = mode === 'raw'
-    ? { mode: 'raw', raw: $('cfg-raw-editor').value }
-    : { mode: 'structured', config: collectConfigFromForms() };
+  let payload;
+  try {
+    payload = mode === 'raw'
+      ? { mode: 'raw', raw: $('cfg-raw-editor').value }
+      : { mode: 'structured', config: collectConfigFromForms() };
+  } catch (e) {
+    toast(e.message, 'warn', 6500);
+    return false;
+  }
 
   try {
     if (!save) {
@@ -882,7 +1235,10 @@ async function validateOrSaveConfig(save, forceMode = null) {
     state.rawToml = res.raw;
     renderConfigToUI();
     updateBanners(res.restart_needed, true, '');
-    if (res.brain_reloaded) {
+    if (state.activeTab === 'autonomy') {
+      toast('config.toml 已保存，点击右上角「重启 bridge」后生效', 'ok', 5000);
+      refreshStatus(false);
+    } else if (res.brain_reloaded) {
       toast('config.toml 已保存，并已自动热重载大脑模型配置 ✓', 'ok', 4500);
       refreshStatus(false);
     } else {
@@ -1481,7 +1837,7 @@ function bindEvents() {
 
   $('btn-refresh-all').addEventListener('click', () => {
     refreshStatus(true);
-    if (state.activeTab === 'brain' || state.activeTab === 'system') loadConfig();
+    if (state.activeTab === 'brain' || state.activeTab === 'system' || state.activeTab === 'autonomy') loadConfig();
     if (state.activeTab === 'secrets') loadSecrets();
     if (state.activeTab === 'docs') loadDocs();
   });
@@ -1555,9 +1911,57 @@ function bindEvents() {
     });
   });
 
-  // Brain & System
+  // Brain, Autonomy & System
   $('btn-brain-validate').addEventListener('click', () => validateOrSaveConfig(false, 'structured'));
   $('btn-brain-save').addEventListener('click', () => validateOrSaveConfig(true, 'structured'));
+  $('btn-autonomy-validate-top').addEventListener('click', () => validateOrSaveConfig(false, 'structured'));
+  $('btn-autonomy-save-top').addEventListener('click', () => validateOrSaveConfig(true, 'structured'));
+  $('btn-autonomy-validate').addEventListener('click', () => validateOrSaveConfig(false, 'structured'));
+  $('btn-autonomy-save').addEventListener('click', () => validateOrSaveConfig(true, 'structured'));
+  $('btn-autonomy-refresh-chats').addEventListener('click', () => refreshStatus(true));
+  $('cfg-auto-enabled').addEventListener('change', syncAutonomySubCardsState);
+
+  document.querySelectorAll('[data-chat-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.chatFilter = btn.dataset.chatFilter;
+      document.querySelectorAll('[data-chat-filter]').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+      renderAutonomyChatsTable();
+    });
+  });
+
+  [
+    ['cfg-allow-mode-attention', 'attention'],
+    ['cfg-allow-mode-active-send', 'active_send'],
+    ['cfg-allow-mode-plan', 'plan'],
+  ].forEach(([selId, kind]) => {
+    $(selId).addEventListener('change', (e) => {
+      state.allowModes[kind] = e.target.value;
+      if (state.allowModes[kind] === 'all') {
+        state.allowSets[kind].clear();
+      }
+      renderAutonomyChatsTable();
+    });
+  });
+
+  $('btn-manual-chat-add').addEventListener('click', () => {
+    const key = parseManualChatInput();
+    if (!key) return;
+    if (!state.manualChats.includes(key)) state.manualChats.push(key);
+    $('manual-chat-id').value = '';
+    renderAutonomyChatsTable();
+    toast(`已加入列表：${key}，现在可勾选对应白名单并保存`, 'ok');
+  });
+
+  $('btn-manual-chat-allow').addEventListener('click', async () => {
+    const key = parseManualChatInput();
+    if (!key) return;
+    if (!state.manualChats.includes(key)) state.manualChats.push(key);
+    $('manual-chat-id').value = '';
+    await runCtl(`allow ${key}`);
+  });
+
   $('btn-sys-validate').addEventListener('click', () => validateOrSaveConfig(false));
   $('btn-sys-save').addEventListener('click', () => validateOrSaveConfig(true));
   $('btn-add-api').addEventListener('click', () => openApiModal(null));
