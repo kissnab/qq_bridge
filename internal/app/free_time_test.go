@@ -46,7 +46,7 @@ func TestBriefSystemDelivery(t *testing.T) {
 		c.Autonomy.Enabled = true
 		c.Reflect.DailyBriefToMaintainer = true
 		c.Reflect.Enabled = false
-	})
+	}, reply("早安，昨天一切顺利"))
 	err := e.a.DB.Write(e.ctx, func(tx *store.Tx) error {
 		return store.Insert(e.ctx, tx, &store.DailyStat{Day: "2026-12-11", MsgsReceived: 99, MsgsSent: 8})
 	})
@@ -63,7 +63,18 @@ func TestBriefSystemDelivery(t *testing.T) {
 		n, err := store.Count[store.AutonomyEvent](e.ctx, e.a.DB, "event_key='brief:2026-12-11' AND state='consumed'")
 		return err == nil && n == 1
 	})
-	if n, err := store.Count[store.Outbox](e.ctx, e.a.DB, "source='system' AND chat=? AND state='sent' AND text='99 8 0 0 0 0'", core.PrivateChat(maintQQ)); err != nil || n != 1 || len(e.fake.Calls("send_private_msg")) != 1 {
+	e.waitLong(func() bool {
+		n, err := store.Count[store.Outbox](e.ctx, e.a.DB,
+			"source='reply' AND chat=? AND state='sent' AND text='早安，昨天一切顺利'",
+			core.PrivateChat(maintQQ))
+		return err == nil && n == 1
+	})
+	if n, err := store.Count[store.Outbox](e.ctx, e.a.DB,
+		"source='system' AND chat=? AND state='sent' AND text LIKE '%昨日状态 · 2026-12-11%' AND text LIKE '%收 99%' AND text LIKE '%发 8%'",
+		core.PrivateChat(maintQQ)); err != nil || n != 1 {
 		t.Fatal(n, err)
+	}
+	if len(e.fake.Calls("send_private_msg")) != 2 {
+		t.Fatal(len(e.fake.Calls("send_private_msg")))
 	}
 }

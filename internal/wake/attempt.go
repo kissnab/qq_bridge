@@ -320,7 +320,18 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if w.Kind == KindBrief.Name {
 		briefDay = w.OriginReason
 	}
-	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Plans: plans, BriefDay: briefDay, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
+	readOnlyCheck := false
+	if w.Kind == KindCheck.Name {
+		cfg := o.rt.Config()
+		if !cfg.Autonomy.ActiveSendEnabled || !allowed(w.Chat, cfg.Autonomy.ActiveSendAllowChats) || !QuietUntil(cfg.Schedule, o.d.Clock.Now()).IsZero() {
+			readOnlyCheck = true
+		} else if ro, ok := o.d.Active.(interface {
+			IsCheckReadOnly(context.Context, core.ChatKey) bool
+		}); ok {
+			readOnlyCheck = ro.IsCheckReadOnly(ctx, w.Chat)
+		}
+	}
+	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Plans: plans, BriefDay: briefDay, ReadOnlyCheck: readOnlyCheck, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
 		DigestProvider: dt.Provider, DigestModel: dt.Model, DigestIndependent: dt.Independent,
 		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers, VisionEnabled: visionEnabled})
 	if err != nil {
@@ -631,20 +642,49 @@ func (o *Orchestrator) publish(ctx context.Context, w store.Wake, att store.Atte
 			return err
 		}
 		reserved := false
-		if isActive(w.Kind) {
+		if w.Kind == KindBrief.Name {
 			cfg := o.rt.Config()
-			a := cfg.Autonomy
-			enabled := o.d.Active != nil && a.Enabled && a.ActiveSendEnabled && allowed(w.Chat, a.ActiveSendAllowChats) && QuietUntil(cfg.Schedule, now).IsZero()
-			if enabled && !res.Reply.Silent && o.d.Active != nil {
-				reserved, err = o.d.Active.ReserveContactTx(ctx, tx, w)
-				if err != nil {
-					return err
-				}
-				enabled = reserved
-			}
+			enabled := cfg.Autonomy.Enabled && cfg.Reflect.DailyBriefToMaintainer &&
+				o.d.Identity.IsMaintainerChat(w.Chat) && QuietUntil(cfg.Schedule, now).IsZero()
 			if !enabled {
 				res.Reply = brain.ChatReply{Silent: true}
 				if err := o.decide(ctx, tx, "wake", w.ID, "silent", "ACTIVE_SEND_DISABLED", nil); err != nil {
+					return err
+				}
+			}
+		} else if isActive(w.Kind) {
+			cfg := o.rt.Config()
+			a := cfg.Autonomy
+			var denyReason core.ReasonCode
+			switch {
+			case o.d.Active == nil || !a.Enabled || !a.ActiveSendEnabled || !allowed(w.Chat, a.ActiveSendAllowChats):
+				denyReason = "ACTIVE_SEND_DISABLED"
+			case !QuietUntil(cfg.Schedule, now).IsZero():
+				denyReason = "ACTIVE_SEND_QUIET_HOURS"
+			default:
+				if !res.Reply.Silent {
+					if dr, ok := o.d.Active.(interface {
+						ActiveSendDenyReasonTx(context.Context, *store.Tx, store.Wake) (core.ReasonCode, error)
+					}); ok {
+						denyReason, err = dr.ActiveSendDenyReasonTx(ctx, tx, w)
+						if err != nil {
+							return err
+						}
+					}
+					if denyReason == "" {
+						reserved, err = o.d.Active.ReserveContactTx(ctx, tx, w)
+						if err != nil {
+							return err
+						}
+						if !reserved {
+							denyReason = "ACTIVE_SEND_DISABLED"
+						}
+					}
+				}
+			}
+			if denyReason != "" {
+				res.Reply = brain.ChatReply{Silent: true}
+				if err := o.decide(ctx, tx, "wake", w.ID, "silent", denyReason, nil); err != nil {
 					return err
 				}
 			}

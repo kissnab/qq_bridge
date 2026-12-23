@@ -17,7 +17,7 @@ const (
 	message = "active_message"
 )
 
-func limited(ctx context.Context, tx *store.Tx, chat core.ChatKey, kind, today string, global, local int) (bool, error) {
+func limited(ctx context.Context, tx store.Querier, chat core.ChatKey, kind, today string, global, local int) (bool, error) {
 	q := "business_day = ? AND event_kind = ? AND state IN ('reserved','consumed')"
 	n, err := store.Count[store.AutonomyEvent](ctx, tx, q, today, kind)
 	if err != nil || n >= int64(global) {
@@ -147,69 +147,126 @@ func (s *Service) finish(ctx context.Context, tx *store.Tx, w store.Wake, succes
 	return s.schedule(ctx, tx, r, due, "")
 }
 
-func (s *Service) canSend(ctx context.Context, tx *store.Tx, w store.Wake) (bool, error) {
+func (s *Service) canSendReason(ctx context.Context, tx *store.Tx, w store.Wake) (core.ReasonCode, error) {
 	a := s.Config.Autonomy
 	now := s.Clock.Now()
-	if !a.Enabled || !a.ActiveSendEnabled || !allowed(w.Chat, a.ActiveSendAllowChats) ||
-		!wake.QuietUntil(s.Config.Schedule, now).IsZero() || len(w.Triggers) == 0 {
-		return false, nil
+	if !a.Enabled || !a.ActiveSendEnabled || !allowed(w.Chat, a.ActiveSendAllowChats) || len(w.Triggers) == 0 {
+		return "ACTIVE_SEND_DISABLED", nil
+	}
+	if !wake.QuietUntil(s.Config.Schedule, now).IsZero() {
+		return "ACTIVE_SEND_QUIET_HOURS", nil
 	}
 	switch w.Kind {
 	case JobChatCheck:
 		if !s.Allows(w.Chat) {
-			return false, nil
+			return "ACTIVE_SEND_DISABLED", nil
 		}
 	case wake.KindPlan.Name:
-		if _, sent, err := store.Get[store.AutonomyEvent](ctx, tx, "event_key=? AND state='consumed'", contact + ":" + w.ID); err != nil {
-			return false, err
+		if _, sent, err := store.Get[store.AutonomyEvent](ctx, tx, "event_key=? AND state='consumed'", contact+":"+w.ID); err != nil {
+			return "", err
 		} else if !sent {
-			if paused, err := s.noReply(ctx, tx, w.Chat); err != nil || paused {
-				return false, err
+			if paused, err := s.noReply(ctx, tx, w.Chat); err != nil {
+				return "", err
+			} else if paused {
+				return "ACTIVE_SEND_NO_REPLY_PAUSED", nil
 			}
 		}
 		if !a.PlansEnabled || !allowed(w.Chat, a.PlanAllowChats) {
-			return false, nil
+			return "ACTIVE_SEND_DISABLED", nil
 		}
 	default:
-		return false, nil
+		return "ACTIVE_SEND_DISABLED", nil
 	}
 	c, _, err := tx.GetChat(ctx, w.Chat)
-	if err != nil || c.Status != store.ChatActive {
-		return false, err
+	if err != nil {
+		return "", err
+	}
+	if c.Status != store.ChatActive {
+		return "ACTIVE_SEND_DISABLED", nil
 	}
 	if w.Kind == JobChatCheck && !s.eligible(c) {
-		return false, nil
+		return "ACTIVE_SEND_DISABLED", nil
 	}
 	for _, t := range w.Triggers {
 		if t.ChatEpoch != c.ChatEpoch || (t.Deadline != 0 && t.Deadline <= store.Ms(now)) {
-			return false, nil
+			return "ACTIVE_SEND_DISABLED", nil
 		}
 	}
 	cs, _, err := store.Get[store.ChatState](ctx, tx, "chat = ?", w.Chat)
-	return !now.Before(cs.MutedUntil), err
+	if err != nil {
+		return "", err
+	}
+	if now.Before(cs.MutedUntil) {
+		return "ACTIVE_SEND_DISABLED", nil
+	}
+	return "", nil
 }
 
-// ReserveContactTx 与 Stage 共用事务。未发送完的联系也占用冷却窗口。
-func (s *Service) ReserveContactTx(ctx context.Context, tx *store.Tx, w store.Wake) (bool, error) {
-	if ok, err := s.canSend(ctx, tx, w); err != nil || !ok {
-		return false, err
+func (s *Service) canSend(ctx context.Context, tx *store.Tx, w store.Wake) (bool, error) {
+	reason, err := s.canSendReason(ctx, tx, w)
+	return reason == "", err
+}
+
+// ActiveSendDenyReasonTx 返回主动联系被拦截的具体原因码；允许发送时返回空串。
+func (s *Service) ActiveSendDenyReasonTx(ctx context.Context, tx *store.Tx, w store.Wake) (core.ReasonCode, error) {
+	if reason, err := s.canSendReason(ctx, tx, w); err != nil || reason != "" {
+		return reason, err
 	}
 	now, a := s.Clock.Now(), s.Config.Autonomy
 	runtime, _, err := store.Get[store.AttentionRuntime](ctx, tx, "chat = ?", w.Chat)
-	if err != nil || now.Before(runtime.CooldownUntil) {
-		return false, err
+	if err != nil {
+		return "", err
+	}
+	if now.Before(runtime.CooldownUntil) {
+		return "ACTIVE_SEND_COOLDOWN", nil
 	}
 	full, err := limited(ctx, tx, w.Chat, contact, day(now), a.ActiveSendGlobalDaily, a.ActiveSendPerChatDaily)
-	if err != nil || full {
-		return false, err
+	if err != nil {
+		return "", err
+	}
+	if full {
+		return "ACTIVE_SEND_DAILY_LIMIT", nil
 	}
 	_, busy, err := store.Get[store.AutonomyEvent](ctx, tx,
 		"chat = ? AND event_kind = ? AND (state = 'reserved' OR (state = 'consumed' AND updated_at > ?))",
 		w.Chat, contact, store.Ms(now.Add(-a.CheckSpeakCooldown.Duration)))
-	if err != nil || busy {
+	if err != nil {
+		return "", err
+	}
+	if busy {
+		return "ACTIVE_SEND_COOLDOWN", nil
+	}
+	return "", nil
+}
+
+// IsCheckReadOnly 判断当前巡群是否不可主动发言（供上下文组装提示模型直接沉默）。
+func (s *Service) IsCheckReadOnly(ctx context.Context, chat core.ChatKey) bool {
+	a := s.Config.Autonomy
+	now := s.Clock.Now()
+	if !a.Enabled || !a.ActiveSendEnabled || !allowed(chat, a.ActiveSendAllowChats) || !wake.QuietUntil(s.Config.Schedule, now).IsZero() {
+		return true
+	}
+	if runtime, _, err := store.Get[store.AttentionRuntime](ctx, s.DB, "chat = ?", chat); err == nil && now.Before(runtime.CooldownUntil) {
+		return true
+	}
+	if full, err := limited(ctx, s.DB, chat, contact, day(now), a.ActiveSendGlobalDaily, a.ActiveSendPerChatDaily); err == nil && full {
+		return true
+	}
+	if _, busy, err := store.Get[store.AutonomyEvent](ctx, s.DB,
+		"chat = ? AND event_kind = ? AND (state = 'reserved' OR (state = 'consumed' AND updated_at > ?))",
+		chat, contact, store.Ms(now.Add(-a.CheckSpeakCooldown.Duration))); err == nil && busy {
+		return true
+	}
+	return false
+}
+
+// ReserveContactTx 与 Stage 共用事务。未发送完的联系也占用冷却窗口。
+func (s *Service) ReserveContactTx(ctx context.Context, tx *store.Tx, w store.Wake) (bool, error) {
+	reason, err := s.ActiveSendDenyReasonTx(ctx, tx, w)
+	if err != nil || reason != "" {
 		return false, err
 	}
-	return true, reserve(ctx, tx, contact, w.Chat, w.ID, now)
+	return true, reserve(ctx, tx, contact, w.Chat, w.ID, s.Clock.Now())
 }
 
 func (s *Service) ReserveMessagesTx(ctx context.Context, tx *store.Tx, w store.Wake) error {
@@ -244,6 +301,10 @@ func (s *Service) BeforeSend(ctx context.Context, tx *store.Tx, o store.Outbox) 
 	if !found {
 		_, active, err := store.Get[store.AutonomyEvent](ctx, tx, "event_key = ?", message+":"+o.ID)
 		return !active, err
+	}
+	if w.Kind == wake.KindBrief.Name {
+		return s.briefEnabled() && o.Chat == s.Config.IdentityInfo().MaintainerChat() &&
+			wake.QuietUntil(s.Config.Schedule, s.Clock.Now()).IsZero() && s.Clock.Now().Before(o.ExpiresAt), nil
 	}
 	if w.Kind != JobChatCheck && w.Kind != wake.KindPlan.Name {
 		return true, nil

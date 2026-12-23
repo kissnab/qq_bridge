@@ -342,6 +342,19 @@ func (s *Service) Check(ctx context.Context, j store.Job) error {
 			return err
 		}
 		floor := p.FloorDay == day(now) && r.FloorDay != day(now)
+		// 当开启了主动发言但今日主动联系额度已用完时，非保底巡群降频为低频只读（至少 3 倍基础间隔且不低于 3 小时），减少无效消耗。
+		if !floor && a.ActiveSendEnabled && allowed(j.Chat, a.ActiveSendAllowChats) && !r.LastCheckAt.IsZero() {
+			sendFull, err := limited(ctx, tx, j.Chat, contact, day(now), a.ActiveSendGlobalDaily, a.ActiveSendPerChatDaily)
+			if err != nil {
+				return err
+			}
+			if sendFull {
+				roDelay := max(s.delay(st.IntervalMin, 0)*3, 3*time.Hour)
+				if roDue := r.LastCheckAt.Add(roDelay); now.Before(roDue) {
+					return deferTo(roDue, "CHECK_READONLY_THROTTLED")
+				}
+			}
+		}
 		code := core.ReasonCode("CHECK_DAILY_LIMIT")
 		if !full && !floor {
 			code, err = s.budgetReason(ctx, tx, usage.ScopeCheck)

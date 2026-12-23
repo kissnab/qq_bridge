@@ -54,3 +54,18 @@ func TestChatBriefContextFiltersThirdPartyPrivateEpisodes(t *testing.T) {
 		t.Fatalf("third-party private episode leaked into maintainer brief prompt:\n%s", prompt)
 	}
 }
+
+func TestCheckReadOnlyPrompt(t *testing.T) {
+	f := setup(t)
+	res, err := f.b.Build(f.ctx, BuildSpec{
+		Att: "att_ro", Ses: "ses_ro", NewSession: true,
+		Chat: f.g, Kind: "chat_check", ReadOnlyCheck: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := string(res.Prompt)
+	if !strings.Contains(prompt, "不可主动发言") || !strings.Contains(prompt, "[沉默]") {
+		t.Fatalf("expected read-only check notice in prompt, got:\n%s", prompt)
+	}
+}

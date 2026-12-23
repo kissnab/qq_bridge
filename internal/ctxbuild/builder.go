@@ -182,6 +182,7 @@ func (b *Builder) SystemFor(visionEnabled bool) ([]byte, string, map[string]stri
 type BuildSpec struct {
 	Plans             []store.Plan
 	BriefDay          string // chat_brief 目标业务日期 YYYY-MM-DD
+	ReadOnlyCheck     bool   // chat_check 当前不可主动发言，仅只读观察
 	Att               string
 	Ses               string
 	NewSession        bool
@@ -411,7 +412,11 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 	} else if spec.Kind == "chat_brief" {
 		ctxText.WriteString(b.briefText(ctx, spec.Chat, spec.BriefDay))
 	} else if spec.Kind == "chat_check" {
-		ctxText.WriteString("这是你主动翻看群里的新消息。看到感兴趣或顺嘴能接的话题可以自然插一句；没什么想说或插不上话就输出 [沉默]。\n")
+		if spec.ReadOnlyCheck {
+			ctxText.WriteString("这是你主动翻看群里的新消息。本群当前不可主动发言（今日主动发言次数已达上限或已关闭），这次只需阅读了解群聊动态，请直接输出 [沉默]，不要尝试发言。\n")
+		} else {
+			ctxText.WriteString("这是你主动翻看群里的新消息。看到感兴趣或顺嘴能接的话题可以自然插一句；没什么想说或插不上话就输出 [沉默]。\n")
+		}
 	}
 	if typ == core.ChatPrivate {
 		name := "对方"

@@ -427,3 +427,77 @@ func TestFloorScanAndQuiet(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestCheckReadOnlyThrottleAndDenyReasons(t *testing.T) {
+	f := setup(t, true)
+	f.Config.Autonomy.ActiveSendEnabled = true
+	f.Config.Autonomy.ActiveSendPerChatDaily = 1
+	f.Config.Autonomy.ActiveSendGlobalDaily = 5
+
+	// 1) 首轮巡群并发出 1 次主动联系，消耗掉单群日限
+	f.msg(false)
+	f.poll()
+	w1, ok, err := store.Get[store.Wake](f.ctx, f.DB, "wak_id = ?", f.runtime().PendingWak)
+	f.must(err)
+	if !ok {
+		t.Fatal("missing first check wake")
+	}
+	f.must(f.DB.Write(f.ctx, func(tx *store.Tx) error {
+		ok, err := f.ReserveContactTx(f.ctx, tx, w1)
+		if err != nil || !ok {
+			t.Fatalf("first ReserveContactTx failed: ok=%v err=%v", ok, err)
+		}
+		if err := store.Insert(f.ctx, tx, &store.Outbox{
+			ID: "out_1", WakID: w1.ID, Chat: f.chat, Source: "reply", State: store.OutPending,
+			Text: "hi", ExpiresAt: f.clock.Now().Add(time.Hour),
+		}); err != nil {
+			return err
+		}
+		if err := f.ReserveMessagesTx(f.ctx, tx, w1); err != nil {
+			return err
+		}
+		o, _, err := store.Get[store.Outbox](f.ctx, tx, "out_id = ?", "out_1")
+		if err != nil {
+			return err
+		}
+		if err := f.SettleSend(f.ctx, tx, o, store.OutSent); err != nil {
+			return err
+		}
+		if _, err := store.Update[store.Wake](f.ctx, tx, map[string]any{"state": wake.StateSucceeded}, "wak_id = ?", w1.ID); err != nil {
+			return err
+		}
+		return f.Finish(f.ctx, tx, w1, true)
+	}))
+
+	// 冷却期内应判定为只读且返回 ACTIVE_SEND_COOLDOWN
+	if !f.IsCheckReadOnly(f.ctx, f.chat) {
+		t.Fatal("expected read-only after daily active contact limit")
+	}
+	f.clock.at = f.clock.at.Add(65 * time.Minute)
+	// 超过冷却期但单群主动联系已满，应返回 ACTIVE_SEND_DAILY_LIMIT
+	f.must(f.DB.Write(f.ctx, func(tx *store.Tx) error {
+		reason, err := f.ActiveSendDenyReasonTx(f.ctx, tx, w1)
+		if err != nil {
+			return err
+		}
+		if reason != "ACTIVE_SEND_DAILY_LIMIT" {
+			t.Fatalf("want ACTIVE_SEND_DAILY_LIMIT, got %q", reason)
+		}
+		return nil
+	}))
+
+	// 2) 新消息到来但距离上次巡群未满 3 小时，应触发 CHECK_READONLY_THROTTLED 降频推迟
+	f.msg(false)
+	f.must(f.Check(f.ctx, f.job()))
+	f.reason("CHECK_READONLY_THROTTLED")
+	if f.runtime().PendingWak != "" {
+		t.Fatalf("expected throttled check without pending wake, got %q", f.runtime().PendingWak)
+	}
+
+	// 3) 推进到 3 小时之后，允许低频只读巡群入队
+	f.clock.at = f.clock.at.Add(2 * time.Hour)
+	f.must(f.Check(f.ctx, f.job()))
+	if f.runtime().PendingWak == "" {
+		t.Fatal("expected low-frequency read-only check after 3h")
+	}
+}
