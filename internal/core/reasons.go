@@ -119,6 +119,7 @@ func init() {
 		"EPISODE_PARTIAL_NO_EXCERPT", "旧清单缺少交付片段",
 		"EPISODE_FAILED", "会话摘要失败",
 		"REFLECT_DEFERRED_BRAKE", "暂停或 Pro 刹车推迟复盘",
+		"REFLECT_DEFERRED_BRAIN_DOWN", "大脑未就绪或暂不可用推迟复盘",
 		"REFLECT_FAILED", "复盘失败",
 		"REFLECT_OUTCOME", "复盘成果审计",
 		"HIST_AFTER_CUTOFF", "超出复盘截止位置",

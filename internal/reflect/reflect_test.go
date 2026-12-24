@@ -474,3 +474,61 @@ func TestReflectOutcomeAuditAndEmptyPublicNotice(t *testing.T) {
 		t.Fatalf("want 1 REFLECT_OUTCOME=no_write_attempt, got %+v", ds)
 	}
 }
+
+func TestReflectionDefersOnBrainDownWithoutBurningRetries(t *testing.T) {
+	ctx := t.Context()
+	s, f := setup(t)
+	check(t, s.Daily(ctx, store.Job{}))
+	const day = "2026-12-09"
+
+	brainDown := true
+	s.Gate = func(context.Context, string) error {
+		if brainDown {
+			return errors.New("WAKE_BRAIN_DOWN")
+		}
+		return nil
+	}
+
+	// 连续多次在大脑未就绪时触发：应按 2 分钟退避重排，不消耗 retries，也不判 failed。
+	for i := 0; i < 4; i++ {
+		check(t, s.Run(ctx, day))
+		r := get[store.ReflectionRun](t, s, "run_id=?", day)
+		if r.State != "pending" || r.Retries != 0 {
+			t.Fatalf("round %d: want pending/retries=0, got state=%s retries=%d", i, r.State, r.Retries)
+		}
+		j := get[store.Job](t, s, "dedupe_key=? AND state='pending'", "reflection:"+day)
+		if !j.DueAt.Equal(f.now.Add(brainDownDeferDelay)) {
+			t.Fatalf("round %d: want due=%v, got %v", i, f.now.Add(brainDownDeferDelay), j.DueAt)
+		}
+		f.now = f.now.Add(brainDownDeferDelay)
+	}
+	ds, err := s.DB.DecisionsByReason(ctx, "REFLECT_DEFERRED_BRAIN_DOWN")
+	check(t, err)
+	if len(ds) != 4 {
+		t.Fatalf("want 4 REFLECT_DEFERRED_BRAIN_DOWN decisions, got %d", len(ds))
+	}
+
+	// 大脑恢复后，直接成功完成。
+	brainDown = false
+	check(t, s.Run(ctx, day))
+	if r := get[store.ReflectionRun](t, s, "run_id=?", day); r.State != "succeeded" {
+		t.Fatalf("want succeeded after brain recovery, got %s", r.State)
+	}
+
+	// 超过 8 小时窗口后运维手动 RetryDay 遇到大脑未就绪，仍应保留 Force=true 延期而非标 skipped。
+	f.now = f.now.Add(12 * time.Hour)
+	brainDown = true
+	_, err = s.RetryDay(ctx, day)
+	check(t, err)
+	j := get[store.Job](t, s, "kind=? AND state='pending' AND dedupe_key LIKE 'reflection:retry:%'", core.JobReflection)
+	check(t, s.RunJob(ctx, j))
+	if r := get[store.ReflectionRun](t, s, "run_id=?", day); r.State != "pending" {
+		t.Fatalf("force retry should stay pending on brain down, got %s", r.State)
+	}
+	deferred := get[store.Job](t, s, "dedupe_key=? AND state='pending'", "reflection:retry:"+day)
+	var p reflectJobPayload
+	check(t, json.Unmarshal(deferred.Payload, &p))
+	if !p.Force || p.Day != day {
+		t.Fatalf("force retry payload lost: %+v", p)
+	}
+}

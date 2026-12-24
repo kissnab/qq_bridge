@@ -140,6 +140,19 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 		return err
 	}
 	brake := p.Until.After(now)
+	brainDown := s.Runtime != nil && !s.Runtime.AllowProd(rt.Provider)
+	if !brake && !brainDown && s.Gate != nil {
+		if gerr := classifyGateErr(s.Gate(ctx, rt.Provider)); gerr != nil {
+			switch {
+			case errors.Is(gerr, errBrake):
+				brake = true
+			case errors.Is(gerr, errBrainDown):
+				brainDown = true
+			default:
+				return gerr
+			}
+		}
+	}
 	if s.Ledger != nil {
 		if s.Runtime.Capabilities(rt.Provider).SupportsRateLimitWindow {
 			pro, err := s.Ledger.Pro(ctx, rt.Provider)
@@ -160,7 +173,12 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 	}
 	if brake || (!force && expired(r, now)) {
 		return s.DB.Write(ctx, func(tx *store.Tx) error {
-			return s.deferRun(ctx, tx, r)
+			return s.deferRun(ctx, tx, r, force, brakeDeferDelay, "REFLECT_DEFERRED_BRAKE")
+		})
+	}
+	if brainDown {
+		return s.DB.Write(ctx, func(tx *store.Tx) error {
+			return s.deferRun(ctx, tx, r, force, brainDownDeferDelay, "REFLECT_DEFERRED_BRAIN_DOWN")
 		})
 	}
 	r.WakID, r.BatID = core.NewID("wak"), core.NewID("bat")
@@ -190,7 +208,10 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 			return e
 		}
 		if errors.Is(err, errBrake) {
-			return s.deferRun(c, tx, r)
+			return s.deferRun(c, tx, r, force, brakeDeferDelay, "REFLECT_DEFERRED_BRAKE")
+		}
+		if errors.Is(err, errBrainDown) {
+			return s.deferRun(c, tx, r, force, brainDownDeferDelay, "REFLECT_DEFERRED_BRAIN_DOWN")
 		}
 		set := map[string]any{"state": "pending", "error_text": err.Error(), "retries": r.Retries + 1}
 		if errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, errContentBlocked) {
@@ -204,7 +225,7 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 		_, e := store.Update[store.ReflectionRun](c, tx, set, "run_id=? AND bat_id=?", day, r.BatID)
 		return e
 	})
-	if errors.Is(err, errBrake) || errors.Is(err, errContentBlocked) {
+	if errors.Is(err, errBrake) || errors.Is(err, errBrainDown) || errors.Is(err, errContentBlocked) {
 		return cleanup
 	}
 	return errors.Join(err, cleanup)
@@ -339,7 +360,7 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 		defer release()
 	}
 	if s.Runtime != nil && (!s.Runtime.AllowProd(rt.Provider) || s.Runtime.Snapshot().Gen != rt.Gen) {
-		return errors.New("复盘驱动不可用")
+		return fmt.Errorf("复盘驱动不可用: %w", errBrainDown)
 	}
 	self := k.Name == wake.KindReflectionSelf.Name
 	aud := audience(r)
@@ -426,6 +447,9 @@ func (s *Service) invoke(ctx context.Context, open gateway.OpenSpec, spec brain.
 	}
 	if open.Kind == core.JobFreeTime && !res.Delivered() {
 		return errors.New("自由时间未交付")
+	}
+	if open.Kind != core.JobFreeTime && !res.OK && (res.ErrorClass == brain.ErrProxyUnavailable || res.ErrorClass == brain.ErrRateLimited) {
+		return fmt.Errorf("%s 运行失败 %s: %w", open.Kind, res.ErrorClass, errBrainDown)
 	}
 	if !res.OK || open.Kind != core.JobFreeTime && len([]rune(strings.TrimSpace(res.Text))) > 1000 {
 		return fmt.Errorf("%s 运行失败 %s", open.Kind, res.ErrorClass)
@@ -576,19 +600,43 @@ func finishRun(ctx context.Context, tx *store.Tx, r store.ReflectionRun, now tim
 
 var errContentBlocked = errors.New(string(brain.ErrContentBlocked))
 var errBrake = errors.New("REFLECT_DEFERRED_BRAKE")
+var errBrainDown = errors.New("REFLECT_DEFERRED_BRAIN_DOWN")
+
+const (
+	brakeDeferDelay     = 10 * time.Minute
+	brainDownDeferDelay = 2 * time.Minute
+)
+
+func classifyGateErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch err.Error() {
+	case "WAKE_PAUSED", "WAKE_PRO_BRAKE":
+		return errBrake
+	case "WAKE_BRAIN_DOWN":
+		return errBrainDown
+	default:
+		return err
+	}
+}
 
 func expired(r store.ReflectionRun, now time.Time) bool {
 	// 默认 04:00 至 12:00，其他截止点同样保留八小时窗口。
 	return !now.Before(r.CutoffAt.Add(8*time.Hour))
 }
 
-func (s *Service) deferRun(ctx context.Context, tx *store.Tx, r store.ReflectionRun) error {
+func (s *Service) deferRun(ctx context.Context, tx *store.Tx, r store.ReflectionRun, force bool, delay time.Duration, reason core.ReasonCode) error {
 	now := s.Clock.Now()
 	set := map[string]any{"state": "pending"}
-	if expired(r, now) {
+	if !force && expired(r, now) {
 		set["state"], set["finished_at"] = "skipped", store.Ms(now)
 	} else {
-		next := job(r.RunID, now.Add(10*time.Minute))
+		next := job(r.RunID, now.Add(delay))
+		if force {
+			next.DedupeKey = "reflection:retry:" + r.RunID
+			next.Payload = reflectJobPayload{Day: r.RunID, Force: true}
+		}
 		next.OnExists = scheduler.Replace
 		if _, err := s.Scheduler.Schedule(ctx, tx, next); err != nil {
 			return err
@@ -597,14 +645,14 @@ func (s *Service) deferRun(ctx context.Context, tx *store.Tx, r store.Reflection
 	if _, err := store.Update[store.ReflectionRun](ctx, tx, set, "run_id=?", r.RunID); err != nil {
 		return err
 	}
-	return tx.InsertDecision(ctx, store.Decision{Module: "08", SubjectType: "reflection", SubjectID: r.RunID, Outcome: "deferred", Reason: "REFLECT_DEFERRED_BRAKE"})
+	return tx.InsertDecision(ctx, store.Decision{At: now, Module: "08", SubjectType: "reflection", SubjectID: r.RunID, Outcome: "deferred", Reason: reason})
 }
 
 // 获取槽位后复查驱动，并在预留事务中检查暂停、Pro 和两个阶段的最低额度。
 func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, provider, att string, scope usage.Scope, input, next int64, force bool) (*usage.Tracker, error) {
 	var gateErr error
 	if s.Gate != nil {
-		gateErr = s.Gate(ctx, provider)
+		gateErr = classifyGateErr(s.Gate(ctx, provider))
 	}
 	var tracker *usage.Tracker
 	err := s.DB.Write(ctx, func(tx *store.Tx) error {
