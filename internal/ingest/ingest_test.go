@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/channel/onebot"
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/media"
 	"github.com/kissnab/claude_bridge/internal/store"
 	fk "github.com/kissnab/claude_bridge/internal/testing/fakenapcat"
 )
@@ -313,6 +315,52 @@ func TestForwardExpand(t *testing.T) {
 	}
 }
 
+// 兼容 LLOneBot get_forward_msg 使用 content 字段及卡片/嵌套计数/字符串节点
+func TestForwardExpandLLBotContent(t *testing.T) {
+	e := newEnv(t, func(f *fk.Fake) {
+		f.SetForward("fw_llbot", []map[string]any{
+			{"time": 200, "sender": map[string]any{"user_id": 1, "nickname": "MapleZero"}, "content": []any{
+				map[string]any{"type": "text", "data": map[string]any{"text": "啥子回去吧"}},
+				map[string]any{"type": "image", "data": map[string]any{"summary": "[动画表情]"}},
+			}},
+			{"time": 201, "sender": map[string]any{"user_id": 2, "nickname": "幻月"}, "content": []any{
+				map[string]any{"type": "forward", "data": map[string]any{"id": "sub1", "content": []any{map[string]any{"time": 1}, map[string]any{"time": 2}}}},
+			}},
+			{"time": 202, "sender": map[string]any{"user_id": 3, "card": "群名片"}, "content": "纯文本节点"},
+		})
+	})
+	e.start()
+	g := core.GroupChat(groupA)
+	e.allow(g)
+	e.fake.Push(e.fake.GroupMessage(groupA, friend, "阿杰", map[string]any{"type": "forward", "data": map[string]any{"id": "fw_llbot"}}))
+	ms := e.waitMsgs(g, 1)
+	deadline := time.Now().Add(2 * time.Second)
+	var m store.Message
+	for time.Now().Before(deadline) {
+		m, _ = e.db.GetMessage(e.ctx, ms[0].Seq)
+		if m.ForwardState == "done" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if m.ForwardState != "done" || m.ForwardCount != 3 {
+		t.Fatalf("%+v", m)
+	}
+	nodes, _ := e.db.ForwardNodes(e.ctx, m.Seq)
+	if len(nodes) != 3 {
+		t.Fatalf("len(nodes)=%d", len(nodes))
+	}
+	if len(nodes[0].Segments) != 2 || nodes[0].Segments[0].Data["text"] != "啥子回去吧" || nodes[0].Segments[1].Data["summary"] != "[动画表情]" {
+		t.Fatalf("node0=%+v", nodes[0])
+	}
+	if len(nodes[1].Segments) != 1 || nodes[1].Segments[0].Data["nested"] != true || nodes[1].Segments[0].Data["count"] != float64(2) {
+		t.Fatalf("node1=%+v", nodes[1])
+	}
+	if nodes[2].ClaimedName != "群名片" || len(nodes[2].Segments) != 1 || nodes[2].Segments[0].Data["text"] != "纯文本节点" {
+		t.Fatalf("node2=%+v", nodes[2])
+	}
+}
+
 // AC-01-27：单条文字超长
 func TestTruncate(t *testing.T) {
 	e := newEnv(t, nil)
@@ -526,5 +574,70 @@ func TestAdmissionEpoch(t *testing.T) {
 	}
 	if len(epochs) != 4 || epochs[0] != 2 || epochs[3] != 5 {
 		t.Fatal(epochs)
+	}
+}
+
+type forwardSink struct {
+	nopMedia
+	files chan media.FileIngestSpec
+}
+
+func (s forwardSink) IngestFile(_ context.Context, spec media.FileIngestSpec) {
+	s.files <- spec
+}
+
+func TestForwardImageLimitAndPending(t *testing.T) {
+	e := newEnv(t, func(f *fk.Fake) {
+		var nodes []map[string]any
+		for i := range 2 {
+			segs := []any{map[string]any{"type": "text", "data": map[string]any{"text": "图"}}}
+			for j := range 3 {
+				segs = append(segs, map[string]any{"type": "image", "data": map[string]any{
+					"url": fmt.Sprintf("https://example.invalid/%d", i*3+j), "file": "pic.png", "summary": "猫",
+				}})
+			}
+			nodes = append(nodes, map[string]any{"time": 100 + i, "nickname": "甲", "content": segs})
+		}
+		f.SetForward("six", nodes)
+	})
+	sink := forwardSink{files: make(chan media.FileIngestSpec, 6)}
+	e.p.d.Media = sink
+	e.start()
+	g := core.GroupChat(groupA)
+	e.allow(g)
+	e.fake.Push(e.fake.GroupMessage(groupA, friend, "甲", map[string]any{"type": "forward", "data": map[string]any{"id": "six"}}))
+	seq := e.waitMsgs(g, 1)[0].Seq
+	for i := range 4 {
+		select {
+		case spec := <-sink.files:
+			id := fmt.Sprintf("m%d:fn%d#%d", seq, i/3, i%3+1)
+			if spec.OwnerID != id || spec.OwnerType != "forward_node" || spec.Chat != g || spec.MsgSeq != seq ||
+				spec.URL != fmt.Sprintf("https://example.invalid/%d", i) || spec.OrigName != "pic.png" || spec.ExpectedKind != "image" {
+				t.Fatal(spec)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing forward image", i)
+		}
+	}
+	refs, err := store.List[store.FileRef](e.ctx, e.db, "owner_id", 0, "msg_seq = ?", seq)
+	if err != nil || len(refs) != 4 {
+		t.Fatal(refs, err)
+	}
+	nodes, err := e.db.ForwardNodes(e.ctx, seq)
+	if err != nil || len(nodes) != 2 {
+		t.Fatal(nodes, err)
+	}
+	for i := range 6 {
+		seg := nodes[i/3].Segments[i%3+1]
+		if seg.Type != "image" || seg.Data["summary"] != "猫" || seg.Data["url"] != nil {
+			t.Fatal(seg)
+		}
+		if i < 4 {
+			if refs[i].State != "pending" || refs[i].Chat != g || seg.Data["file_ref"] != refs[i].OwnerID {
+				t.Fatal(seg, refs[i])
+			}
+		} else if seg.Data["file_ref"] != nil {
+			t.Fatal(seg)
+		}
 	}
 }

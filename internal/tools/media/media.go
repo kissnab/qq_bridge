@@ -23,7 +23,7 @@ const schema = `{
   "properties": {
     "ref": {
       "type": "string",
-      "description": "图片引用编号，例如 m2361#2（消息编号 + # + 顶层段下标）；如果该消息只有一张图，也可简写为 m2361"
+      "description": "文件编号 med_xxx（如合并转发中的图片）或消息图片编号 m1234#0（顶层段下标从 0 开始），消息只有一张图时可简写为 m1234"
     }
   },
   "required": ["ref"],
@@ -59,7 +59,7 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 		}
 	}
 	if a.Ref == "" {
-		return gateway.Result{}, gateway.ArgError{Msg: "缺少 ref 参数，例如 m1234#0"}
+		return gateway.Result{}, gateway.ArgError{Msg: "缺少 ref 参数，例如 med_xxx 或 m1234#0"}
 	}
 	res, err := p.V.View(ctx, img.ViewSpec{Chat: c.Chat, Ref: a.Ref})
 	if err != nil {
@@ -76,6 +76,9 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 		meta["med_id"] = res.MedID
 	}
 	if res.Image == nil {
+		if res.Note != "" && res.SegIdx < 0 {
+			meta["note"] = res.Note
+		}
 		ctl := gateway.CtlNotFound
 		switch res.Reason {
 		case "MEDIA_PENDING":
@@ -104,11 +107,18 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 	meta["est_img_tokens"] = im.EstTokens
 	meta["is_gif"] = im.IsGIF
 
-	note := fmt.Sprintf("图片 m%d#%d（%dx%d）", res.MsgSeq, res.SegIdx, im.Width, im.Height)
+	ref := res.MedID
+	if res.SegIdx >= 0 || ref == "" {
+		ref = fmt.Sprintf("m%d#%d", res.MsgSeq, res.SegIdx)
+	}
+	note := fmt.Sprintf("图片 %s（%dx%d）", ref, im.Width, im.Height)
 	if im.IsGIF {
 		note += "（这是动图，当前展示第一帧）"
 	}
-	sources := []string{"msg:" + strconv.FormatInt(res.MsgSeq, 10)}
+	var sources []string
+	if res.MsgSeq > 0 {
+		sources = append(sources, "msg:"+strconv.FormatInt(res.MsgSeq, 10))
+	}
 	if res.MedID != "" {
 		sources = append(sources, "med:"+res.MedID)
 	}

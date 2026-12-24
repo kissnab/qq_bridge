@@ -69,3 +69,59 @@ func TestCheckReadOnlyPrompt(t *testing.T) {
 		t.Fatalf("expected read-only check notice in prompt, got:\n%s", prompt)
 	}
 }
+
+func TestForwardRichRenderAndQuoteSummary(t *testing.T) {
+	f := setup(t)
+	var fwdSeq, repSeq int64
+	if err := f.db.Write(f.ctx, func(tx *store.Tx) error {
+		var err error
+		fwdSeq, _, err = tx.InsertMessage(f.ctx, store.Message{
+			Chat: f.g, Kind: core.KindChat, Sender: core.QQPerson(other), SenderName: "群友A",
+			PlatformID: "p_fwd_1",
+			Segments:      []core.Segment{{Type: "forward", Data: map[string]any{"forward_id": "fw_1"}}},
+			ForwardState:  "done", ForwardCount: 2,
+			PlatformTime:  f.now, ReceivedAt: f.now,
+		})
+		if err != nil {
+			return err
+		}
+		if err := tx.SetForward(f.ctx, fwdSeq, "done", 2, []store.ForwardNode{
+			{Idx: 0, ClaimedName: "MapleZero", Time: f.now, Segments: []core.Segment{
+				{Type: "text", Data: map[string]any{"text": "啥子回去吧"}},
+				{Type: "image", Data: map[string]any{"summary": "[动画表情]"}},
+				{Type: "json", Data: map[string]any{"source": "哔哩哔哩", "title": "演示视频"}},
+			}},
+			{Idx: 1, ClaimedName: "幻月", Time: f.now, Segments: []core.Segment{
+				{Type: "forward", Data: map[string]any{"nested": true, "count": 4}},
+			}},
+		}); err != nil {
+			return err
+		}
+		repSeq, _, err = tx.InsertMessage(f.ctx, store.Message{
+			Chat: f.g, Kind: core.KindChat, Sender: core.QQPerson(other), SenderName: "群友B",
+			PlatformID: "p_rep_1",
+			AtMe:          true, ReplyToSeq: fwdSeq,
+			Segments: []core.Segment{
+				{Type: "reply", Data: map[string]any{"platform_id": "1"}},
+				{Type: "text", Data: map[string]any{"text": "这是什么"}},
+			},
+			Text: "这是什么", PlatformTime: f.now, ReceivedAt: f.now,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.b.Build(f.ctx, BuildSpec{
+		Att: "att_fwd", Ses: "ses_fwd", NewSession: true,
+		Chat: f.g, Kind: "chat_mention", FromSeq: 0, ToSeq: repSeq, Triggers: []int64{repSeq},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := string(res.Prompt)
+	for _, want := range []string{"啥子回去吧", "[图片：动画表情]", "[分享：哔哩哔哩 · 演示视频]", "[聊天记录（4条）]", "[引用 m" + itoa(fwdSeq) + "：[聊天记录（2条）]]"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected %q in rendered prompt, got:\n%s", want, prompt)
+		}
+	}
+}

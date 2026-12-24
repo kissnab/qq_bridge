@@ -1,10 +1,17 @@
 package store
 
-import "time"
+import (
+	"context"
+	"time"
 
-// Media 是保存下来的一张图片（10）。同一个 sha256 只存一份。
+	"github.com/kissnab/claude_bridge/internal/core"
+)
+
+// Media 是按内容寻址的文件。同一个 sha256 只存一份。
 type Media struct {
 	ID         string    `gorm:"column:med_id;primaryKey"`
+	Kind       string    `gorm:"column:kind;default:image"`
+	OrigName   string    `gorm:"column:orig_name"`
 	SHA256     string    `gorm:"column:sha256"`
 	MIME       string    `gorm:"column:mime"`
 	Ext        string    `gorm:"column:ext"`
@@ -28,3 +35,48 @@ type MediaRef struct {
 }
 
 func (MediaRef) TableName() string { return "media_refs" }
+
+// FileRef 由宿主类型和稳定宿主键定位。关联消息的引用随宿主撤回失效。
+type FileRef struct {
+	OwnerType string       `gorm:"column:owner_type;primaryKey"`
+	OwnerID   string       `gorm:"column:owner_id;primaryKey"`
+	Chat      core.ChatKey `gorm:"column:chat"`
+	MsgSeq    int64        `gorm:"column:msg_seq"`
+	MedID     string       `gorm:"column:med_id"`
+	Kind      string       `gorm:"column:kind;default:image"`
+	OrigName  string       `gorm:"column:orig_name"`
+	State     string       `gorm:"column:state"`
+	Reason    string       `gorm:"column:reason"`
+	At        time.Time    `gorm:"column:at;serializer:millis"`
+}
+
+func (FileRef) TableName() string { return "file_refs" }
+
+type VisibleFileRef struct {
+	MsgSeq   int64
+	SegIdx   int
+	OrigName string
+	State    string
+	At       int64
+}
+
+// VisibleFile 在同一快照中筛掉跨会话、宿主缺失及已撤回的引用，再优先选可用的消息来源。
+func (db *DB) VisibleFile(ctx context.Context, chat core.ChatKey, medID string) (VisibleFileRef, bool, error) {
+	var ref VisibleFileRef
+	result := db.read(ctx).Raw(`
+SELECT * FROM (
+    SELECT f.msg_seq, -1 AS seg_idx, f.orig_name, f.state, f.at
+    FROM file_refs f
+    LEFT JOIN messages m ON m.msg_seq = f.msg_seq AND m.chat = f.chat
+    WHERE f.chat = ? AND f.med_id = ?
+      AND (f.msg_seq = 0 OR (f.msg_seq > 0 AND m.recalled_at = 0 AND m.kind = ?))
+    UNION ALL
+    SELECT r.msg_seq, r.seg_idx, '', r.state, r.at
+    FROM media_refs r JOIN messages m ON m.msg_seq = r.msg_seq
+    WHERE m.chat = ? AND r.med_id = ? AND m.recalled_at = 0 AND m.kind = ?
+)
+ORDER BY CASE state WHEN 'saved' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END,
+         (msg_seq > 0) DESC, at DESC, msg_seq DESC, seg_idx DESC
+LIMIT 1`, chat, medID, core.KindChat, chat, medID, core.KindChat).Scan(&ref)
+	return ref, result.RowsAffected > 0, result.Error
+}

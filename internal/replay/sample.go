@@ -155,19 +155,44 @@ func (s *Service) expand(ctx context.Context, forwardID string) ([]fwdNode, erro
 	}
 	var d struct {
 		Messages []struct {
-			Time    int64               `json:"time"`
-			Sender  onebot.Sender       `json:"sender"`
-			Message []onebot.RawSegment `json:"message"`
+			Time     int64           `json:"time"`
+			Nickname string          `json:"nickname"`
+			Sender   onebot.Sender   `json:"sender"`
+			Message  json.RawMessage `json:"message"`
+			Content  json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(resp.Data, &d); err != nil {
 		return nil, err
 	}
+	decodeSegs := func(raw json.RawMessage) []onebot.RawSegment {
+		s := strings.TrimSpace(string(raw))
+		if s == "" || s == "null" {
+			return nil
+		}
+		var segs []onebot.RawSegment
+		if json.Unmarshal(raw, &segs) == nil && len(segs) > 0 {
+			return segs
+		}
+		var txt string
+		if json.Unmarshal(raw, &txt) == nil && txt != "" {
+			return []onebot.RawSegment{{Type: "text", Data: map[string]any{"text": txt}}}
+		}
+		return nil
+	}
 	var out []fwdNode
 	for _, m := range d.Messages {
-		n := fwdNode{name: m.Sender.Nickname, at: time.Unix(m.Time, 0)}
+		name := m.Sender.Nickname
+		if name == "" {
+			name = m.Nickname
+		}
+		n := fwdNode{name: name, at: time.Unix(m.Time, 0)}
+		rawSegs := decodeSegs(m.Message)
+		if len(rawSegs) == 0 {
+			rawSegs = decodeSegs(m.Content)
+		}
 		var text strings.Builder
-		for _, sg := range m.Message {
+		for _, sg := range rawSegs {
 			switch sg.Type {
 			case "text":
 				t := onebot.Str(sg.Data["text"])

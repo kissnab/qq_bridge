@@ -211,8 +211,73 @@ func encodeJPEG(img image.Image, quality int) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+type ResolvedFile struct {
+	MedID    string
+	Kind     string
+	MIME     string
+	OrigName string
+	Path     string
+	MsgSeq   int64
+	SegIdx   int
+}
+
+// ResolveFileForChat 只从本会话仍可见的引用解析文件。原名随引用走，避免泄露其他会话的文件名。
+func (s *Service) ResolveFileForChat(ctx context.Context, chat core.ChatKey, medID string) (ResolvedFile, core.ReasonCode, error) {
+	if medID == "" || chat == "" {
+		return ResolvedFile{}, "MEDIA_NOT_FOUND", nil
+	}
+	ref, ok, err := s.db.VisibleFile(ctx, chat, medID)
+	if err != nil {
+		return ResolvedFile{}, "", err
+	}
+	if !ok {
+		return ResolvedFile{}, "MEDIA_NOT_FOUND", nil
+	}
+	file := ResolvedFile{MedID: medID, MsgSeq: ref.MsgSeq, SegIdx: ref.SegIdx, OrigName: ref.OrigName}
+	switch ref.State {
+	case "expired":
+		return file, "MEDIA_EXPIRED", nil
+	case "pending":
+		if s.clock.Now().Sub(time.UnixMilli(ref.At)) < pendingWindow {
+			return file, "MEDIA_PENDING", nil
+		}
+		return file, "MEDIA_UNAVAILABLE", nil
+	case "saved":
+	default:
+		return file, "MEDIA_UNAVAILABLE", nil
+	}
+	m, found, err := store.Get[store.Media](ctx, s.db, "med_id = ?", medID)
+	if err != nil {
+		return ResolvedFile{}, "", err
+	}
+	if !found {
+		return file, "MEDIA_FILE_MISSING", nil
+	}
+	file.Kind, file.MIME, file.Path = m.Kind, m.MIME, s.Path(m)
+	if info, err := os.Stat(file.Path); os.IsNotExist(err) {
+		return file, "MEDIA_FILE_MISSING", nil
+	} else if err != nil || !info.Mode().IsRegular() {
+		return file, "MEDIA_UNAVAILABLE", nil
+	}
+	return file, "", nil
+}
+
 // View 实现生产空间的看图查询与预处理（10 §5.2）。
 func (s *Service) View(ctx context.Context, spec ViewSpec) (ViewResult, error) {
+	if id := strings.TrimSpace(spec.Ref); strings.HasPrefix(id, "med_") {
+		file, reason, err := s.ResolveFileForChat(ctx, spec.Chat, id)
+		res := ViewResult{MsgSeq: file.MsgSeq, SegIdx: -1, MedID: file.MedID, Reason: reason}
+		if err != nil || reason != "" {
+			return res, err
+		}
+		if file.Kind != "image" {
+			res.Reason = "MEDIA_UNAVAILABLE"
+			res.Note = "暂不支持用 view_image 查看该文件类型。"
+			return res, nil
+		}
+		res.Image, res.Reason, err = PrepareImage(file.Path, s.cfg.MaxEdge, s.cfg.JPEGQuality)
+		return res, err
+	}
 	seq, segIdx, hasIdx, err := ParseRef(spec.Ref)
 	if err != nil {
 		return ViewResult{ArgErr: err.Error()}, nil

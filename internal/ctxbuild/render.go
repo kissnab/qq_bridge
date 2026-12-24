@@ -46,6 +46,7 @@ type nameSource interface {
 	message(seq int64) (store.Message, bool)
 	forwardNodes(seq int64) []store.ForwardNode
 	mediaState(m store.Message, segIdx int) MediaState
+	forwardFile(m store.Message, ownerID string) (MediaState, string)
 }
 
 type renderer struct {
@@ -222,6 +223,12 @@ func (r *renderer) replyRef(m store.Message) (string, bool) {
 	if t.Kind != core.KindChat {
 		return "[引用了一条管理消息]", false
 	}
+	if t.ForwardState != "" {
+		if t.ForwardCount > 0 {
+			return fmt.Sprintf("[引用 m%d：[聊天记录（%d条）]]", t.Seq, t.ForwardCount), false
+		}
+		return fmt.Sprintf("[引用 m%d：[聊天记录]]", t.Seq), false
+	}
 	rawBody, partial := r.body(t)
 	ex := []rune(rawBody)
 	if len(ex) > r.b.cfg.QuoteExcerpt {
@@ -319,15 +326,85 @@ func (r *renderer) forward(m store.Message) string {
 		}
 		var body strings.Builder
 		for _, s := range n.Segments {
+			str := func(k string) string {
+				if s.Data == nil {
+					return ""
+				}
+				v, ok := s.Data[k]
+				if !ok || v == nil {
+					return ""
+				}
+				return fmt.Sprint(v)
+			}
 			switch s.Type {
 			case "text":
-				body.WriteString(esc(fmt.Sprint(s.Data["text"])))
+				body.WriteString(esc(str("text")))
 			case "image":
-				body.WriteString("[图片]")
+				sum := strings.Trim(str("summary"), "[]")
+				if owner := str("file_ref"); r.visionEnabled && owner != "" {
+					state, id := r.src.forwardFile(m, owner)
+					if state == MediaSaved && id != "" {
+						if sum != "" {
+							body.WriteString("[表情包：" + esc(sum) + "，" + esc(id) + "，未查看]")
+						} else {
+							body.WriteString("[图片 " + esc(id) + "，未查看]")
+						}
+						continue
+					}
+					if state == MediaPending {
+						body.WriteString("[图片（正在保存）]")
+						continue
+					}
+				}
+				if sum != "" {
+					body.WriteString("[图片：" + esc(sum) + "]")
+				} else {
+					body.WriteString("[图片]")
+				}
 			case "forward":
-				body.WriteString("[聊天记录]")
-			case "face":
-				body.WriteString("[表情]")
+				if cnt := str("count"); cnt != "" && cnt != "0" {
+					body.WriteString("[聊天记录（" + esc(cnt) + "条）]")
+				} else {
+					body.WriteString("[聊天记录]")
+				}
+			case "face", "mface":
+				if nm := strings.Trim(str("name"), "[]"); nm != "" {
+					body.WriteString("[表情：" + esc(nm) + "]")
+				} else if sum := strings.Trim(str("summary"), "[]"); sum != "" {
+					body.WriteString("[表情：" + esc(sum) + "]")
+				} else {
+					body.WriteString("[表情]")
+				}
+			case "at":
+				if s.Data != nil && s.Data["all"] == true {
+					body.WriteString("@全体成员")
+				} else if nm := str("name"); nm != "" {
+					body.WriteString("@" + esc(nm))
+				} else {
+					body.WriteString("@某人")
+				}
+			case "json":
+				var parts []string
+				for _, k := range []string{"source", "title", "desc"} {
+					if v := str(k); v != "" {
+						parts = append(parts, esc(v))
+					}
+				}
+				if len(parts) == 0 {
+					body.WriteString("[分享卡片]")
+				} else {
+					body.WriteString("[分享：" + strings.Join(parts, " · ") + "]")
+				}
+			case "file":
+				if nm := str("name"); nm != "" {
+					body.WriteString("[文件：" + esc(nm) + "]")
+				} else {
+					body.WriteString("[文件]")
+				}
+			case "video":
+				body.WriteString("[视频]")
+			case "record":
+				body.WriteString("[语音]")
 			default:
 				body.WriteString("[" + esc(s.Type) + "]")
 			}

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 迁移和模型是两份定义：逐个比对每个模型的字段和迁移后的列，不一致就失败。新增表时把模型加进这个列表。
@@ -15,7 +16,7 @@ var allModels = []any{
 	&Message{}, &ForwardNode{}, &PendingRecall{}, &Outbox{}, &Alert{},
 	&UsageRequest{}, &Reservation{}, &Settlement{}, &ProWindow{},
 	&Wake{}, &Attempt{}, &Session{}, &ChatState{}, &Pause{}, &BrainState{}, &BrainRuntime{}, &BrainProviderState{}, &AttemptRun{}, &ReservationRun{}, &Batch{}, &OutboxDep{},
-	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &Media{}, &MediaRef{}, &ChatDigest{},
+	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &Media{}, &MediaRef{}, &FileRef{}, &ChatDigest{},
 	&EntityHead{}, &BatchEntity{}, &BatchEntityOp{}, &EntityPublish{}, &MemoryVersion{}, &Memory{}, &SourceLink{}, &GrantRequest{}, &Grant{}, &MemoryVector{}, &MemoryAccess{}, &SelfNoteVersion{}, &SelfNote{},
 	&EpisodeVersion{}, &Episode{}, &MindDocVersion{}, &MindDoc{}, &MindExportState{}, &ReflectionRun{}, &DailyStat{},
 	&AttemptExposure{}, &SessionExposure{}, &AttentionVersion{}, &AttentionState{}, &AttentionRuntime{}, &PlanVersion{}, &Plan{}, &PlanContactItem{}, &PlanDispatch{}, &PlanNotification{}, &AutonomyEvent{}, &ApprovalEvent{}, &Approval{}, &ApprovalAction{},
@@ -24,7 +25,7 @@ var allModels = []any{
 func TestModelsMatchSchema(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
-	if LatestVersion() != 17 {
+	if LatestVersion() != 18 {
 		t.Fatalf("schema %d", LatestVersion())
 	}
 	for _, m := range allModels {
@@ -67,7 +68,7 @@ func TestUpgradeP3B17(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v, err := db.SchemaVersion(ctx); err != nil || v != 17 {
+		if v, err := db.SchemaVersion(ctx); err != nil || v != LatestVersion() {
 			t.Fatal(v, err)
 		}
 		if a, ok, err := Get[Approval](ctx, db, "apv_id='a'"); err != nil || !ok || a.TargetEpoch != 0 {
@@ -120,9 +121,47 @@ func TestUpgradeAutonomy16(t *testing.T) {
 		if err != nil || !ok || s.ExposureComplete {
 			t.Fatalf("session %+v %v", s, err)
 		}
-		if v, err := db.SchemaVersion(ctx); err != nil || v != 17 {
+		if v, err := db.SchemaVersion(ctx); err != nil || v != LatestVersion() {
 			t.Fatalf("version %d %v", v, err)
 		}
 		db.Close()
+	}
+}
+
+func TestUpgradeFileAssets18(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v17.db")
+	w, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := (&DB{wsql: w}).migrateTo(ctx, 17); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExecContext(ctx, "INSERT INTO media VALUES('med_old','abc','image/png','.png',10,2,3,1,1)"); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if m, ok, err := Get[Media](ctx, db, "med_id = ?", "med_old"); err != nil || !ok || m.Kind != "image" || m.OrigName != "" {
+		t.Fatal(m, err)
+	}
+	row := FileRef{OwnerType: "forward_node", OwnerID: "m1:fn0#0", Chat: "qq:g:1", MsgSeq: 1, MedID: "med_old",
+		Kind: "image", OrigName: "图.png", State: "saved", At: time.UnixMilli(1234)}
+	if err := db.Write(ctx, func(tx *Tx) error { return Insert(ctx, tx, &row) }); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := Get[FileRef](ctx, db, "owner_type = ? AND owner_id = ?", row.OwnerType, row.OwnerID)
+	if err != nil || !ok || !got.At.Equal(row.At) {
+		t.Fatal(got, err)
+	}
+	got.At = row.At
+	if got != row {
+		t.Fatalf("got %+v want %+v", got, row)
 	}
 }

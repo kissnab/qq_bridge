@@ -1,8 +1,4 @@
-// Package media 是 10 的第一步：收到图片时就下载原图保存（01 §5.5、E08：链接约 1 小时就大量失效）。
-// 只保存，不压缩、不描述、不交给模型；看图（10 的其余部分）以后在这些文件上做。
-//
-// 文件在 data/media/<sha256>.<扩展名>，同一张图只存一份；media 表记文件，media_refs 记每个图片段的结果，
-// 消息段中写入 med_id（01 §5.4 的表）。下载失败只记原因，不重试，也不调用 get_image（E08）。
+// Package media 负责文件入库、内容去重、回收、访问校验与图片预处理。
 package media
 
 import (
@@ -53,10 +49,44 @@ func DefaultConfig(dir string) Config {
 	}
 }
 
+// FileIngestSpec 描述文件来源。LocalBytes 非空时优先使用本地内容。
+type FileIngestSpec struct {
+	OwnerType    string
+	OwnerID      string
+	Chat         core.ChatKey
+	MsgSeq       int64
+	URL          string
+	LocalBytes   []byte
+	OrigName     string
+	ExpectedKind string
+}
+
+// PendingRef 允许宿主和初始引用在同一事务内提交。
+func (f FileIngestSpec) PendingRef(at time.Time) store.FileRef {
+	kind := f.ExpectedKind
+	if kind == "" {
+		kind = "image"
+	}
+	return store.FileRef{
+		OwnerType: f.OwnerType, OwnerID: f.OwnerID, Chat: f.Chat, MsgSeq: f.MsgSeq,
+		Kind: kind, OrigName: f.OrigName, State: "pending", At: at,
+	}
+}
+
 type job struct {
-	seq int64
-	idx int
-	url string
+	seq  int64
+	idx  int
+	url  string
+	file *FileIngestSpec
+}
+
+func (j job) record(ctx context.Context, tx *store.Tx, state, reason, id string, at time.Time) error {
+	if j.file != nil {
+		r := j.file.PendingRef(at)
+		r.State, r.Reason, r.MedID = state, reason, id
+		return store.Put(ctx, tx, &r)
+	}
+	return setRef(ctx, tx, store.MediaRef{MsgSeq: j.seq, SegIdx: j.idx, State: state, Reason: reason, MedID: id, At: at})
 }
 
 // Service 下载、清理并向看图工具提供图片。实现 ingest.MediaSink。
@@ -88,10 +118,37 @@ func New(db *store.DB, cfg Config, clock core.Clock, log *slog.Logger) *Service 
 
 // Ingest 实现 ingest.MediaSink：排队，不阻塞消息处理。队列满时记为失败（链接很快失效，晚了也取不到）。
 func (s *Service) Ingest(ctx context.Context, msgSeq int64, segIdx int, url string) {
+	s.enqueue(ctx, job{seq: msgSeq, idx: segIdx, url: url})
+}
+
+// IngestFile 复用顶层图片的队列与发布锁。
+func (s *Service) IngestFile(ctx context.Context, spec FileIngestSpec) {
+	j := job{seq: spec.MsgSeq, idx: -1, url: spec.URL, file: &spec}
+	if c, ok, err := s.db.GetChat(ctx, spec.Chat); err != nil || !ok || c.Status != store.ChatActive {
+		s.fail(context.WithoutCancel(ctx), j, errNotAdmitted.Error())
+		return
+	}
+	if int64(len(spec.LocalBytes)) > s.cfg.MaxBytes {
+		s.fail(ctx, j, "too_large")
+		return
+	}
+	ref := spec.PendingRef(s.clock.Now())
+	if err := s.db.Write(ctx, func(tx *store.Tx) error {
+		_, err := store.InsertIgnore(ctx, tx, &ref)
+		return err
+	}); err != nil {
+		s.log.Error("记录文件占位失败", "owner", spec.OwnerID, "err", err)
+		return
+	}
+	spec.LocalBytes = bytes.Clone(spec.LocalBytes)
+	s.enqueue(ctx, j)
+}
+
+func (s *Service) enqueue(ctx context.Context, j job) {
 	select {
-	case s.jobs <- job{msgSeq, segIdx, url}:
+	case s.jobs <- j:
 	default:
-		s.fail(context.WithoutCancel(ctx), job{msgSeq, segIdx, url}, "queue_full")
+		s.fail(context.WithoutCancel(ctx), j, "queue_full")
 	}
 }
 
@@ -120,27 +177,51 @@ var errNotAdmitted = errors.New("not_admitted")
 
 func (s *Service) save(ctx context.Context, j job) {
 	// 01 §5.5、B2-02：开始下载之前看一次，会话已经停用就不下载
-	m, err := s.db.GetMessage(ctx, j.seq)
-	if err != nil {
-		return
+	var chat core.ChatKey
+	var b []byte
+	kind, name := "image", ""
+	if j.file != nil {
+		chat, b, name = j.file.Chat, j.file.LocalBytes, j.file.OrigName
+		if j.file.ExpectedKind != "" {
+			kind = j.file.ExpectedKind
+		}
+	} else {
+		m, err := s.db.GetMessage(ctx, j.seq)
+		if err != nil {
+			return
+		}
+		chat = m.Chat
 	}
-	if c, ok, err := s.db.GetChat(ctx, m.Chat); err != nil || !ok || c.Status != store.ChatActive {
+	if c, ok, err := s.db.GetChat(ctx, chat); err != nil || !ok || c.Status != store.ChatActive {
 		s.fail(ctx, j, errNotAdmitted.Error())
 		return
 	}
-	if j.url == "" {
-		s.fail(ctx, j, "no_url")
-		return
-	}
-	b, reason := s.download(ctx, j.url)
-	if reason != "" {
-		s.fail(ctx, j, reason)
-		return
+	if len(b) == 0 {
+		if j.url == "" {
+			s.fail(ctx, j, "no_url")
+			return
+		}
+		var reason string
+		b, reason = s.download(ctx, j.url)
+		if reason != "" {
+			s.fail(ctx, j, reason)
+			return
+		}
 	}
 	mime := http.DetectContentType(b)
-	ext, ok := exts[mime]
-	if !ok {
-		s.fail(ctx, j, "not_image")
+	ext := exts[mime]
+	switch kind {
+	case "image":
+		if ext == "" {
+			s.fail(ctx, j, "not_image")
+			return
+		}
+	case "svg", "text", "audio", "binary":
+		if ext == "" {
+			ext = ".bin"
+		}
+	default:
+		s.fail(ctx, j, "unsupported_kind")
 		return
 	}
 	h := sha256.Sum256(b)
@@ -163,17 +244,21 @@ func (s *Service) save(ctx context.Context, j job) {
 	created, refused := false, false
 	err = s.db.Write(ctx, func(tx *store.Tx) error {
 		// 下载期间会话可能被停用或退出：只记失败，不发布文件、不写 saved、不写 med_id
-		if c, ok, err := tx.GetChat(ctx, m.Chat); err != nil {
+		if c, ok, err := tx.GetChat(ctx, chat); err != nil {
 			return err
 		} else if !ok || c.Status != store.ChatActive {
 			refused = true
-			return setRef(ctx, tx, store.MediaRef{MsgSeq: j.seq, SegIdx: j.idx, State: "failed", Reason: errNotAdmitted.Error(), At: now})
+			return j.record(ctx, tx, "failed", errNotAdmitted.Error(), "", now)
 		}
-		if _, err := os.Stat(final); os.IsNotExist(err) {
+		if info, err := os.Stat(final); os.IsNotExist(err) {
 			if err := os.Rename(tmp, final); err != nil {
 				return err
 			}
 			created = true
+		} else if err != nil {
+			return err
+		} else if !info.Mode().IsRegular() {
+			return errors.New("文件路径不是普通文件")
 		}
 		med, found, err := store.Get[store.Media](ctx, tx, "sha256 = ?", sum)
 		if err != nil {
@@ -184,24 +269,30 @@ func (s *Service) save(ctx context.Context, j job) {
 				return err
 			}
 		} else {
-			med = store.Media{ID: core.NewID("med"), SHA256: sum, MIME: mime, Ext: ext, Size: int64(len(b)), Width: w, Height: hgt, CreatedAt: now, LastSeenAt: now}
+			med = store.Media{ID: core.NewID("med"), Kind: kind, OrigName: name, SHA256: sum, MIME: mime, Ext: ext, Size: int64(len(b)), Width: w, Height: hgt, CreatedAt: now, LastSeenAt: now}
 			if err := store.Insert(ctx, tx, &med); err != nil {
 				return err
 			}
 		}
-		if err := setRef(ctx, tx, store.MediaRef{MsgSeq: j.seq, SegIdx: j.idx, MedID: med.ID, State: "saved", At: now}); err != nil {
+		if err := j.record(ctx, tx, "saved", "", med.ID, now); err != nil {
 			return err
 		}
-		return setSegment(ctx, tx, j.seq, j.idx, med.ID)
+		if j.file == nil {
+			return setSegment(ctx, tx, j.seq, j.idx, med.ID)
+		}
+		return nil
 	})
 	if err != nil {
 		if created { // 这次新发布的文件没有记录：删掉。已有记录（别的消息共用同一张图）的不动
-			if _, found, _ := store.Get[store.Media](context.WithoutCancel(ctx), s.db, "sha256 = ?", sum); !found {
+			if _, found, lookupErr := store.Get[store.Media](context.WithoutCancel(ctx), s.db, "sha256 = ?", sum); lookupErr == nil && !found {
 				os.Remove(final)
 			}
 		}
 		s.publishMu.Unlock()
-		s.log.Error("记录图片失败", "msg", j.seq, "err", err)
+		s.log.Error("记录文件失败", "msg", j.seq, "err", err)
+		if j.file != nil {
+			s.fail(context.WithoutCancel(ctx), j, "write_failed")
+		}
 		return
 	}
 	s.publishMu.Unlock()
@@ -262,7 +353,7 @@ func (s *Service) writeTemp(b []byte) (string, error) {
 
 func (s *Service) fail(ctx context.Context, j job, reason string) {
 	err := s.db.Write(ctx, func(tx *store.Tx) error {
-		return setRef(ctx, tx, store.MediaRef{MsgSeq: j.seq, SegIdx: j.idx, State: "failed", Reason: reason, At: s.clock.Now()})
+		return j.record(ctx, tx, "failed", reason, "", s.clock.Now())
 	})
 	if err != nil {
 		s.log.Error("记录图片下载失败", "msg", j.seq, "err", err)
@@ -408,6 +499,9 @@ func (s *Service) evictOne(ctx context.Context, medID string, stillEligible func
 		if _, err := store.Update[store.MediaRef](ctx, tx, map[string]any{"state": "expired", "reason": reason}, "med_id = ? AND state = ?", cur.ID, "saved"); err != nil {
 			return err
 		}
+		if _, err := store.Update[store.FileRef](ctx, tx, map[string]any{"state": "expired", "reason": reason}, "med_id = ? AND state = ?", cur.ID, "saved"); err != nil {
+			return err
+		}
 		if _, err := store.Delete[store.Media](ctx, tx, "med_id = ?", cur.ID); err != nil {
 			return err
 		}
@@ -472,7 +566,7 @@ func (s *Service) cleanupOrphanFiles(ctx context.Context, now time.Time) {
 		}
 		_, found, dbErr := store.Get[store.Media](ctx, s.db, "sha256 = ?", sum)
 		if dbErr != nil || found {
-			// 查询出错或同 SHA 已被并发重新发布：跳过不删（IMG-01）
+			// 两种引用都通过 media 映射到 SHA。保留所有已登记文件，包括仅有 file_refs 的文件。
 			s.publishMu.Unlock()
 			continue
 		}

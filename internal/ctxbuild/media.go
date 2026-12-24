@@ -55,3 +55,32 @@ func (d dbMediaStatus) BatchStatus(ctx context.Context, seqs []int64, now time.T
 	}
 	return out, nil
 }
+
+// preloadForwardFiles 只读当前生产库的引用。回放使用独立的 MediaStatusSource。
+func (s *source) preloadForwardFiles(seqs []int64) {
+	d, ok := s.media.(dbMediaStatus)
+	if !ok || d.db == nil {
+		return
+	}
+	refs, err := store.List[store.FileRef](s.ctx, d.db, "", 0, "msg_seq IN ? AND owner_type = ?", seqs, "forward_node")
+	if err != nil {
+		return
+	}
+	for _, ref := range refs {
+		s.forwardFiles[ref.OwnerID] = ref
+	}
+}
+
+func (s *source) forwardFile(m store.Message, ownerID string) (MediaState, string) {
+	if !s.mediaLoaded[m.Seq] {
+		s.preloadMedia([]int64{m.Seq})
+	}
+	ref, ok := s.forwardFiles[ownerID]
+	if !ok || ref.MsgSeq != m.Seq || ref.Chat != m.Chat || !m.RecalledAt.IsZero() {
+		return MediaFailed, ""
+	}
+	if ref.State == "pending" && s.now.Sub(ref.At) >= mediaPendingWindow {
+		return MediaFailed, ""
+	}
+	return MediaState(ref.State), ref.MedID
+}

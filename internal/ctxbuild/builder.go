@@ -40,7 +40,7 @@ const CtxGuideV3 = `提示词正文的读法：
 
 // CtxGuideVisionAddendum 在本次唤醒/候选支持看图时追加到系统提示词（10 §4.2、IMG-08）。
 const CtxGuideVisionAddendum = `
-- 带有 m编号#序号 的图片表示你还没看过画面；绝对不要猜测或假装看到了没看过的图。
+- 带有 m编号#序号 或 med_ 文件编号的图片表示你还没看过画面；绝对不要猜测或假装看到了没看过的图。
 - 别人直接发图给你（私聊、@你、引用你）时，优先用 view_image 查看与问题最相关的图再回复；如果图太多超过本轮工具上限，只描述已经看过的，其余如实说还没看。普通群聊里的图按需查看。`
 // ErrOverBudget 表示截取之后仍超过总上限（04 §5.3）。
 var ErrOverBudget = errors.New("CTX_OVER_BUDGET")
@@ -218,26 +218,28 @@ type item struct {
 // source 在组装期间缓存查询。注意：读取是连接池上的多次独立查询，没有读事务，不是一致的快照（00 §4.2）。
 // P1 的组装只读消息和待发消息，可以接受；P2 加入版本截止和跨来源的数据时，要改成真正的读事务（评审 M-05）。
 type source struct {
-	ctx         context.Context
-	db          *store.DB
-	media       MediaStatusSource
-	now         time.Time
-	names       map[core.PersonKey]string
-	msgs        map[int64]store.Message
-	mediaLoaded map[int64]bool
-	mediaStates map[MediaRefKey]MediaState
+	ctx          context.Context
+	db           *store.DB
+	media        MediaStatusSource
+	now          time.Time
+	names        map[core.PersonKey]string
+	msgs         map[int64]store.Message
+	mediaLoaded  map[int64]bool
+	mediaStates  map[MediaRefKey]MediaState
+	forwardFiles map[string]store.FileRef
 }
 
 func newSource(ctx context.Context, db *store.DB, media MediaStatusSource, now time.Time) *source {
 	return &source{
-		ctx:         ctx,
-		db:          db,
-		media:       media,
-		now:         now,
-		names:       map[core.PersonKey]string{},
-		msgs:        map[int64]store.Message{},
-		mediaLoaded: map[int64]bool{},
-		mediaStates: map[MediaRefKey]MediaState{},
+		ctx:          ctx,
+		db:           db,
+		media:        media,
+		now:          now,
+		names:        map[core.PersonKey]string{},
+		msgs:         map[int64]store.Message{},
+		mediaLoaded:  map[int64]bool{},
+		mediaStates:  map[MediaRefKey]MediaState{},
+		forwardFiles: map[string]store.FileRef{},
 	}
 }
 
@@ -255,6 +257,7 @@ func (s *source) preloadMedia(seqs []int64) {
 	if len(todo) == 0 {
 		return
 	}
+	s.preloadForwardFiles(todo)
 	if states, err := s.media.BatchStatus(s.ctx, todo, s.now); err == nil {
 		for k, v := range states {
 			s.mediaStates[k] = v
