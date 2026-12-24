@@ -369,6 +369,18 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	rtcfg := router.DefaultConfig()
 	rtcfg.QuietUntil = func(at time.Time) time.Time { return wake.QuietUntil(cfg.Schedule, at) }
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
+	if cfg.Router.GroupLimit10m > 0 {
+		rtcfg.GroupLimit10m = cfg.Router.GroupLimit10m
+	}
+	if cfg.Router.GroupLimit1h > 0 {
+		rtcfg.GroupLimit1h = cfg.Router.GroupLimit1h
+	}
+	if cfg.Router.PrivateLimit10m > 0 {
+		rtcfg.PrivateLimit10m = cfg.Router.PrivateLimit10m
+	}
+	if cfg.Router.PrivateLimit1h > 0 {
+		rtcfg.PrivateLimit1h = cfg.Router.PrivateLimit1h
+	}
 	rtcfg.InputDebounce = 3 * time.Second
 	rtcfg.InputDebounceMax = 10 * time.Second
 	rtcfg.SilentFollowWindow = 60 * time.Second

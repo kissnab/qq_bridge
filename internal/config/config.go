@@ -325,7 +325,11 @@ type Config struct {
 	} `toml:"brain" json:"brain"`
 
 	Router struct {
-		IgnoredSenders []int64 `toml:"ignored_senders" json:"ignored_senders"` // 不触发唤醒的发送者，例如其他机器人（02 §3.3）
+		IgnoredSenders  []int64 `toml:"ignored_senders" json:"ignored_senders"` // 不触发唤醒的发送者，例如其他机器人（02 §3.3）
+		GroupLimit10m   int     `toml:"group_limit_10m" json:"group_limit_10m"`
+		GroupLimit1h    int     `toml:"group_limit_1h" json:"group_limit_1h"`
+		PrivateLimit10m int     `toml:"private_limit_10m" json:"private_limit_10m"`
+		PrivateLimit1h  int     `toml:"private_limit_1h" json:"private_limit_1h"`
 	} `toml:"router" json:"router"`
 
 	OneBot struct {
@@ -446,6 +450,10 @@ func Defaults() Config {
 	c.Brain.Antigravity.ModelChatLow = "gemini-4-hydrogen-low"
 	c.Brain.Antigravity.ModelDigest = "gemini-4-hydrogen-low"
 	c.Brain.Antigravity.ModelCheck = "gemini-4-hydrogen-low"
+	c.Router.GroupLimit10m = 15
+	c.Router.GroupLimit1h = 40
+	c.Router.PrivateLimit10m = 20
+	c.Router.PrivateLimit1h = 60
 	c.OneBot.URL = "ws://napcat:3001"
 	c.OneBot.ActionTimeout = dur(10 * time.Second)
 	c.OneBot.HeartbeatMisses = 3
