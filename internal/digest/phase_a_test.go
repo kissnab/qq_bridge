@@ -1063,3 +1063,29 @@ func TestProdGateBlocksDisallowProdAPI(t *testing.T) {
 		}
 	})
 }
+
+func TestExplicitDigestBoundToOwner(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Brain.Antigravity.AllowProd = boolP(true)
+	cfg.Brain.API = map[string]config.APIBrainConfig{
+		"b": {APIKeyEnv: "B_KEY", Dialect: "openai", BaseURL: "https://example.com/v1", AllowProd: boolP(true), ModelChat: "default"},
+	}
+	cfg.Brain.Roles.Chat = config.RoleTarget{Provider: "antigravity", Model: "main"}
+	cfg.Brain.Roles.Digest = config.RoleTarget{Provider: "api:b", Model: "digest-only"}
+	a := &mockDriver{name: "antigravity", caps: brain.Capabilities{}, invoke: okChatReply("你好")}
+	var model atomic.Value
+	b := &mockDriver{name: "api:b", caps: apiCaps(), invoke: func(ctx context.Context, req brain.InvokeRequest, sink brain.InvokeSink) brain.InvokeResult {
+		model.Store(req.Model)
+		return okChatReply("这是独立概要驱动生成的内容，足够长并且可以用于后续的聊天。")(ctx, req, sink)
+	}}
+	env := newPhaseAEnv(t, cfg, a, b)
+	snap := env.rt.Snapshot()
+	if wake.ResolveDigestTarget(snap, cfg, "api:b").Independent || !wake.ResolveDigestTarget(snap, cfg, "antigravity").Independent {
+		t.Fatal("wrong owner")
+	}
+	chat := core.GroupChat(90001)
+	env.enqueueAndRunOnce(chat, env.seedBacklogGroup(chat))
+	if b.CallCount() != 1 || model.Load() != "digest-only" || a.CallCount() != 1 {
+		t.Fatal(b.CallCount(), model.Load(), a.CallCount())
+	}
+}

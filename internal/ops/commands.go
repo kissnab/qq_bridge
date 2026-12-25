@@ -17,6 +17,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
 // Entry 是命令的入口（12 §2.1）。QQ 入口不能返回聊天内容；本机入口可以。
@@ -63,6 +64,8 @@ type pendingConfirm struct {
 
 // Ops 是命令注册表和两个入口。
 type Ops struct {
+	Publication func(context.Context, string, bool) wake.PublishResult
+	Discover func(context.Context, string) DiscoveryResult
 	db     *store.DB
 	chats  ChatAdmin
 	alerts *Alerter

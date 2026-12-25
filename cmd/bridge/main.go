@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -72,7 +73,7 @@ func paths(cfg config.Config) (data, run, db, sock, lock, status string) {
 }
 
 func loadConfig(path string) (config.Config, error) {
-	cfg, err := config.Load(path)
+	cfg, err := config.NewPair(path, "").ReadConfig()
 	if err != nil {
 		return cfg, err
 	}
@@ -107,14 +108,16 @@ func run(cfgPath, envPath string) error {
 	if err := config.CheckEnvironment(); err != nil {
 		return err
 	}
-	cfg, err := loadConfig(cfgPath)
+	pair := config.NewPair(cfgPath, envPath)
+	cfg, sec, id, err := pair.Load("")
 	if err != nil {
 		return err
 	}
-	sec, err := config.LoadEnv(envPath)
+	loc, err := time.LoadLocation(cfg.Identity.Timezone)
 	if err != nil {
 		return err
 	}
+	time.Local = loc
 	if !sec.OneBotToken.Present() {
 		return errors.New(".env 中缺少 ONEBOT_TOKEN")
 	}
@@ -131,7 +134,7 @@ func run(cfgPath, envPath string) error {
 	defer stop()
 	ctx, cancelRun := context.WithCancel(sigCtx)
 	defer cancelRun()
-	a, err := app.Build(ctx, cfg, sec, log)
+	a, err := app.Build(ctx, cfg, sec, log, app.WithPair(pair, id))
 	if err != nil {
 		return err
 	}
@@ -178,6 +181,9 @@ func ctl(cfgPath string, args []string) error {
 	resp, err := ops.CallCtl(sock, args, 10*time.Minute)
 	if err != nil {
 		return fmt.Errorf("无法连接运行中的 bridge（%v）。bridge 没有运行时，用 bridge doctor 检查", err)
+	}
+	if resp.Publication != nil || resp.Discovery != nil {
+		return json.NewEncoder(os.Stdout).Encode(resp)
 	}
 	fmt.Println(resp.Text)
 	return nil

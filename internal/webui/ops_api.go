@@ -6,24 +6,25 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/ops"
 )
 
 func (s *Server) isRestartNeeded() bool {
-	sockFi, err := os.Stat(s.sockPath())
-	if err != nil {
-		return false
+	resp, err := ops.CallCtl(s.sockPath(), []string{"__publication", ""}, time.Second)
+	if err != nil || resp.Publication == nil || !resp.Publication.Applied || resp.Publication.RestartNeeded {
+		return true
 	}
-	sockTime := sockFi.ModTime()
-	for _, p := range []string{s.configPath(), s.envPath()} {
-		if fi, err := os.Stat(p); err == nil {
-			if fi.ModTime().After(sockTime.Add(time.Second)) {
-				return true
-			}
-		}
+	_, _, saved, err := s.pair().Load("")
+	return err != nil || resp.Publication.SavedID != saved
+}
+
+func (s *Server) handlePublication(w http.ResponseWriter, r *http.Request) {
+	resp, err := ops.CallCtl(s.sockPath(), []string{"__publication", r.URL.Query().Get("op_id")}, 3*time.Second)
+	if err != nil || resp.Publication == nil {
+		writeError(w, http.StatusServiceUnavailable, "bridge 离线或暂未确认")
+		return
 	}
-	return false
+	writeJSON(w, 200, resp.Publication)
 }
 
 func (s *Server) sockMtimeRFC3339() string {
@@ -35,7 +36,7 @@ func (s *Server) sockMtimeRFC3339() string {
 
 func (s *Server) configuredProviders() []string {
 	providers := []string{"claude", "antigravity"}
-	if cfg, err := config.Load(s.configPath()); err == nil {
+	if cfg, err := s.pair().ReadConfig(); err == nil {
 		for _, name := range cfg.APINames() {
 			providers = append(providers, "api:"+name)
 		}
@@ -86,7 +87,7 @@ func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 
 	configValid := true
 	configErr := ""
-	if _, err := config.Load(s.configPath()); err != nil {
+	if _, err := s.pair().ReadConfig(); err != nil {
 		configValid = false
 		configErr = err.Error()
 	}
@@ -131,7 +132,7 @@ func (s *Server) handleCtl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	args[0] = strings.TrimPrefix(args[0], "/")
-	if args[0] == "" {
+	if args[0] == "" || strings.HasPrefix(args[0], "__") {
 		writeError(w, http.StatusBadRequest, "命令名不能为空")
 		return
 	}
@@ -160,13 +161,9 @@ func (s *Server) handleRestartBridge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !req.Force {
-		if _, err := config.Load(s.configPath()); err != nil {
-			writeError(w, http.StatusBadRequest, "config.toml 校验未通过，已中止重启："+err.Error())
-			return
-		}
-		sec, err := config.LoadEnv(s.envPath())
+		_, sec, _, err := s.pair().Load("")
 		if err != nil {
-			writeError(w, http.StatusBadRequest, ".env 校验未通过，已中止重启："+err.Error())
+			writeError(w, http.StatusBadRequest, "配置或凭证校验未通过，已中止重启："+err.Error())
 			return
 		}
 		if !sec.OneBotToken.Present() {

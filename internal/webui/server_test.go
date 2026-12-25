@@ -18,6 +18,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ops"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
 func setupTestWebUI(t *testing.T) (*Server, *httptest.Server, string) {
@@ -479,20 +480,42 @@ func TestModelCatalogAndFetchAPI(t *testing.T) {
 		t.Fatalf("unexpected GET /api/models: %d %s", resp.StatusCode, body)
 	}
 
-	// 2) parseAgyModelsOutput 跳过提示行并去重
-	parsed := parseAgyModelsOutput("Fetching available models...\ngemini-4-neon-low\tGemini 4 Neon (Low)\ngemini-4-neon-low\tDup\nclaude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n")
-	if len(parsed) != 2 || parsed[0].ID != "gemini-4-neon-low" || parsed[0].Label != "Gemini 4 Neon (Low)" || parsed[1].ID != "claude-sonnet-5-5-medium" {
-		t.Fatalf("unexpected parseAgyModelsOutput: %+v", parsed)
+	resp, body = doReq(t, http.MethodPost, ts.URL+"/api/models/fetch", map[string]string{"provider": "antigravity"}, auth, nil)
+	if resp.StatusCode != 503 || !strings.Contains(string(body), "bridge 离线") {
+		t.Fatal("expected offline response", string(body))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "discovery.db"))
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer db.Close()
+	defer cancel()
+	rt := wake.NewRuntimeStore(db, config.Defaults(), nil, nil, nil, nil)
+	if err := rt.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	o := &ops.Ops{Discover: ops.NewDiscovery(rt, t.TempDir())}
+	go func() { _ = o.ServeCtl(ctx, srv.sockPath(), fakeStatusSource{}) }()
+	for deadline := time.Now().Add(2*time.Second); ; {
+		if _, err := os.Stat(srv.sockPath()); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ctl unavailable")
+		}
+		time.Sleep(10*time.Millisecond)
 	}
 
 	// 3) POST /api/models/fetch (api) 调用上游 /models 并校验 Bearer
-	var gotAuth string
+	var gotAuth atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
 			http.NotFound(w, r)
 			return
 		}
-		gotAuth = r.Header.Get("Authorization")
+		gotAuth.Store(r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"data":[{"id":"model-b"},{"id":"model-a","name":"Model A"}]}`)
 	}))
@@ -502,13 +525,14 @@ func TestModelCatalogAndFetchAPI(t *testing.T) {
 		"provider": "api",
 		"base_url": upstream.URL + "/v1",
 		"proxy":    "direct",
+		"allow_lan": true,
 		"api_key":  "sk-live-test",
 	}, auth, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/models/fetch failed: %d %s", resp.StatusCode, body)
 	}
-	if gotAuth != "Bearer sk-live-test" {
-		t.Fatalf("expected Bearer sk-live-test, got %q", gotAuth)
+	if gotAuth.Load() != "Bearer sk-live-test" {
+		t.Fatalf("expected Bearer sk-live-test, got %v", gotAuth.Load())
 	}
 	var fetchRes struct {
 		OK     bool          `json:"ok"`
@@ -519,13 +543,13 @@ func TestModelCatalogAndFetchAPI(t *testing.T) {
 	}
 
 	// 4) POST /api/models/fetch (dialect=gemini-native) 使用 x-goog-api-key 并解析 models[] 列表
-	var gotGemKey string
+	var gotGemKey atomic.Value
 	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1beta/models" {
 			http.NotFound(w, r)
 			return
 		}
-		gotGemKey = r.Header.Get("x-goog-api-key")
+		gotGemKey.Store(r.Header.Get("x-goog-api-key"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-004","displayName":"Embedding","supportedGenerationMethods":["embedContent"]}]}`)
 	}))
@@ -536,10 +560,11 @@ func TestModelCatalogAndFetchAPI(t *testing.T) {
 		"dialect":  "gemini-native",
 		"base_url": gemSrv.URL + "/v1beta",
 		"proxy":    "direct",
+		"allow_lan": true,
 		"api_key":  "AIza-gem-test",
 	}, auth, nil)
-	if resp.StatusCode != http.StatusOK || gotGemKey != "AIza-gem-test" {
-		t.Fatalf("gemini-native models fetch failed: status=%d key=%q body=%s", resp.StatusCode, gotGemKey, body)
+	if resp.StatusCode != http.StatusOK || gotGemKey.Load() != "AIza-gem-test" {
+		t.Fatalf("gemini-native models fetch failed: status=%d key=%v body=%s", resp.StatusCode, gotGemKey.Load(), body)
 	}
 	var gemRes struct {
 		OK     bool          `json:"ok"`
@@ -745,5 +770,48 @@ models = ["main", "low", "probe"]
 	resp, data := doReq(t, http.MethodPut, url, map[string]string{"mode": "raw", "raw": string(raw)}, auth, nil)
 	if resp.StatusCode != 400 || !strings.Contains(string(data), "brain_runtime") {
 		t.Fatal(resp.StatusCode, string(data))
+	}
+}
+
+func TestPairedSaveAndCtlQuery(t *testing.T) {
+	srv, ts, _ := setupTestWebUI(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	auth := map[string]string{"Authorization": "Bearer " + srv.Token()}
+	var calls atomic.Int32
+	o := &ops.Ops{Publication: func(_ context.Context, id string, query bool) wake.PublishResult {
+		if !query {
+			calls.Add(1)
+		}
+		cfg, sec, saved, err := srv.pair().Load(id)
+		ok := err == nil && saved == id && cfg.Brain.API["new"].APIKeyEnv == "NEW_KEY" && sec.APIKey("NEW_KEY").Value() == "new-secret-value"
+		return wake.PublishResult{OpID: id, SavedID: saved, Gen: 17, Applied: ok, RestartNeeded: !ok}
+	}}
+	go func() { _ = o.ServeCtl(ctx, srv.sockPath(), fakeStatusSource{}) }()
+	for deadline := time.Now().Add(2*time.Second); ; {
+		if _, err := os.Stat(srv.sockPath()); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ctl unavailable")
+		}
+		time.Sleep(10*time.Millisecond)
+	}
+	raw, err := os.ReadFile(srv.configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := map[string]any{
+		"mode": "raw", "raw": string(raw)+"\n[brain.api.new]\nbase_url='https://example.com/v1'\napi_key_env='NEW_KEY'\n",
+		"updates": []secretUpdate{{Key: "NEW_KEY", Action: "set", Value: "new-secret-value"}},
+	}
+	resp, body := doReq(t, http.MethodPut, ts.URL+"/api/config", req, auth, nil)
+	var saved wake.PublishResult
+	if resp.StatusCode != 200 || json.Unmarshal(body, &saved) != nil || saved.OpID == "" || saved.Gen != 17 || saved.RestartNeeded || bytes.Contains(body, []byte("new-secret-value")) {
+		t.Fatal("paired save failed or secret exposed")
+	}
+	resp, body = doReq(t, http.MethodGet, ts.URL+"/api/publication?op_id="+saved.OpID, nil, auth, nil)
+	if resp.StatusCode != 200 || calls.Load() != 1 || !bytes.Contains(body, []byte(`"applied":true`)) {
+		t.Fatal("query failed or replayed save")
 	}
 }

@@ -83,7 +83,7 @@
 
       <!-- 待重启横幅 -->
       <div id="restart-banner" class="banner banner-warn hidden">
-        <span>检测到 <code>config.toml</code> 或 <code>.env</code> 已更新，重启 <code>bridge</code> 后生效（身份与关系文档无需重启）。</span>
+        <span>存在待重启冷字段或尚未确认的热发布。请先检查保存结果与 bridge 状态。</span>
         <button class="btn btn-warning btn-sm" id="btn-banner-restart">立即优雅重启</button>
       </div>
 
@@ -190,7 +190,7 @@
             <div class="card-header">
               <div>
                 <h3>启动配置 · 旧版大脑默认值</h3>
-                <p class="muted small">修改启动配置并保存到 config.toml；新增或改动 API 端点后需重启 bridge。</p>
+                <p class="muted small">保存后自动发布大脑配置，槽位与其他启动配置需重启。</p>
               </div>
               <div class="btn-row">
                 <button class="btn btn-outline btn-sm" id="btn-brain-validate">校验配置</button>
@@ -227,7 +227,7 @@
               <h3>角色路由</h3>
               <label class="switch-inline"><input type="checkbox" id="use-roles" />启用显式角色</label>
             </div>
-            <p class="muted">启用后主聊必填，其他角色留空继承整对目标。保存后重启生效。当前阶段只投影主聊及同厂低档、自检与概要，独立巡群和其他跨厂执行尚未启用。</p>
+            <p class="muted">主聊必填，其他角色留空继承整对目标。主聊、同厂低档、自检和同步概要支持热发布。独立巡群及其他跨厂执行尚未启用。</p>
             <details id="migration">
               <summary>预览从旧配置迁移</summary>
               <div class="route-table"><table><thead><tr><th>角色</th><th>磁盘</th><th>运行</th><th>建议结果</th></tr></thead><tbody id="migration-rows"></tbody></table></div>

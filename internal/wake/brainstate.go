@@ -35,7 +35,7 @@ type BrainStates struct {
 	// probeMu 保护按 provider 维度的独立概要内存探测表（R2-a）。
 	// 统一锁序：SQLite 单写事务 db.Write -> probeMu，严禁在持 probeMu 时开启 db.Write。
 	probeMu       sync.Mutex
-	digestProbing map[string]bool
+	digestProbing map[string]string
 }
 
 // IsDigestProbing 返回指定驱动当前是否有在途的独立概要探测（供主聊天 gate 在 db.Write 内查询）。
@@ -46,7 +46,7 @@ func (b *BrainStates) IsDigestProbing(provider string) bool {
 	prov := normalizeProvider(provider)
 	b.probeMu.Lock()
 	defer b.probeMu.Unlock()
-	return b.digestProbing[prov]
+	return b.digestProbing[prov] != ""
 }
 
 // DigestGateLease 表示独立概要准入通过后记录的版本与代际快照（不落盘占用 probe_att）。
@@ -54,8 +54,9 @@ type DigestGateLease struct {
 	Provider        string
 	StartVer        int64
 	StartRuntimeGen int64
+	ProviderRev int64
 	IsProbe         bool
-	held            bool
+	holder          string
 }
 
 // DigestGateOutcome 表示独立概要结束时的分类结果，供 FinishDigestGate 执行 CAS 写回与探测位释放。
@@ -68,7 +69,7 @@ type DigestGateOutcome struct {
 }
 
 // AcquireDigestGate 在 SQLite 单写事务内原子校验独立概要目标驱动的健康状态，并对到期 limited 驱动设置进程内防重探测位（R2-a）。
-func (b *BrainStates) AcquireDigestGate(ctx context.Context, provider string) (DigestGateLease, bool) {
+func (b *BrainStates) AcquireDigestGate(ctx context.Context, provider string, binding ...int64) (DigestGateLease, bool) {
 	prov := normalizeProvider(provider)
 	var (
 		lease   DigestGateLease
@@ -83,8 +84,11 @@ func (b *BrainStates) AcquireDigestGate(ctx context.Context, provider string) (D
 				return serr
 			}
 		}
-		// 期间目标已被切为活动驱动：放弃独立概要路径，避免与主聊天抢占
-		if curSnap.Provider == prov {
+		if len(binding) >= 2 && binding[0] > 0 {
+			if curSnap.Gen != binding[0] || curSnap.Revision(prov) != binding[1] {
+				return nil
+			}
+		} else if curSnap.Provider == prov {
 			return nil
 		}
 		ps, err := b.getProvider(ctx, tx, prov)
@@ -97,23 +101,23 @@ func (b *BrainStates) AcquireDigestGate(ctx context.Context, provider string) (D
 			lease = DigestGateLease{
 				Provider:        prov,
 				StartVer:        ps.Ver,
-				StartRuntimeGen: curSnap.Gen,
+				StartRuntimeGen: curSnap.Gen, ProviderRev: curSnap.Revision(prov),
 				IsProbe:         false,
 			}
 			allowed = true
 		case ps.State == BrainLimited && ps.ProbeAtt == "" && ps.CheckAtt == "" && (ps.RetryAt.IsZero() || !now.Before(ps.RetryAt)):
 			b.probeMu.Lock()
-			if !b.digestProbing[prov] {
+			if b.digestProbing[prov] == "" {
 				if b.digestProbing == nil {
-					b.digestProbing = map[string]bool{}
+					b.digestProbing = map[string]string{}
 				}
-				b.digestProbing[prov] = true
+				b.digestProbing[prov] = core.NewID("probe")
 				lease = DigestGateLease{
 					Provider:        prov,
 					StartVer:        ps.Ver,
-					StartRuntimeGen: curSnap.Gen,
+					StartRuntimeGen: curSnap.Gen, ProviderRev: curSnap.Revision(prov),
 					IsProbe:         true,
-					held:            true,
+					holder:          b.digestProbing[prov],
 				}
 				allowed = true
 			}
@@ -131,9 +135,11 @@ func (b *BrainStates) AcquireDigestGate(ctx context.Context, provider string) (D
 // 并在数据库事务提交之后无条件释放进程内探测位（R2-a / R2-b）。
 func (b *BrainStates) FinishDigestGate(ctx context.Context, lease DigestGateLease, out DigestGateOutcome) {
 	defer func() {
-		if lease.held {
+		if lease.holder != "" {
 			b.probeMu.Lock()
-			delete(b.digestProbing, lease.Provider)
+			if b.digestProbing[lease.Provider] == lease.holder {
+				delete(b.digestProbing, lease.Provider)
+			}
 			b.probeMu.Unlock()
 		}
 	}()
@@ -143,12 +149,20 @@ func (b *BrainStates) FinishDigestGate(ctx context.Context, lease DigestGateLeas
 	prov := normalizeProvider(lease.Provider)
 	wctx := context.WithoutCancel(ctx)
 	_ = b.db.Write(wctx, func(tx *store.Tx) error {
+		if lease.IsProbe {
+			b.probeMu.Lock()
+			current := lease.holder != "" && lease.holder == b.digestProbing[prov]
+			b.probeMu.Unlock()
+			if !current {
+				return nil
+			}
+		}
 		if b.rt != nil {
 			curSnap, err := b.rt.SnapshotTx(wctx, tx)
 			if err != nil {
 				return err
 			}
-			if curSnap.Provider == prov && curSnap.Gen != lease.StartRuntimeGen {
+			if curSnap.Gen != lease.StartRuntimeGen || curSnap.Revision(prov) != lease.ProviderRev {
 				return nil // 已被切为活动驱动且代际变化，放弃旧独立概要写回
 			}
 		}
@@ -353,6 +367,10 @@ func (b *BrainStates) Get(ctx context.Context) (store.BrainState, error) {
 }
 
 // GetProvider 读取指定驱动的私有状态。
+func (b *BrainStates) Effective(ctx context.Context, provider string) (store.BrainState, error) {
+	return b.effectiveIn(ctx, b.db, provider)
+}
+
 func (b *BrainStates) GetProvider(ctx context.Context, provider string) (store.BrainProviderState, error) {
 	return b.getProvider(ctx, b.db, provider)
 }
@@ -524,9 +542,8 @@ func (b *BrainStates) runRecoveryTick(ctx context.Context, checks RecoveryChecks
 	if checks.ExtraProviders != nil {
 		candidates = append(candidates, checks.ExtraProviders()...)
 	} else if b.rt != nil {
-		if dp := b.rt.Config().Brain.DigestProvider; dp != "" {
-			candidates = append(candidates, normalizeProvider(dp))
-		}
+		snap := b.rt.Snapshot()
+		candidates = append(candidates, ResolveDigestTarget(snap, snap.Config()).Provider, snap.ResolvedRoles["healthcheck"].Provider)
 	}
 	for _, p := range uniqueStrings(candidates...) {
 		if ps, err := b.getProvider(ctx, b.db, p); err == nil && ps.State == BrainProxyDown {
@@ -568,6 +585,8 @@ func (b *BrainStates) checkProviderOnce(ctx context.Context, cur store.BrainProv
 		err = checks.ProxyFor(ctx, cur.Provider)
 	case checks.Proxy != nil:
 		err = checks.Proxy(ctx)
+	default:
+		return
 	}
 	if err != nil {
 		return

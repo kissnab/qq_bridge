@@ -193,3 +193,17 @@ func TestDigestAllowSoftOutCapAndTimeout(t *testing.T) {
 		t.Fatalf("expected ~60s deadline, got %v", rem)
 	}
 }
+
+func TestDisabledScopedToConnection(t *testing.T) {
+	s, runner, _, _ := setup(t, brain.Result{ErrorClass: brain.ErrConfig})
+	input := in
+	input.Binding.Identity = "endpoint-a/1"
+	for range 2 {
+		_, _ = s.Digest(context.Background(), input)
+	}
+	runner.res = brain.Result{OK: true, Text: "恢复"}
+	input.Binding.Identity = "endpoint-b/2"
+	if _, err := s.Digest(context.Background(), input); err != nil || len(runner.specs) != 2 {
+		t.Fatal(err, len(runner.specs))
+	}
+}

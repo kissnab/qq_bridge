@@ -612,6 +612,16 @@ function setupModelComboboxes() {
   });
 }
 
+function publicationToast(res) {
+  if (!res.brain_reloaded) {
+    toast(`已保存，${res.brain_reload_msg || '热发布尚未确认'}（${res.op_id}）`, 'warn', 7000);
+  } else if (res.restart_needed) {
+    toast(`大脑热生效（gen=${res.gen}），待重启冷字段 ${res.cold_fields.join('、')}`, 'warn', 6500);
+  } else {
+    toast(`已免重启热生效（gen=${res.gen}），QQ 未断开`, 'ok', 5000);
+  }
+}
+
 async function fetchAgyModels() {
   const btn = $('btn-fetch-agy-models');
   btn.disabled = true;
@@ -619,7 +629,7 @@ async function fetchAgyModels() {
   try {
     const res = await api('/api/models/fetch', {
       method: 'POST',
-      body: { provider: 'antigravity', bin: $('cfg-agy-bin').value.trim() },
+      body: { provider: 'antigravity' },
     });
     if (res.models && res.models.length > 0) {
       state.models.antigravity = res.models;
@@ -635,16 +645,6 @@ async function fetchAgyModels() {
 
 async function fetchApiModels() {
   const btn = $('btn-fetch-api-models');
-  let extraHeaders = {};
-  const ehRaw = $('api-extra-headers').value.trim();
-  if (ehRaw) {
-    try {
-      extraHeaders = JSON.parse(ehRaw);
-    } catch {
-      toast('extra_headers JSON 格式不正确', 'err');
-      return;
-    }
-  }
   btn.disabled = true;
   btn.textContent = '拉取中...';
   try {
@@ -655,9 +655,9 @@ async function fetchApiModels() {
         dialect: $('api-dialect').value,
         base_url: $('api-base-url').value.trim(),
         proxy: getApiProxyValue(),
-        api_key_env: $('api-key-env').value.trim(),
+        connection: 'api:' + $('api-name').value.trim(),
+        allow_lan: $('api-dialect').value === 'custom' && getApiProxyValue() === 'direct',
         api_key: $('api-inline-secret').value.trim(),
-        extra_headers: extraHeaders,
       },
     });
     if (res.models && res.models.length > 0) {
@@ -738,9 +738,9 @@ function renderPools() {
           models = (await api('/api/models')).catalog.claude;
         } else {
           const body = p === 'antigravity'
-            ? { provider: p, bin: $('cfg-agy-bin').value.trim() }
+            ? { provider: p }
             : { provider: 'api', dialect: owner.dialect, base_url: owner.base_url,
-                api_key_env: owner.api_key_env, proxy: owner.proxy, extra_headers: owner.extra_headers };
+                connection: p, proxy: owner.proxy };
           models = (await api('/api/models/fetch', { method: 'POST', body })).models;
         }
         if (!models?.length) throw new Error('未发现可用模型');
@@ -1423,15 +1423,8 @@ async function validateOrSaveConfig(save, forceMode = null) {
     state.rawToml = res.raw;
     await loadConfig();
     updateBanners(res.restart_needed, true, '');
-    if (state.activeTab === 'autonomy') {
-      toast('config.toml 已保存，点击右上角「重启 bridge」后生效', 'ok', 5000);
-      refreshStatus(false);
-    } else if (res.brain_reloaded) {
-      toast('config.toml 已保存，并已自动热重载大脑模型配置 ✓', 'ok', 4500);
-      refreshStatus(false);
-    } else {
-      toast('config.toml 已保存，重启 bridge 后生效', 'ok');
-    }
+    publicationToast(res);
+    refreshStatus(false);
     return true;
   } catch (e) {
     toast(e.message, 'err', 6000);
@@ -1675,31 +1668,23 @@ async function saveApiModal() {
   if (!nextCfg.brain.api) nextCfg.brain.api = {};
   nextCfg.brain.api[name] = endpoint;
 
-  // 若用户在弹窗里填了 API Key，先写入 .env
+  // 若用户在弹窗里填了 API Key，与配置成对提交
   const inlineSecret = $('api-inline-secret').value.trim();
   if (inlineSecret) {
     if (!endpoint.api_key_env) {
       toast('填写密钥值前，请先填写 api_key_env 变量名', 'err');
       return;
     }
-    try {
-      await api('/api/secrets', {
-        method: 'PUT',
-        body: { updates: [{ key: endpoint.api_key_env, action: 'set', value: inlineSecret }] },
-      });
-    } catch (e) {
-      toast(`保存密钥失败：${e.message}`, 'err');
-      return;
-    }
   }
 
   try {
-    const res = await api('/api/config', { method: 'PUT', body: { mode: 'structured', config: nextCfg } });
+    const updates = inlineSecret ? [{key: endpoint.api_key_env, action: 'set', value: inlineSecret}] : [];
+    const res = await api('/api/config', { method: 'PUT', body: { mode: 'structured', config: nextCfg, updates } });
     state.config = res.config;
     state.rawToml = res.raw;
     closeApiModal();
     await loadConfig();
-    toast(`已保存 API 端点 api:${name}，重启 bridge 后生效`, 'ok');
+    publicationToast(res);
   } catch (e) {
     toast(e.message, 'err', 6000);
   }
@@ -1724,7 +1709,7 @@ async function deleteApiEndpoint(name) {
     state.rawToml = res.raw;
     await loadConfig();
     updateBanners(res.restart_needed, true, '');
-    toast(`已删除 api:${name}`, 'ok');
+    publicationToast(res);
   } catch (e) {
     toast(e.message, 'err');
   }
@@ -1784,7 +1769,7 @@ function renderSecrets() {
       if (!confirm(`确认从 .env 中移除 ${key} 吗？`)) return;
       try {
         const res = await api('/api/secrets', { method: 'PUT', body: { updates: [{ key, action: 'delete' }] } });
-        toast(`已移除 ${key}`, 'ok');
+        publicationToast(res);
         updateBanners(res.restart_needed);
         loadSecrets();
       } catch (e) {
@@ -1814,7 +1799,7 @@ async function saveChangedSecrets() {
   }
   try {
     const res = await api('/api/secrets', { method: 'PUT', body: { updates } });
-    toast(`已更新 ${updates.length} 项凭证（0600 权限），重启 bridge 后生效`, 'ok');
+    publicationToast(res);
     updateBanners(res.restart_needed);
     loadSecrets();
   } catch (e) {
@@ -1833,7 +1818,7 @@ async function addCustomSecret() {
     const res = await api('/api/secrets', { method: 'PUT', body: { updates: [{ key, action: 'set', value }] } });
     $('new-secret-key').value = '';
     $('new-secret-val').value = '';
-    toast(`已写入 ${key}`, 'ok');
+    publicationToast(res);
     updateBanners(res.restart_needed);
     loadSecrets();
   } catch (e) {

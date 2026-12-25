@@ -154,13 +154,15 @@ func New(d Deps) *Orchestrator {
 			_ = rt.Init(context.Background())
 		}
 	}
-	return &Orchestrator{
+	o := &Orchestrator{
 		d:      d,
 		rt:     rt,
 		brain:  &BrainStates{db: d.DB, clock: d.Clock, rt: rt, ledger: d.Ledger},
 		kick:   make(chan struct{}, 1),
 		active: map[core.ChatKey]bool{},
 	}
+	rt.probing = o.brain.IsDigestProbing
+	return o
 }
 
 // BrainStates 返回大脑状态的读写入口。
@@ -520,10 +522,14 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 			return err
 		}
 		cur.State, cur.RangeFromSeq, cur.RangeToSeq, cur.StartedAt = StateRunning, ps, to, now
+		snap.release = snap.retain(snap.Provider, ResolveDigestTarget(snap, snap.Config()).Provider)
 		run, firstSnap, started = cur, snap, true
 		return o.decide(ctx, tx, "wake", cur.ID, "running", "WAKE_STARTED", map[string]any{"from": ps, "to": to, "provider": snap.Provider, "gen": snap.Gen})
 	})
 	if err != nil {
+		if firstSnap.release != nil {
+			firstSnap.release()
+		}
 		o.d.Log.Error("开始唤醒失败", "wake", w.ID, "err", err)
 		return false
 	}
@@ -548,7 +554,8 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	if err != nil {
 		return snap, "WAKE_BRAIN_DOWN"
 	}
-	if !o.rt.AllowProd(snap.Provider) {
+	prof, exists := snap.Config().BrainProfileFor(snap.Provider)
+	if o.rt.allowProdCheck && (!exists || !prof.AllowProd) || o.rt.reg != nil && snap.Driver(snap.Provider) == nil {
 		return snap, "WAKE_BRAIN_DOWN"
 	}
 	if w.Kind != KindFreeTime.Name && !o.d.Identity.IsMaintainerChat(w.Chat) {
@@ -587,7 +594,7 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 		return snap, "WAKE_BRAIN_DOWN"
 	}
 	// 探测租约只豁免 rejected 和全停，仍遵守低档刹车（03 §4.3）。
-	if o.d.Ledger != nil && o.rt.Capabilities(snap.Provider).SupportsRateLimitWindow {
+	if o.d.Ledger != nil && snap.Capabilities(snap.Provider).SupportsRateLimitWindow {
 		if pro, err := o.d.Ledger.ProIn(ctx, tx, snap.Provider); err == nil {
 			if probe {
 				pro.Rejected = false

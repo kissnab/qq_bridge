@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -518,8 +519,16 @@ func Defaults() Config {
 
 // Load 读取 config.toml，并在初始值之上覆盖。
 func Load(path string) (Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Defaults(), fmt.Errorf("读取配置 %s：%w", path, err)
+	}
+	return decodeConfig(path, raw)
+}
+
+func decodeConfig(path string, raw []byte) (Config, error) {
 	c := Defaults()
-	md, err := toml.DecodeFile(path, &c)
+	md, err := toml.Decode(string(raw), &c)
 	if err != nil {
 		return c, fmt.Errorf("读取配置 %s：%w", path, err)
 	}
@@ -895,6 +904,11 @@ func LoadEnv(path string) (Secrets, error) {
 		return s, err
 	}
 	defer f.Close()
+	return parseEnv(f)
+}
+
+func parseEnv(f io.Reader) (Secrets, error) {
+	var s Secrets
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())

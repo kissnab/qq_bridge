@@ -34,6 +34,7 @@ type LegacyRuntimeOverride struct {
 }
 
 type ResolvedRole struct {
+	ProviderRev int64 `json:"provider_rev,omitempty"`
 	Role          string   `json:"role"`
 	Provider      string   `json:"provider"`
 	Model         string   `json:"model"`

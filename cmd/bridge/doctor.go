@@ -58,8 +58,8 @@ func doctor(cfgPath, envPath string) int {
 	}()
 
 	add("环境中没有 ANTHROPIC_API_KEY", config.CheckEnvironment(), false)
-	cfg, err := loadConfig(cfgPath)
-	add("配置文件", err, false)
+	cfg, sec, _, err := config.NewPair(cfgPath, envPath).Load("")
+	add("配置与凭证文件", err, false)
 	if err != nil {
 		return 1
 	}
@@ -69,13 +69,15 @@ func doctor(cfgPath, envPath string) int {
 		onlineStatus = resp.Status
 	}
 
-	sec, err := config.LoadEnv(envPath)
 	if err == nil && !sec.OneBotToken.Present() {
 		err = errors.New("缺少 ONEBOT_TOKEN")
 	}
 	add("凭证文件（只检查有没有，不显示值）", err, false)
 	if err == nil {
 		activeProv := cfg.Brain.Provider
+		if cfg.Brain.Roles.IsExplicit() {
+			activeProv = cfg.Brain.Roles.Chat.Provider
+		}
 		if onlineStatus != nil && onlineStatus.Brain.Provider != "" {
 			activeProv = onlineStatus.Brain.Provider
 		}
@@ -285,6 +287,9 @@ func resolveDoctorDigestTarget(cfg config.Config, online *ops.Status, dbPath str
 			Model:       online.Brain.DigestModel,
 			Independent: online.Brain.DigestIndependent,
 		}
+	}
+	if cfg.Brain.Roles.IsExplicit() {
+		return wake.ResolveDigestTarget(wake.RuntimeSnapshot{}, cfg)
 	}
 	if dbPath != "" {
 		if _, err := os.Stat(dbPath); err == nil {

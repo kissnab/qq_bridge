@@ -105,7 +105,13 @@ type App struct {
 // Option 调整组装（测试用）。
 type Option func(*options)
 
+func WithPair(pair config.Pair, id string) Option {
+	return func(o *options) { o.pair, o.id = pair, id }
+}
+
 type options struct {
+	pair config.Pair
+	id string
 	claudeEnv     []string
 	clock         core.Clock
 	proxyCheck    func(context.Context) error
@@ -255,7 +261,6 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		return nil, err
 	}
 	toolTimeout := a.Gateway.MaxTimeout()
-	claudeDrv := claude.New(cdrvCfg)
 	agyProf, _ := cfg.BrainProfileFor("antigravity")
 	agyHome := filepath.Join(cfg.Paths.Data, "agy", "auth_home")
 	if err := os.MkdirAll(agyHome, 0o700); err != nil {
@@ -279,11 +284,22 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 			agyCfg.ProxyCheck = func(context.Context) error { return nil }
 		}
 	}
-	agyDrv := antigravity.New(agyCfg)
-	drivers := []brain.Driver{claudeDrv, agyDrv}
-	for _, name := range cfg.APINames() {
+	factory := func(cfg config.Config, sec config.Secrets, provider string) brain.Driver {
+		prof, _ := cfg.BrainProfileFor(provider)
+		switch provider {
+		case "claude":
+			c := cdrvCfg
+			c.ClaudeBin, c.OAuthToken = prof.Bin, sec.ClaudeToken.Value()
+			return claude.New(c)
+		case "antigravity":
+			c := agyCfg
+			c.Bin, c.APIKey = prof.Bin, sec.GeminiAPIKey.Value()
+			c.ProbeURL, c.AuthMode = cfg.Brain.Antigravity.ProbeURL, cfg.Brain.Antigravity.AuthMode
+			return antigravity.New(c)
+		}
+		name := provider[len("api:"):]
 		ac := cfg.Brain.API[name]
-		drivers = append(drivers, openai.New(openai.Config{
+		return openai.New(openai.Config{
 			Name:                   "api:" + name,
 			Dialect:                ac.Dialect,
 			BaseURL:                ac.BaseURL,
@@ -305,11 +321,22 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 			},
 			Gemini: ac.Gemini,
 			Log:    log,
-		}))
+		})
+	}
+	drivers := []brain.Driver{factory(cfg, sec, "claude"), factory(cfg, sec, "antigravity")}
+	for _, name := range cfg.APINames() {
+		drivers = append(drivers, factory(cfg, sec, "api:"+name))
 	}
 	a.Reg = brain.NewRegistry(drivers...)
 	a.Engine = brain.NewEngine(brain.EngineConfig{AttemptRoot: attemptRoot, GatewayURL: gwURL, ToolTimeout: toolTimeout, Log: log}, a.Reg)
 	a.Runtime = wake.NewRuntimeStore(db, cfg, a.Reg, a.Ledger, nil, log)
+	var buildDriver wake.DriverFactory
+	if op.pair.Dir != "" {
+		buildDriver = factory
+	}
+	a.Runtime.ConfigurePublication(op.pair, sec, op.id, buildDriver)
+	a.Ops.Publication = a.Runtime.Apply
+	a.Ops.Discover = ops.NewDiscovery(a.Runtime, agyHome)
 	if err := a.Runtime.Init(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -365,6 +392,9 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 			a.Alerter.Resolve(context.Background(), "brain_prod_disabled")
 		}
 		a.Wake.Poke()
+		if err := a.Status.Write(context.Background()); err != nil {
+			log.Warn("刷新状态文件失败", "err", err)
+		}
 	}, a.Digest.ClearDisabled)
 	rtcfg := router.DefaultConfig()
 	rtcfg.QuietUntil = func(at time.Time) time.Time { return wake.QuietUntil(cfg.Schedule, at) }
@@ -420,48 +450,62 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Status.SetRuntime(func(ctx context.Context) (wake.RuntimeSnapshot, string) {
 		snap := a.Runtime.Snapshot()
 		st := ""
-		if bs, err := a.Wake.BrainStates().Get(ctx); err == nil {
+		if bs, err := a.Wake.BrainStates().Effective(ctx, snap.Provider); err == nil {
 			st = bs.State
+		}
+		if snap.Driver(snap.Provider) == nil {
+			st = wake.BrainConfigError
 		}
 		return snap, st
 	})
 	a.Status.SetDigest(func(context.Context) (string, string, bool) {
-		dt := wake.ResolveDigestTarget(a.Runtime.Snapshot(), cfg)
+		dt := wake.ResolveDigestTarget(a.Runtime.Snapshot(), a.Runtime.Config())
 		return dt.Provider, dt.Model, dt.Independent
 	})
 	a.Ops.RegisterRelations(a.Relations.CheckAll)
 	// 11：回放评估。回放空间是单独的数据库；用量只在“回放”额度范围内；闸门只读正式空间的状态
 	a.Replay = replay.New(db, a.Client, cfg.Paths.Data, replay.DefaultConfig(), nil, log)
 	a.Ingest.SetSamples(a.Replay)
-	initDT := wake.ResolveDigestTarget(initSnap, cfg)
 	a.Replay.SetRuntime(replay.Runtime{
 		Identity:       id,
 		IdentityPath:   cfg.Paths.Identity,
 		Ledger:         a.Ledger,
 		Reg:            a.Reg,
 		ActiveProvider: func() string { return a.Runtime.Snapshot().Provider },
-		DigestProvider:   initDT.Provider,
-		DigestModel:      initDT.Model,
-		SupportsVision:   func(provider, model string) bool { return wake.SupportsVision(cfg, provider, model) },
+		DigestTarget: func() (string, string) {
+			s := a.Runtime.Snapshot()
+			t := wake.ResolveDigestTarget(s, s.Config())
+			return t.Provider, t.Model
+		},
 		MediaMaxEdge:     mcfg.MaxEdge,
 		MediaJPEGQuality: mcfg.JPEGQuality,
 		Ctx:              ccfg,
-		Runner: func(configDir, attemptRoot, workDir, gatewayURL string, toolTimeout time.Duration) replay.Brain {
-			for _, d := range []string{configDir, attemptRoot, workDir} {
-				_ = os.MkdirAll(d, 0o700)
+		Bind: func() replay.Binding {
+			snap := a.Runtime.Snapshot()
+			live, secrets := snap.Config(), snap.Credentials()
+			return replay.Binding{
+				WindowFence: snap.WindowFence,
+				SupportsVision: func(provider, model string) bool { return wake.SupportsVision(live, provider, model) },
+				Runner: func(configDir, attemptRoot, workDir, gatewayURL string, toolTimeout time.Duration) replay.Brain {
+					for _, d := range []string{configDir, attemptRoot, workDir} {
+						_ = os.MkdirAll(d, 0o700)
+					}
+					c := cdrvCfg
+					prof, _ := live.BrainProfileFor("claude")
+					c.ClaudeBin, c.OAuthToken = prof.Bin, secrets.ClaudeToken.Value()
+					c.ConfigDir, c.WorkDir = configDir, workDir
+					ac := agyCfg
+					ac.DisablePool = true
+					ac.Bin, ac.APIKey = live.Brain.Antigravity.Bin, secrets.GeminiAPIKey.Value()
+					ac.ProbeURL, ac.AuthMode = live.Brain.Antigravity.ProbeURL, live.Brain.Antigravity.AuthMode
+					var drvs []brain.Driver
+					drvs = append(drvs, claude.New(c), antigravity.New(ac))
+					for _, name := range live.APINames() {
+						drvs = append(drvs, factory(live, secrets, "api:"+name))
+					}
+					return brain.NewEngine(brain.EngineConfig{AttemptRoot: attemptRoot, GatewayURL: gatewayURL, ToolTimeout: toolTimeout, Log: log}, brain.NewRegistry(drvs...))
+				},
 			}
-			c := cdrvCfg
-			c.ConfigDir, c.WorkDir = configDir, workDir
-			ac := agyCfg
-			ac.DisablePool = true
-			var drvs []brain.Driver
-			drvs = append(drvs, claude.New(c), antigravity.New(ac))
-			for _, d := range a.Reg.List() {
-				if d.Name() != "claude" && d.Name() != "antigravity" {
-					drvs = append(drvs, d)
-				}
-			}
-			return brain.NewEngine(brain.EngineConfig{AttemptRoot: attemptRoot, GatewayURL: gatewayURL, ToolTimeout: toolTimeout, Log: log}, brain.NewRegistry(drvs...))
 		},
 		Gate:          func(ctx context.Context) string { return replayGate(ctx, a) },
 		CandidateGate: func(ctx context.Context, prov string) string { return replayCandidateGate(ctx, a, prov) },
@@ -655,17 +699,17 @@ func (a *App) recoveryChecks() wake.RecoveryChecks {
 		Gateway:        a.Gateway.SelfCheck,
 		ActiveProvider: func() string { return a.Runtime.Snapshot().Provider },
 		ExtraProviders: func() []string {
-			dt := wake.ResolveDigestTarget(a.Runtime.Snapshot(), a.Cfg)
-			if dt.Independent {
-				return []string{dt.Provider}
-			}
-			return nil
+			snap := a.Runtime.Snapshot()
+			dt := wake.ResolveDigestTarget(snap, snap.Config())
+			return append([]string{dt.Provider, snap.ResolvedRoles["healthcheck"].Provider}, a.Runtime.ListDrivers()...)
 		},
 		ProxyFor: func(ctx context.Context, p string) error {
-			if d, ok := a.Reg.Get(p); ok {
+			snap, release := a.Runtime.Acquire(p)
+			defer release()
+			if d := snap.Driver(p); d != nil {
 				return d.CheckHealth(ctx)
 			}
-			return nil
+			return errors.New("驱动未注册")
 		},
 	}
 }

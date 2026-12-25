@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/usage"
@@ -18,14 +19,16 @@ func (c nightClock) Now() time.Time { return c.at }
 
 func autonomyFixture(t *testing.T) *fx {
 	f := setup(t)
-	a := &f.o.rt.cfg.Autonomy
-	a.Enabled, a.AttentionEnabled, a.PlansEnabled, a.FreeTimeEnabled = true, true, true, true
+	for _, cfg := range []*config.Config{&f.o.rt.cfg, &f.o.rt.snap.set.cfg} {
+		a := &cfg.Autonomy
+		a.Enabled, a.AttentionEnabled, a.PlansEnabled, a.FreeTimeEnabled = true, true, true, true
+	}
 	return f
 }
 
 func TestQuietGate(t *testing.T) {
 	f := autonomyFixture(t)
-	s := &f.o.rt.cfg.Schedule
+	s := &f.o.rt.snap.set.cfg.Schedule
 	s.Enabled = true
 	now := time.Date(2026, 12, 20, 1, 0, 0, 0, shanghai)
 	f.o.d.Clock = nightClock{now}
@@ -176,8 +179,10 @@ func TestProBrakeQueue(t *testing.T) {
 
 func TestCheckReadsButCannotSpeak(t *testing.T) {
 	f := setup(t, ok("不应外发"))
-	f.o.rt.cfg.Autonomy.Enabled = true
-	f.o.rt.cfg.Autonomy.AttentionEnabled = true
+	for _, cfg := range []*config.Config{&f.o.rt.cfg, &f.o.rt.snap.set.cfg} {
+		cfg.Autonomy.Enabled = true
+		cfg.Autonomy.AttentionEnabled = true
+	}
 	f.chat = core.GroupChat(30001)
 	if err := f.db.Write(f.ctx, func(tx *store.Tx) error {
 		if _, err := tx.EnsureChat(f.ctx, f.chat, core.ChatGroup, "", time.Now()); err != nil {
@@ -230,6 +235,9 @@ func TestFixGateChecksWindowByKind(t *testing.T) {
 			t.Fatal(tc, err)
 		}
 		f.o.rt.reg = brain.NewRegistry(&stubDriver{name: "claude"})
+		if err := f.o.rt.Init(f.ctx); err != nil {
+			t.Fatal(err)
+		}
 		if err := f.o.fixGateFor(f.ctx, "claude", "att_fix", tc.kind); err != nil {
 			t.Fatal("driver without a rate limit window", err)
 		}

@@ -16,6 +16,10 @@ import (
 
 // RuntimeSnapshot 是某次准入/尝试锁定的大脑驱动与模型快照。
 type RuntimeSnapshot struct {
+	Publication *PublishResult `json:"publication,omitempty"`
+	set *driverSet
+	release func()
+	ProviderRev int64
 	ResolvedRoles config.ResolvedRoles `json:"resolved_roles,omitempty"`
 	Provider     string
 	Gen          int64
@@ -35,6 +39,14 @@ type ModelOverrides struct {
 
 // RuntimeStore 管理持久化的大脑运行时状态（brain_runtime），支持安全热切换。
 type RuntimeStore struct {
+	publishMu sync.Mutex
+	pending *RuntimeSnapshot
+	pair config.Pair
+	bootSecrets config.Secrets
+	factory DriverFactory
+	results map[string]PublishResult
+	last PublishResult
+	probing func(string) bool
 	db     *store.DB
 	cfg    config.Config
 	reg    *brain.Registry
@@ -63,7 +75,7 @@ func NewRuntimeStore(db *store.DB, cfg config.Config, reg *brain.Registry, ledge
 		prof, _ = cfg.BrainProfileFor("claude")
 	}
 	return &RuntimeStore{
-		db:     db,
+		db: db, results: make(map[string]PublishResult),
 		cfg:    cfg,
 		reg:    reg,
 		ledger: ledger,
@@ -125,22 +137,16 @@ func chatProjection(roles config.ResolvedRoles) RuntimeSnapshot {
 
 // 每次分配独立视图，调用方修改 map 或警告切片不会影响调度快照。
 func (r *RuntimeStore) withRoles(s RuntimeSnapshot) RuntimeSnapshot {
-	cfg := r.cfg
+	cfg := s.Config()
 	if cfg.Brain.Roles.IsExplicit() {
 		cfg.Brain.Roles.Chat = config.RoleTarget{Provider: s.Provider, Model: s.ModelChat}
 	}
 	row := s.LegacyOverride()
 	s.ResolvedRoles, _ = cfg.ResolveRoles(&row)
-	if cfg.Brain.Roles.IsExplicit() {
-		actual := ResolveDigestTarget(s, cfg)
-		v := s.ResolvedRoles["digest"]
-		if actual.Provider != v.Provider || actual.Model != v.Model {
-			v.Warnings = append(v.Warnings, fmt.Sprintf("P1a 概要执行仍使用 %s/%s", actual.Provider, actual.Model))
-			if actual.Provider == "antigravity" {
-				v.Warnings = append(v.Warnings, "当前执行驱动不支持硬输出上限，不能运行同步概要")
-			}
-			s.ResolvedRoles["digest"] = v
-		}
+	s.ProviderRev = s.Revision(s.Provider)
+	for name, role := range s.ResolvedRoles {
+		role.ProviderRev = s.Revision(role.Provider)
+		s.ResolvedRoles[name] = role
 	}
 	return s
 }
@@ -201,8 +207,22 @@ func (r *RuntimeStore) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	v := &driverSet{cfg: r.cfg, sec: r.bootSecrets, drivers: map[string]*connection{}, revisions: map[string]int64{}, order: r.reg.Names()}
+	for _, d := range r.reg.List() {
+		fp, err := fingerprint(r.cfg, r.bootSecrets, d.Name())
+		if err != nil {
+			return err
+		}
+		v.add(d.Name(), fp, d)
+		v.revisions[d.Name()] = loaded.Gen
+	}
+	loaded.set = v
 	r.mu.Lock()
 	r.snap = loaded
+	r.last.Gen = loaded.Gen
+	if r.last.OpID != "" {
+		r.results[r.last.OpID] = r.last
+	}
 	r.mu.Unlock()
 	return nil
 }
@@ -233,8 +253,19 @@ func (r *RuntimeStore) SnapshotTx(ctx context.Context, tx *store.Tx) (RuntimeSna
 			return RuntimeSnapshot{}, err
 		}
 		if ok {
-			return r.withRoles(snapshotFromRow(cur)), nil
+			r.mu.RLock()
+			defer r.mu.RUnlock()
+			if cur.Gen == r.snap.Gen {
+				return r.withRoles(r.snap), nil
+			}
+			if r.pending != nil && r.pending.Gen == cur.Gen {
+				return r.withRoles(*r.pending), nil
+			}
+			return RuntimeSnapshot{}, errors.New("大脑运行版本不匹配")
 		}
+	}
+	if tx != nil {
+		return RuntimeSnapshot{}, errors.New("缺少大脑运行记录")
 	}
 	return r.Snapshot(), nil
 }
@@ -242,10 +273,19 @@ func (r *RuntimeStore) SnapshotTx(ctx context.Context, tx *store.Tx) (RuntimeSna
 // Capabilities 返回指定驱动的能力；未接入注册表（单测）时按全能力默认值。
 func (r *RuntimeStore) Capabilities(provider string) brain.Capabilities {
 	if r != nil && r.reg != nil {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		if r.snap.set != nil {
+			return r.snap.Capabilities(normalizeProvider(provider))
+		}
 		if d, ok := r.reg.Get(provider); ok {
 			return d.Capabilities()
 		}
 	}
+	return defaultCapabilities()
+}
+
+func defaultCapabilities() brain.Capabilities {
 	return brain.Capabilities{
 		SupportsResume:          true,
 		SupportsSystemFile:      true,
@@ -257,13 +297,20 @@ func (r *RuntimeStore) Capabilities(provider string) brain.Capabilities {
 
 // DigestTarget 是解析后的有效积压概要目标（R2-c 单一准源）。
 type DigestTarget struct {
+	ProviderRev int64
+	Identity string `json:"-"`
+	AllowProd bool
+	Driver brain.Driver `json:"-"`
 	Provider    string
 	Model       string
-	Independent bool // 严格由 Provider != snap.Provider 决定
+	Independent bool
 }
 
 // ResolveDigestTarget 统一解析当前有效积压概要驱动与模型，由概要执行、缓存指纹与状态页共同调用。
-func ResolveDigestTarget(snap RuntimeSnapshot, cfg config.Config) DigestTarget {
+func ResolveDigestTarget(snap RuntimeSnapshot, cfg config.Config, ownerProvider ...string) DigestTarget {
+	if snap.set != nil {
+		cfg = snap.Config()
+	}
 	activeProv := normalizeProvider(snap.Provider)
 	prov := activeProv
 	if cfg.Brain.DigestProvider != "" {
@@ -285,10 +332,24 @@ func ResolveDigestTarget(snap RuntimeSnapshot, cfg config.Config) DigestTarget {
 			}
 		}
 	}
+	if cfg.Brain.Roles.IsExplicit() {
+		roles := snap.ResolvedRoles
+		if roles == nil {
+			roles, _ = cfg.ResolveRoles(nil)
+		}
+		prov, model = roles["digest"].Provider, roles["digest"].Model
+		if snap.Provider == "" {
+			activeProv = roles["chat"].Provider
+		}
+	}
+	if len(ownerProvider) > 0 && ownerProvider[0] != "" {
+		activeProv = normalizeProvider(ownerProvider[0])
+	}
 	return DigestTarget{
+		AllowProd: snap.Allows(prov), ProviderRev: snap.Revision(prov), Identity: snap.identity(prov), Driver: snap.Driver(prov),
 		Provider:    prov,
 		Model:       model,
-		Independent: ind,
+		Independent: prov != activeProv,
 	}
 }
 
@@ -308,10 +369,15 @@ func (r *RuntimeStore) ListDrivers() []string {
 	return r.reg.Names()
 }
 
-// Config 返回启动加载的静态配置。
+// Config 返回当前发布的只读配置。
 func (r *RuntimeStore) Config() config.Config {
 	if r == nil {
 		return config.Config{}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.snap.set != nil {
+		return r.snap.Config()
 	}
 	return r.cfg
 }
@@ -324,14 +390,21 @@ func (r *RuntimeStore) AllowProd(provider string) bool {
 	if !r.allowProdCheck {
 		return true
 	}
-	prof, ok := r.cfg.BrainProfileFor(normalizeProvider(provider))
+	prof, ok := r.Config().BrainProfileFor(normalizeProvider(provider))
 	return ok && prof.AllowProd
 }
 
 // Switch 热切换活动大脑驱动或模型。
 func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides ModelOverrides, force bool, by string) (RuntimeSnapshot, error) {
+	r.publishMu.Lock()
+	defer r.publishMu.Unlock()
+	return r.change(ctx, target, overrides, force, by, "")
+}
+
+func (r *RuntimeStore) publish(ctx context.Context, v *driverSet, target string, overrides ModelOverrides, force bool, by, opID string) (RuntimeSnapshot, error) {
 	target = normalizeProvider(target)
-	prof, ok := r.cfg.BrainProfileFor(target)
+	cfg := v.cfg
+	prof, ok := cfg.BrainProfileFor(target)
 	if !ok {
 		return RuntimeSnapshot{}, fmt.Errorf("不支持的驱动：%s", target)
 	}
@@ -340,8 +413,8 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 	}
 	var drv brain.Driver
 	if r.reg != nil {
-		drv, ok = r.reg.Get(target)
-		if !ok {
+		drv = (RuntimeSnapshot{set: v}).Driver(target)
+		if drv == nil {
 			return RuntimeSnapshot{}, fmt.Errorf("驱动 %s 未注册", target)
 		}
 		if err := drv.ReadyCheck(); err != nil {
@@ -354,72 +427,104 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 		}
 	}
 
-	var prev, next RuntimeSnapshot
+	prev := r.Snapshot()
 	var clearedModels []string
+	next := RuntimeSnapshot{
+		Provider:     target,
+		Gen:          prev.Gen + 1,
+		ModelChat:    prof.ModelChat,
+		ModelChatLow: prof.ModelChatLow,
+		ModelDigest:  prof.ModelDigest,
+		ModelCheck:   prof.ModelCheck,
+	}
+	if target == prev.Provider && by != "reload" {
+		next.ModelChat = prev.ModelChat
+		next.ModelChatLow = prev.ModelChatLow
+		next.ModelDigest = prev.ModelDigest
+		next.ModelCheck = prev.ModelCheck
+	}
+	if overrides.Chat != "" {
+		next.ModelChat = overrides.Chat
+	}
+	if overrides.ChatLow != "" {
+		next.ModelChatLow = overrides.ChatLow
+	}
+	if overrides.Digest != "" {
+		next.ModelDigest = overrides.Digest
+	}
+	if overrides.Check != "" {
+		next.ModelCheck = overrides.Check
+	}
+	if next.ModelChat == "" {
+		return RuntimeSnapshot{}, errors.New("model_chat 不能为空")
+	}
+
+	if cfg.Brain.Roles.IsExplicit() {
+		if overrides.ChatLow != "" || overrides.Check != "" || overrides.Digest != "" {
+			return RuntimeSnapshot{}, errors.New("显式角色模式只支持临时覆盖主聊，请在角色路由中调整其他模型")
+		}
+		cfg.Brain.Roles.Chat = config.RoleTarget{Provider: target, Model: next.ModelChat}
+		roles, err := cfg.ResolveRoles(nil)
+		if err != nil {
+			return RuntimeSnapshot{}, err
+		}
+		next = chatProjection(roles)
+		next.Gen = prev.Gen + 1
+	}
+
+	next.set = v
+	next = r.withRoles(next)
+	dt := ResolveDigestTarget(next, cfg)
+	if r.reg != nil && r.factory != nil {
+		if cfg.Brain.Roles.IsExplicit() {
+			for _, role := range next.ResolvedRoles {
+				if d := next.Driver(role.Provider); d == nil || d.ReadyCheck() != nil {
+					return RuntimeSnapshot{}, fmt.Errorf("角色 %s 驱动未就绪", role.Role)
+				}
+			}
+		}
+		if dt.Driver == nil || dt.Driver.ReadyCheck() != nil {
+			return RuntimeSnapshot{}, errors.New("概要驱动未就绪")
+		}
+	}
+	var drivers []brain.Driver
+	for _, p := range v.order {
+		drivers = append(drivers, v.drivers[p].driver)
+	}
+	r.mu.Lock()
+	r.pending = &next
+	r.mu.Unlock()
 	err := r.db.Write(ctx, func(tx *store.Tx) error {
 		curRow, ok, err := store.Get[store.BrainRuntime](ctx, tx, "id = 1")
 		if err != nil {
 			return err
 		}
-		if !ok {
-			r.mu.RLock()
-			prev = r.snap
-			r.mu.RUnlock()
-		} else {
-			prev = snapshotFromRow(curRow)
+		if !ok || curRow.Gen != prev.Gen {
+			return errGenerationConflict
 		}
-		for _, p := range uniqueStrings(prev.Provider, target) {
+		names := append([]string{prev.Provider, target}, prev.set.order...)
+		names = append(names, v.order...)
+		for _, p := range uniqueStrings(names...) {
 			ps, found, err := store.Get[store.BrainProviderState](ctx, tx, "provider = ?", p)
 			if err != nil {
 				return err
 			}
-			if found && (ps.ProbeAtt != "" || ps.CheckAtt != "") {
-				return fmt.Errorf("驱动 %s 正在进行探测或检查，请稍后再试", p)
+			if found && (ps.ProbeAtt != "" || ps.CheckAtt != "") || r.probing != nil && prev.Revision(p) != next.Revision(p) && r.probing(p) {
+				return fmt.Errorf("驱动 %s %w", p, errInFlight)
 			}
-		}
-
-		next = RuntimeSnapshot{
-			Provider:     target,
-			Gen:          prev.Gen + 1,
-			ModelChat:    prof.ModelChat,
-			ModelChatLow: prof.ModelChatLow,
-			ModelDigest:  prof.ModelDigest,
-			ModelCheck:   prof.ModelCheck,
-		}
-		if target == prev.Provider {
-			next.ModelChat = prev.ModelChat
-			next.ModelChatLow = prev.ModelChatLow
-			next.ModelDigest = prev.ModelDigest
-			next.ModelCheck = prev.ModelCheck
-		}
-		if overrides.Chat != "" {
-			next.ModelChat = overrides.Chat
-		}
-		if overrides.ChatLow != "" {
-			next.ModelChatLow = overrides.ChatLow
-		}
-		if overrides.Digest != "" {
-			next.ModelDigest = overrides.Digest
-		}
-		if overrides.Check != "" {
-			next.ModelCheck = overrides.Check
-		}
-		if next.ModelChat == "" {
-			return errors.New("model_chat 不能为空")
-		}
-
-		if r.cfg.Brain.Roles.IsExplicit() {
-			if overrides.ChatLow != "" || overrides.Check != "" || overrides.Digest != "" {
-				return errors.New("显式角色模式只支持临时覆盖主聊，请在角色路由中调整其他模型")
+			if prev.Revision(p) != next.Revision(p) {
+				if _, err := store.Delete[store.ProWindow](ctx, tx, "provider = ?", p); err != nil {
+					return err
+				}
+				if found {
+					if _, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{
+						"state": BrainHealthy, "ver": ps.Ver+1, "since": store.Ms(r.clock.Now()),
+						"reason": "", "retry_at": int64(0), "probe_backoff_ms": int64(0),
+					}, "provider = ?", p); err != nil {
+						return err
+					}
+				}
 			}
-			cfg := r.cfg
-			cfg.Brain.Roles.Chat = config.RoleTarget{Provider: target, Model: next.ModelChat}
-			roles, err := cfg.ResolveRoles(nil)
-			if err != nil {
-				return err
-			}
-			next = chatProjection(roles)
-			next.Gen = prev.Gen + 1
 		}
 		now := r.clock.Now()
 		row := store.BrainRuntime{
@@ -433,12 +538,7 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 			UpdatedBy:    by,
 			UpdatedAt:    now,
 		}
-		if !ok {
-			if err := store.Insert(ctx, tx, &row); err != nil {
-				return err
-			}
-		} else {
-			if _, err := store.Update[store.BrainRuntime](ctx, tx, map[string]any{
+		n, err := store.Update[store.BrainRuntime](ctx, tx, map[string]any{
 				"provider":       row.Provider,
 				"gen":            row.Gen,
 				"model_chat":     row.ModelChat,
@@ -447,9 +547,9 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 				"model_check":    row.ModelCheck,
 				"updated_by":     row.UpdatedBy,
 				"updated_at":     store.Ms(row.UpdatedAt),
-			}, "id = 1"); err != nil {
-				return err
-			}
+		}, "id = 1 AND gen = ?", prev.Gen)
+		if err != nil || n != 1 {
+			return errGenerationConflict
 		}
 
 		// 确保目标驱动状态行存在；仅在目标驱动为 healthy 且存在有效 rejected 窗口时补为 limited
@@ -463,7 +563,7 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 				return err
 			}
 		}
-		if ps.State == BrainHealthy && r.ledger != nil && r.Capabilities(target).SupportsRateLimitWindow {
+		if ps.State == BrainHealthy && r.ledger != nil && next.Capabilities(target).SupportsRateLimitWindow {
 			if pro, err := r.ledger.ProIn(ctx, tx, target); err == nil && pro.Rejected {
 				if _, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{
 					"state":    BrainLimited,
@@ -484,7 +584,7 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 			}
 			if ps.State == BrainConfigError && isModelConfigReason(ps.Reason) {
 				nextState, nextReason, nextRetry := BrainHealthy, "", int64(0)
-				if r.ledger != nil && r.Capabilities(target).SupportsRateLimitWindow {
+				if r.ledger != nil && next.Capabilities(target).SupportsRateLimitWindow {
 					if pro, err := r.ledger.ProIn(ctx, tx, target); err == nil && pro.Rejected {
 						nextState, nextReason, nextRetry = BrainLimited, "rate_limited", store.Ms(pro.RetryAt)
 					}
@@ -512,20 +612,30 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 			SubjectID:   "brain",
 			Outcome:     next.Provider,
 			Reason:      reason,
-			Detail:      map[string]any{"from": prev.Provider, "to": next.Provider, "gen": next.Gen, "by": by, "model_chat": next.ModelChat},
+			Detail:      map[string]any{"from": prev.Provider, "to": next.Provider, "gen": next.Gen, "by": by, "op_id": opID, "model_chat": next.ModelChat},
 		})
 	})
-	if err != nil {
-		return RuntimeSnapshot{}, err
-	}
-
 	r.mu.Lock()
+	r.pending = nil
+	if err != nil {
+		r.mu.Unlock()
+		return RuntimeSnapshot{}, fmt.Errorf("%w: %w", errRuntimeWrite, err)
+	}
 	r.snap = next
+	if r.reg != nil {
+		r.reg.Replace(drivers)
+	}
 	cbSwitch := r.onSwitch
 	cbDigest := r.onClearDigest
 	r.mu.Unlock()
 
+	prev.set.retireExcept(v)
 	if cbDigest != nil {
+		old := ResolveDigestTarget(prev, prev.Config())
+		if old.ProviderRev != next.Revision(old.Provider) || old.Provider == dt.Provider && old.Model != dt.Model && len(clearedModels) == 0 {
+			cbDigest(old.Provider, old.Model)
+			cbDigest(dt.Provider, dt.Model)
+		}
 		for _, m := range clearedModels {
 			cbDigest(target, m)
 		}
@@ -538,20 +648,9 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 
 // Reload 从 config.toml 重置当前运行的大脑驱动与模型。
 func (r *RuntimeStore) Reload(ctx context.Context, force bool) (RuntimeSnapshot, error) {
-	if chat := r.cfg.Brain.Roles.Chat; r.cfg.Brain.Roles.IsExplicit() {
-		return r.Switch(ctx, chat.Provider, ModelOverrides{Chat: chat.Model}, force, "reload")
-	}
-	prov := normalizeProvider(r.cfg.Brain.Provider)
-	prof, ok := r.cfg.BrainProfileFor(prov)
-	if !ok {
-		return RuntimeSnapshot{}, fmt.Errorf("配置中的驱动 %s 不存在", prov)
-	}
-	return r.Switch(ctx, prof.Provider, ModelOverrides{
-		Chat:    prof.ModelChat,
-		ChatLow: prof.ModelChatLow,
-		Digest:  prof.ModelDigest,
-		Check:   prof.ModelCheck,
-	}, force, "reload")
+	r.publishMu.Lock()
+	defer r.publishMu.Unlock()
+	return r.change(ctx, "", ModelOverrides{}, force, "reload", "")
 }
 
 func isModelConfigReason(reason string) bool {
@@ -568,4 +667,19 @@ func uniqueStrings(ss ...string) []string {
 		}
 	}
 	return out
+}
+
+// ResolveSummaryTarget keeps the pre-P1b background projection. Only the
+// synchronous backlog digest opts into the cross-provider role in this phase.
+func ResolveSummaryTarget(s RuntimeSnapshot, cfg config.Config) DigestTarget {
+	if s.set != nil {
+		cfg = s.Config()
+	}
+	cfg.Brain.Roles = config.BrainRolesConfig{}
+	legacy := s
+	legacy.set = nil
+	t := ResolveDigestTarget(legacy, cfg)
+	t.AllowProd = s.Allows(t.Provider)
+	t.Driver, t.ProviderRev, t.Identity = s.Driver(t.Provider), s.Revision(t.Provider), s.identity(t.Provider)
+	return t
 }

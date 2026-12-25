@@ -180,6 +180,7 @@ func (b *Builder) SystemFor(visionEnabled bool) ([]byte, string, map[string]stri
 
 // BuildSpec 是一次组装的输入（04 §2）。
 type BuildSpec struct {
+	DigestBinding DigestBinding
 	Plans             []store.Plan
 	BriefDay          string // chat_brief 目标业务日期 YYYY-MM-DD
 	ReadOnlyCheck     bool   // chat_check 当前不可主动发言，仅只读观察

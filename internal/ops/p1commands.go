@@ -111,8 +111,8 @@ func (o *Ops) RegisterWake(w WakeAdmin) {
 }
 
 // RegisterCheck 注册 /check（12 §6.2、05 §6.4）。准入当场完成；QQ 中模型调用放到后台，结果用系统消息回复，不挡住消息处理。
-func (o *Ops) RegisterCheck(start func(ctx context.Context) (*wake.CheckStart, error)) {
-	o.Register(&Command{Name: "check", Desc: "认证检查：一次最小的模型调用，会花一点 Pro 额度", QQ: true, Local: true,
+func (o *Ops) RegisterCheck(start func(ctx context.Context, args ...string) (*wake.CheckStart, error)) {
+	o.Register(&Command{Name: "check", Usage: "[provider [model]]", Desc: "认证检查：一次最小的模型调用，会花一点 Pro 额度", QQ: true, Local: true,
 		Run: func(_ context.Context, r Request) (string, error) {
 			// 用工作层的上下文，并登记为后台工作：停止时不再开始新的检查，已开始的收尾之后 App.Run 才返回（评审 R1）。
 			// 命令本身可能是从收尾层的事件处理进来的，不能用它的上下文
@@ -120,7 +120,7 @@ func (o *Ops) RegisterCheck(start func(ctx context.Context) (*wake.CheckStart, e
 			if !ok {
 				return "没有检查：bridge 正在停止", nil
 			}
-			c, err := start(wctx)
+			c, err := start(wctx, r.Args...)
 			var refused wake.CheckRefused
 			if errors.As(err, &refused) {
 				done()
@@ -141,7 +141,7 @@ func (o *Ops) RegisterCheck(start func(ctx context.Context) (*wake.CheckStart, e
 					o.log.Error("发送检查结果失败", "err", err)
 				}
 			}()
-			return "开始检查，结果稍后发给你", nil
+			return "开始检查（" + c.Target() + "），结果稍后发给你", nil
 		}})
 }
 
@@ -315,7 +315,7 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 		QQ:    true,
 		Local: true,
 		Confirm: func(r Request) bool {
-			return r.Entry == EntryQQ && len(r.Args) > 0 && (r.Args[0] == "use" || r.Args[0] == "reload")
+			return r.Entry == EntryQQ && len(r.Args) > 0 && (r.Args[0] == "use" || r.Args[0] == "switch" || r.Args[0] == "reload")
 		},
 		Run: func(ctx context.Context, r Request) (string, error) {
 			if len(r.Args) == 0 || r.Args[0] == "status" {
@@ -357,7 +357,7 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 			}
 			sub, rest := r.Args[0], r.Args[1:]
 			switch sub {
-			case "use":
+			case "use", "switch":
 				force := false
 				var pos []string
 				for _, arg := range rest {
@@ -382,7 +382,7 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 					return "", err
 				}
 				return fmt.Sprintf("已切换大脑：%s（gen=%d），模型 chat=%s low=%s digest=%s check=%s",
-					snap.Provider, snap.Gen, snap.ModelChat, snap.ModelChatLow, snap.ModelDigest, snap.ModelCheck), nil
+					snap.Provider, snap.Gen, snap.ModelChat, snap.ModelChatLow, snap.ModelDigest, snap.ModelCheck) + publicationNote(snap), nil
 			case "model":
 				if len(rest) != 2 {
 					return "用法：/brain model <chat|low|digest|check> <model>", nil
@@ -405,19 +405,30 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 					return "", err
 				}
 				return fmt.Sprintf("已更新 %s 模型（gen=%d）：chat=%s low=%s digest=%s check=%s",
-					snap.Provider, snap.Gen, snap.ModelChat, snap.ModelChatLow, snap.ModelDigest, snap.ModelCheck), nil
+					snap.Provider, snap.Gen, snap.ModelChat, snap.ModelChatLow, snap.ModelDigest, snap.ModelCheck) + publicationNote(snap), nil
 			case "reload":
 				force := len(rest) > 0 && rest[0] == "--force"
 				snap, err := b.ReloadBrain(ctx, force)
 				if err != nil {
 					return "", err
 				}
-				return fmt.Sprintf("已按 config.toml 重载大脑：%s（gen=%d），chat=%s", snap.Provider, snap.Gen, snap.ModelChat), nil
+				return fmt.Sprintf("已按 config.toml 重载大脑：%s（gen=%d），chat=%s", snap.Provider, snap.Gen, snap.ModelChat) + publicationNote(snap), nil
 			default:
 				return "用法：/brain [status|use|model|reload]", nil
 			}
 		},
 	})
+}
+
+func publicationNote(s wake.RuntimeSnapshot) string {
+	if s.Publication == nil {
+		return ""
+	}
+	note := " op_id=" + s.Publication.OpID
+	if s.Publication.RestartNeeded {
+		note += " 待重启冷字段 " + strings.Join(s.Publication.ColdFields, "、")
+	}
+	return note
 }
 
 // RegisterRestart 注册仅限本机（EntryLocal）的优雅重启命令。

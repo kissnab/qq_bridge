@@ -285,3 +285,10 @@ func TestAccountOfflineHeartbeatAlertLifecycle(t *testing.T) {
 		return true
 	})
 }
+
+func TestRecoveryMissingDriverFails(t *testing.T) {
+	e := start(t)
+	if err := e.a.recoveryChecks().ProxyFor(e.ctx, "api:removed"); err == nil {
+		t.Fatal("missing driver passed health check")
+	}
+}

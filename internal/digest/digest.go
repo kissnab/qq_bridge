@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,7 +77,11 @@ func fail(reason string, shared brain.ErrorClass, prov string, retryAt time.Time
 func (s *Service) ClearDisabled(provider, model string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.disabled, provider+"|"+model)
+	for k := range s.disabled {
+		if k == provider+"|"+model || strings.HasPrefix(k, provider+"|"+model+"\x00") {
+			delete(s.disabled, k)
+		}
+	}
 }
 
 func (s *Service) isDisabled(provider, model string) bool {
@@ -102,19 +107,29 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	if prov == "" {
 		prov = "claude"
 	}
-	if s.isDisabled(prov, in.Model) {
+	key := in.Model
+	if token := in.Binding.CacheKey(); token != "" {
+		key += "\x00" + token
+	}
+	if s.isDisabled(prov, key) {
 		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_DISABLED", "", prov, time.Time{}, false)
 	}
 	isProd := usage.Scope(in.Scope) != usage.ScopeReplay
 
 	// 1. 准入校验（API-02）：先于任何预留或模型请求，不满足则发零请求直接跳过。
+	if isProd && in.Binding.Gen > 0 && !in.Binding.AllowProd {
+		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
+	}
 	supportsRateLimit := true
-	if cs, ok := s.runner.(CapabilitySource); ok {
-		drv, exists := cs.Registry().Get(prov)
-		if !exists {
+	drv := in.Binding.Driver
+	if cs, ok := s.runner.(CapabilitySource); ok || drv != nil {
+		if drv == nil && in.Binding.Gen == 0 {
+			drv, _ = cs.Registry().Get(prov)
+		}
+		if drv == nil {
 			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 		}
-		if isProd && s.AllowProd != nil && !s.AllowProd(prov) {
+		if isProd && in.Binding.Gen == 0 && s.AllowProd != nil && !s.AllowProd(prov) {
 			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 		}
 		if drv.ReadyCheck() != nil {
@@ -125,7 +140,7 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 		}
 		supportsRateLimit = caps.SupportsRateLimitWindow
-	} else if isProd && s.AllowProd != nil && !s.AllowProd(prov) {
+	} else if isProd && in.Binding.Gen == 0 && s.AllowProd != nil && !s.AllowProd(prov) {
 		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 	}
 
@@ -138,7 +153,7 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	)
 	if in.Independent && isProd && s.State != nil {
 		var ok bool
-		lease, ok = s.State.AcquireDigestGate(ctx, prov)
+		lease, ok = s.State.AcquireDigestGate(ctx, prov, in.Binding.Gen, in.Binding.ProviderRev)
 		if !ok {
 			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 		}
@@ -180,7 +195,8 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	if in.Timeout > 0 {
 		timeout = in.Timeout
 	}
-	res := s.runner.Run(ctx, brain.RunSpec{Provider: prov, Wak: "digest", Att: runID, Model: in.Model, SystemPrompt: in.System, Prompt: in.Prompt,
+	tracker.WindowFence = in.Binding.WindowFence
+	res := s.runner.Run(ctx, brain.RunSpec{Driver: drv, Provider: prov, Wak: "digest", Att: runID, Model: in.Model, SystemPrompt: in.System, Prompt: in.Prompt,
 		Deadline: s.clock.Now().Add(timeout), MaxTurns: 1, Usage: tracker, Raw: true, NoPersist: true, MaxOutputTokens: s.cfg.OutCap})
 	// 同一个收尾：运行记录、结算。账本结算只看 Delivered / UsageKnown（R2-b）。
 	wake.RecordRuns(ctx, s.db, runID, res)
@@ -218,7 +234,7 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", res.ErrorClass, prov, res.RetryAt, invoked)
 	case res.ErrorClass == brain.ErrConfig, res.ErrorClass == brain.ErrSpawnFailed, res.ErrorClass == brain.ErrMCPUnavailable:
 		// 概要自己的配置问题（例如模型名无效）：按 (provider, model) 停用，其他驱动不受影响
-		if s.disable(prov, in.Model) && s.OnDisabled != nil {
+		if s.disable(prov, key) && s.OnDisabled != nil {
 			s.OnDisabled(context.WithoutCancel(ctx), string(res.ErrorClass))
 		}
 		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_DISABLED", "", prov, time.Time{}, invoked)

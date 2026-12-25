@@ -1,15 +1,17 @@
 package ops
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/config"
@@ -63,6 +65,7 @@ type Status struct {
 
 // StatusWriter 汇总运行状态并定期写入状态文件。
 type StatusWriter struct {
+	writeMu sync.Mutex
 	db     *store.DB
 	path   string
 	clock  core.Clock
@@ -139,10 +142,12 @@ func (w *StatusWriter) Snapshot(ctx context.Context) Status {
 		row := snap.LegacyOverride()
 		s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat = snap.Provider, snap.Gen, state, snap.ModelChat
 		s.Brain.Runtime, s.Brain.ResolvedRoles = &row, snap.ResolvedRoles
+		dt := wake.ResolveDigestTarget(snap, snap.Config())
+		s.Brain.DigestProvider, s.Brain.DigestModel, s.Brain.DigestIndependent = dt.Provider, dt.Model, dt.Independent
 	} else if w.brain != nil {
 		s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat = w.brain(ctx)
 	}
-	if w.digest != nil {
+	if w.digest != nil && w.runtime == nil {
 		s.Brain.DigestProvider, s.Brain.DigestModel, s.Brain.DigestIndependent = w.digest(ctx)
 	}
 	return s
@@ -150,6 +155,8 @@ func (w *StatusWriter) Snapshot(ctx context.Context) Status {
 
 // Write 写一次状态文件：先写临时文件再改名，读到的总是完整的文件。
 func (w *StatusWriter) Write(ctx context.Context) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
 	b, err := json.MarshalIndent(w.Snapshot(ctx), "", "  ")
 	if err != nil {
 		return err
@@ -193,6 +200,8 @@ type CtlRequest struct {
 }
 
 type CtlResponse struct {
+	Publication *wake.PublishResult `json:"publication,omitempty"`
+	Discovery *DiscoveryResult `json:"discovery,omitempty"`
 	Text   string  `json:"text"`
 	Status *Status `json:"status,omitempty"`
 }
@@ -224,13 +233,21 @@ func (o *Ops) ServeCtl(ctx context.Context, path string, status StatusSource) er
 			defer c.Close()
 			_ = c.SetDeadline(time.Now().Add(5 * time.Minute))
 			var req CtlRequest
-			if err := json.NewDecoder(bufio.NewReader(c)).Decode(&req); err != nil {
+			if err := json.NewDecoder(io.LimitReader(c, 64<<10)).Decode(&req); err != nil {
 				return
 			}
 			var resp CtlResponse
 			if len(req.Args) == 1 && req.Args[0] == "__status" {
 				s := status.Snapshot(ctx)
 				resp.Status = &s
+			} else if len(req.Args) == 2 && (req.Args[0] == "__apply" || req.Args[0] == "__publication") && o.Publication != nil {
+				result := o.Publication(ctx, req.Args[1], req.Args[0] == "__publication")
+				resp.Publication = &result
+			} else if len(req.Args) == 2 && req.Args[0] == "__discover_models" && o.Discover != nil {
+				result := o.Discover(ctx, req.Args[1])
+				resp.Discovery = &result
+			} else if len(req.Args) > 0 && strings.HasPrefix(req.Args[0], "__") {
+				resp.Text = "内部命令参数无效"
 			} else {
 				resp.Text = o.Exec(ctx, EntryLocal, req.Args, "ctl")
 			}

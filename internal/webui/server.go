@@ -91,6 +91,14 @@ func New(opts Options) (*Server, error) {
 		fails:     make(map[string][]time.Time),
 		mux:       http.NewServeMux(),
 	}
+	lock, err := s.pair().Lock()
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	if err := s.pair().RecoverLocked(); err != nil {
+		return nil, err
+	}
 	s.registerRoutes()
 	return s, nil
 }
@@ -208,6 +216,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/ctl", s.requireAuth(http.HandlerFunc(s.handleCtl)))
 	s.mux.Handle("POST /api/bridge/restart", s.requireAuth(http.HandlerFunc(s.handleRestartBridge)))
 
+	s.mux.Handle("GET /api/publication", s.requireAuth(http.HandlerFunc(s.handlePublication)))
 	s.mux.Handle("GET /api/config", s.requireAuth(http.HandlerFunc(s.handleGetConfig)))
 	s.mux.Handle("POST /api/config/validate", s.requireAuth(http.HandlerFunc(s.handleValidateConfig)))
 	s.mux.Handle("PUT /api/config", s.requireAuth(http.HandlerFunc(s.handleSaveConfig)))

@@ -67,7 +67,8 @@ func (s *Service) freeInput(ctx context.Context, log *visibility.ExposureLog) ([
 }
 
 func (s *Service) runFree(ctx context.Context) error {
-	rt := s.runtime()
+	rt, releaseRuntime := s.acquireRuntime()
+	defer releaseRuntime()
 	att, wak, bat := core.NewID("att"), core.NewID("wak"), core.NewID("bat")
 	sys, err := os.ReadFile(s.Config.Paths.Identity)
 	if err != nil {
@@ -96,7 +97,7 @@ func (s *Service) runFree(ctx context.Context) error {
 			return tx.InsertDecision(ctx, store.Decision{At: now, Module: "14", SubjectType: "wake",
 				SubjectID: wak, Outcome: "skipped", Reason: reason})
 		}
-		if s.Ledger != nil && s.Runtime.Capabilities(rt.Provider).SupportsRateLimitWindow {
+		if s.Ledger != nil && rt.Capabilities(rt.Provider).SupportsRateLimitWindow {
 			pro, err := s.Ledger.ProIn(ctx, tx, rt.Provider)
 			if err != nil {
 				return err
@@ -152,8 +153,11 @@ func (s *Service) runFree(ctx context.Context) error {
 	open := gateway.OpenSpec{Att: att, Wak: wak, BatID: bat, Kind: core.JobFreeTime, Allowed: allowed,
 		MaxCalls: 12, CanWriteBatch: true, Audience: visibility.Audience{Kind: "reflection"},
 		WriteFence: memory.DefaultWriteFence(bat), RollbackToolCall: memory.RollbackToolCallTx, CommitMemoriesTx: s.commitMemories}
-	spec := brain.RunSpec{Provider: rt.Provider, Wak: wak, Att: att, Model: rt.ModelChat, SystemPrompt: sys,
+	spec := brain.RunSpec{Driver: rt.Driver(rt.Provider), Provider: rt.Provider, Wak: wak, Att: att, Model: rt.ModelChat, SystemPrompt: sys,
 		Prompt: prompt, Raw: true, NoPersist: true, MaxTurns: 14, Deadline: s.Clock.Now().Add(5*time.Minute)}
+	if tracker != nil {
+		tracker.WindowFence = rt.WindowFence(rt.Provider)
+	}
 	err = s.invoke(ctx, open, spec, tracker)
 	if err == nil {
 		err = s.publishFree(ctx, bat, wak, notices)

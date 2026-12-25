@@ -256,3 +256,11 @@ func TokenHash(tok string) string {
 	h := sha256.Sum256([]byte(tok))
 	return hex.EncodeToString(h[:])
 }
+
+// Replace publishes one complete view. The runtime owns driver retirement.
+func (r *Registry) Replace(ds []Driver) {
+	next := NewRegistry(ds...)
+	r.mu.Lock()
+	r.order, r.drivers = next.order, next.drivers
+	r.mu.Unlock()
+}

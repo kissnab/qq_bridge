@@ -128,8 +128,14 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	s.fileMu.Lock()
 	defer s.fileMu.Unlock()
 
+	lock, err := s.lockForRead()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "配置锁或备份恢复失败")
+		return
+	}
 	cfgPath := s.configPath()
 	rawBytes, readErr := os.ReadFile(cfgPath)
+	lock.Close()
 	exists := readErr == nil
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		writeError(w, http.StatusInternalServerError, "读取 config.toml 失败："+readErr.Error())
@@ -191,6 +197,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 type configMutationReq struct {
+	Updates []secretUpdate `json:"updates"`
 	Mode   string          `json:"mode"`   // "structured" | "raw"
 	Config json.RawMessage `json:"config"` // mode=="structured" 时使用
 	Raw    string          `json:"raw"`    // mode=="raw" 时使用
@@ -283,62 +290,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.fileMu.Lock()
-	cfgPath := s.configPath()
-	// Validate 已检查候选配置的最终绑定。兼容模式还须保护启动时会覆盖磁盘的运行行。
-	if old, rerr := os.ReadFile(cfgPath); rerr == nil && len(old) > 0 {
-		if !cfg.Brain.Roles.IsExplicit() {
-			prev, _ := validateRawTOML(old)
-			var row *config.LegacyRuntimeOverride
-			for _, name := range prev.APINames() {
-				if _, kept := cfg.Brain.API[name]; kept {
-					continue
-				}
-				if row == nil {
-					row, _ = s.legacyRuntime()
-					if row == nil {
-						break
-					}
-				}
-				if row.Provider == "api:"+name {
-					s.fileMu.Unlock()
-					writeError(w, http.StatusBadRequest, "brain_runtime 仍引用 "+row.Provider+"，请先切换主聊或同次迁移角色")
-					return
-				}
-			}
-		}
-		_ = atomicWriteFile(cfgPath+".bak", old, 0o644)
-	}
-	if err := writePreservingInode(cfgPath, tomlBytes, 0o644); err != nil {
-		s.fileMu.Unlock()
-		writeError(w, http.StatusInternalServerError, "写入 config.toml 失败："+err.Error())
-		return
-	}
-	s.fileMu.Unlock()
-	s.log.Info("已保存 config.toml", "mode", req.Mode, "provider", cfg.Brain.Provider, "api_count", len(cfg.Brain.API))
-
-	// 若 bridge 正在运行，顺手触发一次 /brain reload 同步数据库 brain_runtime 中的驱动与模型；
-	// 失败不阻断保存（例如 bridge 未启动，或新增了需重启才注册的新 API 端点）。
-	brainReloaded := false
-	brainReloadMsg := ""
-	if cfg.Brain.Roles.IsExplicit() {
-		brainReloadMsg = "角色配置将在重启 bridge 后生效"
-	} else if resp, rerr := ops.CallCtl(s.sockPath(), []string{"brain", "reload"}, 3*time.Second); rerr == nil {
-		brainReloadMsg = strings.TrimSpace(resp.Text)
-		if strings.HasPrefix(brainReloadMsg, "已按 config.toml 重载大脑") {
-			brainReloaded = true
-		}
-	}
-
-	ensureNonNilConfigFields(&cfg)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":               true,
-		"config":           cfg,
-		"raw":              string(tomlBytes),
-		"restart_needed":   cfg.Brain.Roles.IsExplicit() || s.isRestartNeeded(),
-		"brain_reloaded":   brainReloaded,
-		"brain_reload_msg": brainReloadMsg,
-	})
+	s.savePair(w, &cfg, tomlBytes, req.Updates)
 }
 
 func validateRawTOML(raw []byte) (config.Config, error) {
@@ -355,7 +307,7 @@ func validateRawTOML(raw []byte) (config.Config, error) {
 
 func encodeConfigTOML(cfg config.Config) ([]byte, error) {
 	var buf bytes.Buffer
-	buf.WriteString("# bridge 的非敏感配置（由 WebUI 校验后生成；修改后重启 bridge 生效）。\n")
+	buf.WriteString("# bridge 的非敏感配置（由 WebUI 校验后生成；大脑配置支持热发布）。\n")
 	buf.WriteString("# 凭证密钥统一存放在 .env（权限 600）中。\n\n")
 	enc := toml.NewEncoder(&buf)
 	enc.Indent = ""

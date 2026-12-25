@@ -23,6 +23,7 @@ type EngineConfig struct {
 
 // RunSpec 是一次尝试的输入（05 §2.1）。
 type RunSpec struct {
+	Driver Driver `json:"-"`
 	Provider       string // 显式指定驱动名（"claude" | "antigravity"）
 	Wak, Att       string
 	Model          string
@@ -146,8 +147,11 @@ func (e *Engine) Run(ctx context.Context, spec RunSpec) Result {
 		spec.Token = NewToken()
 	}
 	res := Result{Provider: spec.Provider, TokenHash: TokenHash(spec.Token)}
-	drv, ok := e.reg.Get(spec.Provider)
-	if !ok {
+	drv := spec.Driver
+	if drv == nil {
+		drv, _ = e.reg.Get(spec.Provider)
+	}
+	if drv == nil {
 		res.ErrorClass = ErrConfig
 		return res
 	}

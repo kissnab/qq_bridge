@@ -134,7 +134,8 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 		return err
 	}
 	now := s.Clock.Now()
-	rt := s.runtime()
+	rt, releaseRuntime := s.acquireRuntime()
+	defer releaseRuntime()
 	p, _, err := store.Get[store.Pause](ctx, s.DB, "id=1")
 	if err != nil {
 		return err
@@ -154,7 +155,7 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 		}
 	}
 	if s.Ledger != nil {
-		if s.Runtime.Capabilities(rt.Provider).SupportsRateLimitWindow {
+		if rt.Capabilities(rt.Provider).SupportsRateLimitWindow {
 			pro, err := s.Ledger.Pro(ctx, rt.Provider)
 			if err != nil {
 				return err
@@ -411,7 +412,7 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 	open := gateway.OpenSpec{Att: att, Wak: r.WakID, Ses: core.NewID("ses"), BatID: r.BatID, Kind: k.Name, Allowed: k.Tools, MaxCalls: 40,
 		CanWriteBatch: true, Audience: aud, WriteFence: memory.DefaultWriteFence(r.BatID), RollbackToolCall: memory.RollbackToolCallTx,
 		CommitMemoriesTx: s.commitMemories}
-	spec := brain.RunSpec{Provider: rt.Provider, Wak: r.WakID, Att: att, Model: rt.ModelChat, SystemPrompt: sys, Prompt: prompt, Raw: true,
+	spec := brain.RunSpec{Driver: rt.Driver(rt.Provider), Provider: rt.Provider, Wak: r.WakID, Att: att, Model: rt.ModelChat, SystemPrompt: sys, Prompt: prompt, Raw: true,
 		NoPersist: true, MaxTurns: 42, Deadline: s.Clock.Now().Add(5*time.Minute)}
 	if r.Scale == "compact" {
 		open.MaxCalls, spec.MaxTurns = 12, 14
@@ -422,6 +423,9 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 	tracker, err := s.reserve(ctx, r, rt.Provider, att, k.Scope, estimate(sys, prompt), next, force)
 	if err != nil {
 		return err
+	}
+	if tracker != nil {
+		tracker.WindowFence = rt.WindowFence(rt.Provider)
 	}
 	return s.invoke(ctx, open, spec, tracker)
 }

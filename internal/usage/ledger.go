@@ -355,6 +355,7 @@ func (l *Ledger) CountToday(ctx context.Context, q store.Querier, scope Scope) (
 
 // Tracker 是一次尝试的计账。实现 brain.UsageSink。
 type Tracker struct {
+	WindowFence func(context.Context, *store.Tx) bool
 	l        *Ledger
 	provider string
 	att      string
@@ -619,7 +620,7 @@ func (l *Ledger) SettleAttempt(ctx context.Context, att string) error {
 
 // RateLimit 保存限流使用率事件（00 §6.2）：每个驱动和窗口一行；没有使用率就不更新使用率，不当作 0。
 func (t *Tracker) RateLimit(ctx context.Context, _ int, rep brain.RateLimitReport) {
-	t.l.SaveRateLimitReport(ctx, t.provider, t.att, rep)
+	t.l.saveRateLimitReport(ctx, t.provider, t.att, rep, t.WindowFence)
 }
 
 // SaveRateLimit 解析并保存一个 Claude rate_limit_event（兼容保留）。
@@ -670,6 +671,10 @@ func (l *Ledger) SaveRateLimit(ctx context.Context, att string, raw json.RawMess
 
 // SaveRateLimitReport 保存一个归一化后的限流窗口报告。
 func (l *Ledger) SaveRateLimitReport(ctx context.Context, provider, att string, rep brain.RateLimitReport) {
+	l.saveRateLimitReport(ctx, provider, att, rep, nil)
+}
+
+func (l *Ledger) saveRateLimitReport(ctx context.Context, provider, att string, rep brain.RateLimitReport, fence func(context.Context, *store.Tx) bool) {
 	if provider == "" {
 		provider = "claude"
 	}
@@ -682,6 +687,9 @@ func (l *Ledger) SaveRateLimitReport(ctx context.Context, provider, att string, 
 		status = "allowed_warning"
 	}
 	_ = l.db.Write(ctx, func(tx *store.Tx) error {
+		if fence != nil && !fence(ctx, tx) {
+			return nil
+		}
 		if rep.WindowName != "" {
 			if err := tx.UpsertProWindow(ctx, store.ProWindow{
 				Provider: provider, Name: rep.WindowName, Utilization: rep.Utilization,

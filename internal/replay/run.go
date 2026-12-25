@@ -35,13 +35,24 @@ type Brain interface {
 	Run(ctx context.Context, spec brain.RunSpec) brain.Result
 }
 
+type RunnerFactory func(configDir, attemptRoot, workDir, gatewayURL string, toolTimeout time.Duration) Brain
+
+// Binding freezes connection settings, credentials and vision policy at admission.
+type Binding struct {
+	Runner RunnerFactory
+	SupportsVision func(provider, model string) bool
+	WindowFence func(string) func(context.Context, *store.Tx) bool
+}
+
 // Runtime 是回放需要的正式空间的接口：都是只读的，或者只能在“回放”额度范围内写（00 §9.1）。
 type Runtime struct {
+	Bind func() Binding
 	Identity       core.Identity // 正式的身份：只用于 from-chat 判断哪个是她
 	IdentityPath   string        // 基础身份；候选没指定版本时用它在运行开始时的快照
 	Ledger         *usage.Ledger
 	Reg            *brain.Registry
 	ActiveProvider func() string
+	DigestTarget func() (string, string)
 	DigestProvider string
 	DigestModel    string
 	// Runner 为一个候选创建运行器：独立的配置目录（T-35）、尝试目录和网关地址。
@@ -179,7 +190,7 @@ type point struct {
 
 // Start 开始一次回放运行（bridge ctl replay run）。样例必须已确认，内容和确认时相同；在后台按判断点依次执行，返回运行编号。
 func (s *Service) StartRun(ctx context.Context, samples []string, cands []string, only []string, opt RunOptions) (string, error) {
-	if s.run.Runner == nil || s.run.Ledger == nil {
+	if (s.run.Runner == nil && s.run.Bind == nil) || s.run.Ledger == nil {
 		return "", errors.New("回放的运行环境没有设置")
 	}
 	var cs []Candidate
@@ -292,6 +303,9 @@ func (s *Service) StartRun(ctx context.Context, samples []string, cands []string
 }
 
 func (s *Service) digestSpec() (string, string) {
+	if s.run.DigestTarget != nil {
+		return s.run.DigestTarget()
+	}
 	p := s.run.DigestProvider
 	if p == "" && s.run.ActiveProvider != nil {
 		p = normalizeProvider(s.run.ActiveProvider())
@@ -721,6 +735,9 @@ func (c fixedClock) Now() time.Time { return c.t }
 // one 运行一个判断点上的一个候选。返回结果；infra 不为空表示基础设施阻断（不算失败，稍后重跑）。
 // prepared 是一个候选在一个判断点上准备好的状态：空间、取舍和主运行的预留。
 type prepared struct {
+	binding Binding
+	digestRegistry *brain.Registry
+	vision bool
 	c       Candidate
 	it      store.ReplayItem
 	final   bool // 准备阶段就有了结论（空间建不起来、基线不一致、组装出错）
@@ -740,6 +757,10 @@ func (pr *prepared) release(ctx context.Context) {
 		_ = pr.tracker.Settle(context.WithoutCancel(ctx))
 		pr.settled = true
 	}
+	if pr.digestRegistry != nil {
+		_ = pr.digestRegistry.Close()
+		pr.digestRegistry = nil
+	}
 	if pr.sp != nil {
 		pr.sp.db.Close()
 		pr.sp = nil
@@ -749,6 +770,10 @@ func (pr *prepared) release(ctx context.Context) {
 // prepare 建回放空间、取舍、取得主运行预留。infra 不为空表示基础设施阻断。
 func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candidate, opt RunOptions, digestProv, digestModel string, st *pointState) (*prepared, string) {
 	pr := &prepared{c: c, it: store.ReplayItem{RplID: rpl, SmpID: p.smp.ID, Seq: p.seq, Candidate: c.Name, State: "failed"}}
+	pr.binding = Binding{Runner: s.run.Runner, SupportsVision: s.run.SupportsVision}
+	if s.run.Bind != nil {
+		pr.binding = s.run.Bind()
+	}
 	if s.run.CandidateGate != nil {
 		if why := s.run.CandidateGate(ctx, c.Provider); why != "" {
 			return pr, why
@@ -777,10 +802,14 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 	pr.b.SetRelations(relations.New(filepath.Join(pr.cdir, "relations"), nil, nil))
 	pr.b.SetMediaStatus(sp.mediaSource)
 	pr.b.SetMemory(pr.mem)
-	visionEnabled := s.run.SupportsVision != nil && s.run.SupportsVision(c.Provider, c.Model)
+	pr.vision = pr.binding.SupportsVision != nil && pr.binding.SupportsVision(c.Provider, c.Model)
+	visionEnabled := pr.vision
 	if !c.NoDigest {
 		// 概要用冻结驱动的配置目录；运行记录写在回放空间里，用量只在“回放”范围
-		dr := s.run.Runner(filepath.Join(dir, safeName(digestProv), "_digest"), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), "", 0)
+		dr := pr.binding.Runner(filepath.Join(dir, safeName(digestProv), "_digest"), filepath.Join(pr.cdir, "wakes"), filepath.Join(pr.cdir, "ws"), "", 0)
+		if eng, ok := dr.(*brain.Engine); ok && s.run.Bind != nil {
+			pr.digestRegistry = eng.Registry()
+		}
 		pr.b.SetDigester(digest.New(sp.db, dr, s.run.Ledger, digest.DefaultConfig(), nil, s.log))
 	}
 	sys, _, parts, err := pr.b.SystemFor(visionEnabled)
@@ -801,7 +830,11 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 	if opt.Backlog {
 		from = 0
 	}
-	pr.plan, err = pr.b.Plan(ctx, ctxbuild.BuildSpec{Att: pr.it.AttID, Ses: "ses_replay", NewSession: true, Provider: digestProv, DigestModel: digestModel, Chat: spaceChat, Kind: replayKind,
+	var binding ctxbuild.DigestBinding
+	if pr.binding.WindowFence != nil {
+		binding.WindowFence = pr.binding.WindowFence(digestProv)
+	}
+	pr.plan, err = pr.b.Plan(ctx, ctxbuild.BuildSpec{DigestBinding: binding, Att: pr.it.AttID, Ses: "ses_replay", NewSession: true, Provider: digestProv, DigestModel: digestModel, Chat: spaceChat, Kind: replayKind,
 		FromSeq: from, ToSeq: sp.cut, Triggers: trig, VisionEnabled: visionEnabled,
 		Cutoff: sp.cut, CutoffTime: sp.at, CutoffPublishedAt: core.Millis(sp.at)})
 	if err != nil {
@@ -813,6 +846,9 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 	if err != nil {
 		pr.tracker = nil
 		return pr, "回放额度不足"
+	}
+	if pr.binding.WindowFence != nil {
+		pr.tracker.WindowFence = pr.binding.WindowFence(c.Provider)
 	}
 	return pr, ""
 }
@@ -834,7 +870,7 @@ func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.R
 	}
 	// 工具：回放空间自己的网关，查的是回放空间（截止位置之后的消息不存在）；按候选视觉能力决定是否开放 view_image（IMG-02）
 	// 同时接入回放库自己的记忆服务与隔离批次（M-C07 / AC-7），所有写入与授权仅落在回放库，正式库零变更。
-	visionEnabled := s.run.SupportsVision != nil && s.run.SupportsVision(c.Provider, c.Model)
+	visionEnabled := pr.vision
 	batID := core.NewID("bat")
 	_ = sp.db.Write(ctx, func(tx *store.Tx) error {
 		return store.Insert(ctx, tx, &store.Batch{ID: batID, AttID: att, State: "open", CreatedAt: sp.at})
@@ -891,7 +927,10 @@ func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.R
 	}
 	candConfigDir := filepath.Join(dir, safeName(c.Provider), safeName(c.Name))
 	wsDir := filepath.Join(pr.cdir, "ws")
-	runner := s.run.Runner(candConfigDir, filepath.Join(pr.cdir, "wakes"), wsDir, url, gw.MaxTimeout())
+	runner := pr.binding.Runner(candConfigDir, filepath.Join(pr.cdir, "wakes"), wsDir, url, gw.MaxTimeout())
+	if eng, ok := runner.(*brain.Engine); ok && s.run.Bind != nil {
+		defer eng.Registry().Close()
+	}
 	// 不传 NoPersist：各驱动通过隔离 ConfigDir/WorkDir 与独立回放实例隔离生产目录和常驻池，
 	// 同时保留尝试内跨进程续接能力（Claude/Antigravity 首段格式无效后的第二段 format_fix，C02）。
 	res := runner.Run(ctx, brain.RunSpec{Provider: c.Provider, Wak: "replay", Att: att, Model: c.Model, SystemPrompt: pr.sys, Prompt: built.Prompt,

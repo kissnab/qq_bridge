@@ -276,3 +276,17 @@ func TestDigestEscaped(t *testing.T) {
 		t.Fatalf("%s", p[:min(len(p), 900)])
 	}
 }
+
+func TestDigestCacheConnectionIdentity(t *testing.T) {
+	f := setup(t)
+	d := f.withDigest(sample)
+	_, last := f.backlog(200)
+	spec := BuildSpec{NewSession: true, ToSeq: last, Triggers: []int64{last}}
+	spec.DigestBinding.Identity = "a/1"
+	_, first, _ := f.full(spec)
+	spec.Att, spec.Ses, spec.DigestBinding.Identity = "att_other", "ses_other", "b/2"
+	_, second, _ := f.full(spec)
+	if d.calls != 2 || first.DigestRow().Fingerprint == second.DigestRow().Fingerprint {
+		t.Fatal("stale digest reused")
+	}
+}

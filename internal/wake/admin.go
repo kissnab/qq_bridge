@@ -134,8 +134,9 @@ type BrainStatusView struct {
 
 // BrainStatus 读取当前运行中的大脑驱动、有效概要目标与动态汇总的全部驱动健康状态（API-08）。
 func (o *Orchestrator) BrainStatus(ctx context.Context) (BrainStatusView, error) {
-	snap := o.rt.Snapshot()
-	cfg := o.rt.Config()
+	snap, release := o.rt.Acquire()
+	defer release()
+	cfg := snap.Config()
 	dt := ResolveDigestTarget(snap, cfg)
 
 	sh, err := o.brain.getShared(ctx, o.d.DB)
@@ -147,7 +148,7 @@ func (o *Orchestrator) BrainStatus(ctx context.Context) (BrainStatusView, error)
 		return BrainStatusView{}, err
 	}
 
-	candidates := o.rt.ListDrivers()
+	candidates := append([]string(nil), snap.set.order...)
 	if len(candidates) == 0 {
 		candidates = []string{"claude", "antigravity"}
 	}
@@ -165,12 +166,17 @@ func (o *Orchestrator) BrainStatus(ctx context.Context) (BrainStatusView, error)
 		}
 		v := BrainProviderView{
 			Provider:  p,
-			AllowProd: o.rt.AllowProd(p),
+			AllowProd: snap.Allows(p),
 			State:     ps.State,
 			Reason:    ps.Reason,
 			RetryAt:   ps.RetryAt,
 		}
-		if d, ok := o.rt.Driver(p); ok {
+		if d := snap.Driver(p); d == nil && o.rt.reg != nil {
+			v.State, v.Reason = BrainConfigError, "driver_missing"
+			if p == snap.Provider {
+				eff.State, eff.Reason = v.State, v.Reason
+			}
+		} else if d != nil {
 			v.Registered = true
 			if rerr := d.ReadyCheck(); rerr != nil {
 				v.ReadyErr = rerr.Error()
@@ -195,8 +201,7 @@ func (o *Orchestrator) SwitchBrain(ctx context.Context, target string, overrides
 
 // SetBrainModels 在当前活动驱动上热更新模型配置。
 func (o *Orchestrator) SetBrainModels(ctx context.Context, overrides ModelOverrides, by string) (RuntimeSnapshot, error) {
-	cur := o.rt.Snapshot()
-	return o.rt.Switch(ctx, cur.Provider, overrides, true, by)
+	return o.rt.Switch(ctx, "", overrides, true, by)
 }
 
 // ReloadBrain 按 config.toml 重新加载活动大脑配置。

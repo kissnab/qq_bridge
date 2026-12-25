@@ -35,8 +35,24 @@ type Digester interface {
 	Digest(ctx context.Context, in DigestInput) (DigestOutput, error)
 }
 
+type DigestBinding struct {
+	Driver brain.Driver `json:"-"`
+	Identity string `json:"-"`
+	Gen, ProviderRev int64
+	AllowProd bool
+	WindowFence func(context.Context, *store.Tx) bool `json:"-"`
+}
+
+func (b DigestBinding) CacheKey() string {
+	if b.Identity == "" && b.ProviderRev == 0 {
+		return ""
+	}
+	return fmt.Sprintf("|%d|%s", b.ProviderRev, b.Identity)
+}
+
 // DigestInput 是一次概要运行的输入。System 和 Prompt 在 Plan 中已经固定，原样使用。
 type DigestInput struct {
+	Binding DigestBinding
 	ForAttempt      string // 所属的主尝试，只用于关联和日志
 	Scope           string // 额度范围：积压概要，或回放
 	Provider        string
@@ -195,7 +211,7 @@ func (b *Builder) planDigest(pl *Plan, r *renderer, omitted []store.Message, inj
 	d.inputHash = hash(d.input)
 	src, _ := json.Marshal(d.sources)
 	// 指纹对应实际交给模型的输入：同一内容版本渲染出来也可能不同（说话人、昵称），所以含 input_hash（复核 R1）
-	d.fingerprint = hash([]byte(d.inputHash + "|" + string(src) + "|" + DigestRuleV1 + "|" + dp + "|" + dm))
+	d.fingerprint = hash([]byte(d.inputHash + "|" + string(src) + "|" + DigestRuleV1 + "|" + dp + "|" + dm + pl.spec.DigestBinding.CacheKey()))
 	pl.dg = d
 	if _, ok := injected["digest:"+d.fingerprint]; ok {
 		d.dedup = true
@@ -218,7 +234,7 @@ func (b *Builder) Digest(ctx context.Context, pl *Plan, scope string) (invoked b
 		d.row, d.reason = &row, "CTX_DIGEST_REUSED"
 		return false, nil
 	}
-	out, err := b.dig.Digest(ctx, DigestInput{ForAttempt: pl.spec.Att, Scope: scope, Provider: d.provider, Model: d.model, Independent: d.independent, System: []byte(DigestPromptV1), Prompt: d.input})
+	out, err := b.dig.Digest(ctx, DigestInput{Binding: pl.spec.DigestBinding, ForAttempt: pl.spec.Att, Scope: scope, Provider: d.provider, Model: d.model, Independent: d.independent, System: []byte(DigestPromptV1), Prompt: d.input})
 	var de *DigestError
 	if errors.As(err, &de) {
 		d.reason = de.Reason

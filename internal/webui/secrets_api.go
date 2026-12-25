@@ -10,8 +10,12 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/kissnab/claude_bridge/internal/config"
+	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/ops"
+	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
 var envKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
@@ -67,11 +71,32 @@ func readEnvLines(path string) ([]envLine, os.FileMode, bool, error) {
 	return lines, fi.Mode().Perm(), true, sc.Err()
 }
 
+// Hold the pair lock only for local reads. A ctl call can itself need the lock.
+func (s *Server) lockForRead() (*os.File, error) {
+	p := s.pair()
+	lock, err := p.Lock()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.RecoverLocked(); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
 func (s *Server) handleGetSecrets(w http.ResponseWriter, r *http.Request) {
 	s.fileMu.Lock()
 	defer s.fileMu.Unlock()
 
+	lock, err := s.lockForRead()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "配置锁或备份恢复失败")
+		return
+	}
 	lines, perm, exists, err := readEnvLines(s.envPath())
+	cfg, cfgErr := config.Load(s.configPath())
+	lock.Close()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取 .env 失败："+err.Error())
 		return
@@ -86,7 +111,7 @@ func (s *Server) handleGetSecrets(w http.ResponseWriter, r *http.Request) {
 
 	// 读取 config.toml 中各 API 端点引用的 api_key_env
 	refs := make(map[string][]string)
-	if cfg, err := config.Load(s.configPath()); err == nil {
+	if cfgErr == nil {
 		for _, name := range cfg.APINames() {
 			envName := strings.TrimSpace(cfg.Brain.API[name].APIKeyEnv)
 			if envName != "" {
@@ -180,10 +205,18 @@ func (s *Server) handleSaveSecrets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.savePair(w, nil, nil, req.Updates)
+}
+
+func (s *Server) pair() config.Pair {
+	return config.NewPair(s.configPath(), s.envPath())
+}
+
+func (s *Server) savePair(w http.ResponseWriter, cfg *config.Config, tomlBytes []byte, updates []secretUpdate) {
 	// 严格校验所有更新项
-	opsMap := make(map[string]secretUpdate, len(req.Updates))
-	order := make([]string, 0, len(req.Updates))
-	for _, u := range req.Updates {
+	opsMap := make(map[string]secretUpdate, len(updates))
+	order := make([]string, 0, len(updates))
+	for _, u := range updates {
 		key := strings.TrimSpace(u.Key)
 		if !envKeyRe.MatchString(key) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("键名 %q 非法：只允许大写字母、数字和下划线，且以字母开头", u.Key))
@@ -224,6 +257,55 @@ func (s *Server) handleSaveSecrets(w http.ResponseWriter, r *http.Request) {
 	s.fileMu.Lock()
 	defer s.fileMu.Unlock()
 
+	pair := s.pair()
+	lock, err := pair.Lock()
+	if err != nil {
+		writeError(w, 500, "配置锁不可用")
+		return
+	}
+	defer lock.Close()
+	if err := pair.RecoverLocked(); err != nil {
+		writeError(w, 500, "未完成的配置提交恢复失败")
+		return
+	}
+	cfgPath := s.configPath()
+	// Validate 已检查候选配置的最终绑定。兼容模式还须保护启动时会覆盖磁盘的运行行。
+	if old, rerr := os.ReadFile(cfgPath); rerr == nil && len(old) > 0 {
+		prev, _ := validateRawTOML(old)
+		if cfg != nil {
+			for name, next := range cfg.Brain.API {
+				before, known := prev.Brain.API[name]
+				if !known || next.BaseURL == before.BaseURL || next.APIKeyEnv != before.APIKeyEnv || next.APIKeyEnv == "" {
+					continue
+				}
+				if _, explicit := opsMap[next.APIKeyEnv]; !explicit {
+					sec, err := config.LoadEnv(pair.EnvPath)
+					if err != nil || sec.APIKey(next.APIKeyEnv).Present() {
+						writeError(w, 400, "更换地址时请同时提供新密钥，或使用新的凭证引用")
+						return
+					}
+				}
+			}
+		}
+		if cfg != nil && !cfg.Brain.Roles.IsExplicit() {
+			var row *config.LegacyRuntimeOverride
+			for _, name := range prev.APINames() {
+				if _, kept := cfg.Brain.API[name]; kept {
+					continue
+				}
+				if row == nil {
+					row, _ = s.legacyRuntime()
+					if row == nil {
+						break
+					}
+				}
+				if row.Provider == "api:"+name {
+					writeError(w, http.StatusBadRequest, "brain_runtime 仍引用 "+row.Provider+"，请先切换主聊或同次迁移角色")
+					return
+				}
+			}
+		}
+	}
 	envPath := s.envPath()
 	lines, _, _, err := readEnvLines(envPath)
 	if err != nil {
@@ -266,22 +348,37 @@ func (s *Server) handleSaveSecrets(w http.ResponseWriter, r *http.Request) {
 	if content != "" && !strings.HasSuffix(content, "\n") {
 		content += "\n"
 	}
-	if err := writePreservingInode(envPath, []byte(content), 0o600); err != nil {
-		writeError(w, http.StatusInternalServerError, "写入 .env 失败："+err.Error())
+	id := core.NewID("op")
+	var env []byte
+	if len(updates) > 0 {
+		env = []byte(content)
+	}
+	if err := pair.SaveLocked(id, tomlBytes, env); err != nil {
+		writeError(w, 500, "配置与凭证未能提交，请检查配置、权限和磁盘空间")
 		return
 	}
-	// 用真实 config.LoadEnv 验证可读性与 0600 权限
-	if _, err := config.LoadEnv(envPath); err != nil {
-		writeError(w, http.StatusInternalServerError, "写入后校验 .env 失败："+err.Error())
-		return
+	lock.Close() // bridge takes the same flock before loading
+	result := s.apply(id)
+	out := map[string]any{
+		"ok": true, "updated_keys": order, "op_id": id, "gen": result.Gen,
+		"restart_needed": result.RestartNeeded, "cold_fields": result.ColdFields,
+		"brain_reloaded": result.Applied, "brain_reload_msg": result.Error, "publication": result,
 	}
-	s.log.Info("已更新 .env 凭证", "keys", order)
+	if cfg != nil {
+		ensureNonNilConfigFields(cfg)
+		out["config"], out["raw"] = cfg, string(tomlBytes)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"updated_keys":   order,
-		"restart_needed": s.isRestartNeeded(),
-	})
+func (s *Server) apply(id string) wake.PublishResult {
+	for _, op := range []string{"__apply", "__publication"} {
+		resp, err := ops.CallCtl(s.sockPath(), []string{op, id}, 5*time.Second)
+		if err == nil && resp.Publication != nil && resp.Publication.OpID == id {
+			return *resp.Publication
+		}
+	}
+	return wake.PublishResult{OpID: id, RestartNeeded: true, Error: "bridge 离线或未确认热发布，请按操作 ID 查询"}
 }
 
 func formatEnvKV(k, v string) string {
