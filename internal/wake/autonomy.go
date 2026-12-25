@@ -173,12 +173,16 @@ func (o *Orchestrator) sleep(ctx context.Context, tx *store.Tx, w store.Wake, no
 	return o.decide(ctx, tx, "wake", w.ID, state, "WAKE_QUIET_HOURS", map[string]any{"until": store.Ms(due)})
 }
 
-func (o *Orchestrator) CheckHealthyTx(ctx context.Context, tx *store.Tx) bool {
+func (o *Orchestrator) CheckHealthyTx(ctx context.Context, tx *store.Tx, chat core.ChatKey) bool {
 	snap, err := o.rt.SnapshotTx(ctx, tx)
 	if err != nil {
 		return false
 	}
-	bs, err := o.brain.effectiveIn(ctx, tx, snap.Provider)
+	snap, reason := o.chatRoute(ctx, tx, store.Wake{Kind: KindCheck.Name, Chat: chat}, snap)
+	if reason != "" || !o.rt.usable(snap) {
+		return false
+	}
+	bs, err := o.brain.targetIn(ctx, tx, snap.target())
 	return err == nil && bs.State == BrainHealthy
 }
 

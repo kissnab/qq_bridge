@@ -72,7 +72,7 @@ func TestRelationsCallbackOutsideWriteLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = f.db.Write(f.ctx, func(tx *store.Tx) error {
-		if err := store.Insert(f.ctx, tx, &store.Session{ID: "ses_rel", Chat: f.chat, Provider: "claude", State: "active", Model: f.o.model(f.ctx, f.o.rt.Snapshot()), SystemHash: sysHash, SystemParts: []byte(`{}`), ModelUsage: []byte(`{}`), ClaudeSessionID: "cs", OpenedAt: time.Now(), LastUsedAt: time.Now()}); err != nil {
+		if err := store.Insert(f.ctx, tx, &store.Session{ID: "ses_rel", Chat: f.chat, Provider: "claude", State: "active", Model: f.o.rt.Snapshot().ModelChat, SystemHash: sysHash, SystemParts: []byte(`{}`), ModelUsage: []byte(`{}`), ClaudeSessionID: "cs", OpenedAt: time.Now(), LastUsedAt: time.Now()}); err != nil {
 			return err
 		}
 		return store.Insert(f.ctx, tx, &store.Injection{SesID: "ses_rel", Kind: relations.KindPerson, Key: "qq:20001", Ref: "ver_old", Outcome: "included", At: time.Now()})
@@ -82,7 +82,7 @@ func TestRelationsCallbackOutsideWriteLock(t *testing.T) {
 	}
 	err = f.db.Write(f.ctx, func(tx *store.Tx) error {
 		snap := f.o.rt.Snapshot()
-		_, _, _, err := f.o.chooseSession(f.ctx, tx, f.chat, snap.Provider, f.o.model(f.ctx, snap), sysHash, parts)
+		_, _, _, err := f.o.chooseSession(f.ctx, tx, f.chat, snap.Provider, snap.ModelChat, sysHash, parts)
 		return err
 	})
 	if err != nil {

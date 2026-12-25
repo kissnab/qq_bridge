@@ -52,6 +52,7 @@ func (b DigestBinding) CacheKey() string {
 
 // DigestInput 是一次概要运行的输入。System 和 Prompt 在 Plan 中已经固定，原样使用。
 type DigestInput struct {
+	Background bool // 后台摘要没有主尝试代为检查和报告连接状态
 	Binding DigestBinding
 	ForAttempt      string // 所属的主尝试，只用于关联和日志
 	Scope           string // 额度范围：积压概要，或回放

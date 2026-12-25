@@ -618,6 +618,19 @@ func (l *Ledger) SettleAttempt(ctx context.Context, att string) error {
 	})
 }
 
+// BindWindow 在驱动开始运行前绑定连接修订和健康版本。过期事件不更新窗口，
+// 已发生的用量仍按本次预留正常结算。
+func (t *Tracker) BindWindow(current func(context.Context, *store.Tx) bool, ver int64) {
+	provider := t.provider
+	t.WindowFence = func(ctx context.Context, tx *store.Tx) bool {
+		if current != nil && !current(ctx, tx) {
+			return false
+		}
+		ps, _, err := store.Get[store.BrainProviderState](ctx, tx, "provider = ?", provider)
+		return err == nil && ps.Ver == ver
+	}
+}
+
 // RateLimit 保存限流使用率事件（00 §6.2）：每个驱动和窗口一行；没有使用率就不更新使用率，不当作 0。
 func (t *Tracker) RateLimit(ctx context.Context, _ int, rep brain.RateLimitReport) {
 	t.l.saveRateLimitReport(ctx, t.provider, t.att, rep, t.WindowFence)

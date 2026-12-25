@@ -123,8 +123,8 @@ func TestRuntimeSwitchBlockedByLeaseAndIsolation(t *testing.T) {
 	if err := rt.Init(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	f.o.rt = rt
-	f.o.brain.rt = rt
+	f.o.rt, f.o.brain = rt, rt.states
+	initial := rt.Snapshot()
 
 	// A(claude) 上存在 probe_att 时禁止切换
 	_ = f.db.Write(f.ctx, func(tx *store.Tx) error {
@@ -156,6 +156,7 @@ func TestRuntimeSwitchBlockedByLeaseAndIsolation(t *testing.T) {
 		t.Fatalf("expected antigravity effective state healthy while claude is auth_failed, got %+v", eff)
 	}
 
+	other := rt.Snapshot()
 	// 切回 A(claude) 后恢复到 A 自己的 auth_failed，且 /check 通过后因 Pro rejected 恢复到 limited
 	if _, err := rt.Switch(f.ctx, "claude", ModelOverrides{}, false, "ops"); err != nil {
 		t.Fatal(err)
@@ -177,12 +178,12 @@ func TestRuntimeSwitchBlockedByLeaseAndIsolation(t *testing.T) {
 		t.Fatalf("expected claude auth_failed recovery with active rejected window to land on limited, got %+v", eff)
 	}
 
-	// Gen fencing：gen=1 的晚到错误不能把 gen=3 的 claude 重新打坏；但 gen=2 的 antigravity 失败可以记到 antigravity 行
-	f.o.reportClass(f.ctx, "claude", 1, brain.ErrAuth, time.Time{})
+	// 状态版本围栏：gen=1 的晚到错误不能把 gen=3 的 claude 重新打坏；但 gen=2 的 antigravity 失败可以记到 antigravity 行
+	f.o.reportClass(f.ctx, initial, brain.ErrAuth, time.Time{})
 	if eff, _ := f.o.brain.Get(f.ctx); eff.State != BrainLimited {
 		t.Fatalf("stale gen=1 error poisoned gen=3 claude: %+v", eff)
 	}
-	f.o.reportClass(f.ctx, "antigravity", 2, brain.ErrAuth, time.Time{})
+	f.o.reportClass(f.ctx, other, brain.ErrAuth, time.Time{})
 	if ps, _ := f.o.brain.GetProvider(f.ctx, "antigravity"); ps.State != BrainAuthFailed {
 		t.Fatalf("expected failure for non-active provider antigravity to be recorded on its row, got %+v", ps)
 	}

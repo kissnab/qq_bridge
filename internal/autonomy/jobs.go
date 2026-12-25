@@ -382,7 +382,7 @@ func (s *Service) Check(ctx context.Context, j store.Job) error {
 					return err
 				}
 			}
-			if floorCode != "" || !s.Wake.CheckHealthyTx(ctx, tx) {
+			if floorCode != "" || !s.Wake.CheckHealthyTx(ctx, tx, j.Chat) {
 				return deferTo(next, "CHECK_GUARANTEE_DEFERRED")
 			}
 		}

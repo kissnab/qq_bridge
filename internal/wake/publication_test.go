@@ -80,7 +80,7 @@ func hotRuntime(t *testing.T, f *fx) (*RuntimeStore, config.Pair) {
 	if err := rt.Init(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	f.o.rt, f.o.brain.rt = rt, rt
+	f.o.rt, f.o.brain = rt, rt.states
 	return rt, pair
 }
 

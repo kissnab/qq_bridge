@@ -143,7 +143,7 @@ func (o *Orchestrator) BrainStatus(ctx context.Context) (BrainStatusView, error)
 	if err != nil {
 		return BrainStatusView{}, err
 	}
-	eff, err := o.brain.effectiveIn(ctx, o.d.DB, snap.Provider)
+	eff, err := o.brain.targetIn(ctx, o.d.DB, snap.target())
 	if err != nil {
 		return BrainStatusView{}, err
 	}

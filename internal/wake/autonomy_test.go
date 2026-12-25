@@ -17,19 +17,30 @@ type nightClock struct{ at time.Time }
 
 func (c nightClock) Now() time.Time { return c.at }
 
+func (f *fx) installRuntime(cfg config.Config, reg *brain.Registry) {
+	f.t.Helper()
+	rt := NewRuntimeStore(f.db, cfg, reg, f.o.d.Ledger, f.o.d.Clock, nil)
+	if err := rt.Init(f.ctx); err != nil {
+		f.t.Fatal(err)
+	}
+	f.o.rt, f.o.brain = rt, rt.states
+}
+
 func autonomyFixture(t *testing.T) *fx {
 	f := setup(t)
-	for _, cfg := range []*config.Config{&f.o.rt.cfg, &f.o.rt.snap.set.cfg} {
-		a := &cfg.Autonomy
-		a.Enabled, a.AttentionEnabled, a.PlansEnabled, a.FreeTimeEnabled = true, true, true, true
-	}
+	cfg := f.o.rt.Config()
+	a := &cfg.Autonomy
+	a.Enabled, a.AttentionEnabled, a.PlansEnabled, a.FreeTimeEnabled = true, true, true, true
+	f.installRuntime(cfg, nil)
 	return f
 }
 
 func TestQuietGate(t *testing.T) {
 	f := autonomyFixture(t)
-	s := &f.o.rt.snap.set.cfg.Schedule
+	cfg := f.o.rt.Config()
+	s := &cfg.Schedule
 	s.Enabled = true
+	f.installRuntime(cfg, nil)
 	now := time.Date(2026, 12, 20, 1, 0, 0, 0, shanghai)
 	f.o.d.Clock = nightClock{now}
 	end := now.Add(6*time.Hour + 30*time.Minute)
@@ -46,10 +57,12 @@ func TestQuietGate(t *testing.T) {
 		t.Fatal("mention bypass")
 	}
 	s.QuietAllowMentions = true
+	f.installRuntime(cfg, nil)
 	if f.o.quiet(f.ctx, nil, mention, now) {
 		t.Fatal("allowed mention blocked")
 	}
 	s.QuietAllowMentions = false
+	f.installRuntime(cfg, nil)
 	for _, expired := range []bool{true, false} {
 		req := Request{Chat: f.chat, Kind: KindPlan.Name}
 		if expired {
@@ -164,7 +177,7 @@ func TestProBrakeQueue(t *testing.T) {
 			WindowName: "five_hour", Status: "allowed", Utilization: &tc.util, ResetsAt: time.Now().Add(time.Hour),
 		})
 		snap := f.o.rt.Snapshot()
-		if tc.util == .62 && f.o.model(f.ctx, snap) != snap.ModelChatLow {
+		if got, reason := f.admit(); tc.util == .62 && (reason != "" || got.ModelChat != snap.ModelChatLow) {
 			t.Fatal("expected low model")
 		}
 		r, err := f.o.Enqueue(f.ctx, Request{Kind: tc.kind, Chat: f.chat})
@@ -179,10 +192,9 @@ func TestProBrakeQueue(t *testing.T) {
 
 func TestCheckReadsButCannotSpeak(t *testing.T) {
 	f := setup(t, ok("不应外发"))
-	for _, cfg := range []*config.Config{&f.o.rt.cfg, &f.o.rt.snap.set.cfg} {
-		cfg.Autonomy.Enabled = true
-		cfg.Autonomy.AttentionEnabled = true
-	}
+	cfg := f.o.rt.Config()
+	cfg.Autonomy.Enabled, cfg.Autonomy.AttentionEnabled = true, true
+	f.installRuntime(cfg, nil)
 	f.chat = core.GroupChat(30001)
 	if err := f.db.Write(f.ctx, func(tx *store.Tx) error {
 		if _, err := tx.EnsureChat(f.ctx, f.chat, core.ChatGroup, "", time.Now()); err != nil {
@@ -234,10 +246,7 @@ func TestFixGateChecksWindowByKind(t *testing.T) {
 		if (err != nil) != tc.stop || f.o.FixGateFor(f.ctx, "claude") == nil {
 			t.Fatal(tc, err)
 		}
-		f.o.rt.reg = brain.NewRegistry(&stubDriver{name: "claude"})
-		if err := f.o.rt.Init(f.ctx); err != nil {
-			t.Fatal(err)
-		}
+		f.installRuntime(f.o.rt.Config(), brain.NewRegistry(&stubDriver{name: "claude"}))
 		if err := f.o.fixGateFor(f.ctx, "claude", "att_fix", tc.kind); err != nil {
 			t.Fatal("driver without a rate limit window", err)
 		}

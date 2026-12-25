@@ -136,12 +136,37 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 	now := s.Clock.Now()
 	rt, releaseRuntime := s.acquireRuntime()
 	defer releaseRuntime()
+	r.Scale = "full"
+	if s.Ledger != nil {
+		for _, scope := range []usage.Scope{usage.ScopeReflection, usage.ScopeTotal} {
+			left, err := s.Ledger.Available(ctx, scope)
+			if err != nil {
+				return err
+			}
+			if left < 280000 {
+				r.Scale = "compact"
+			}
+		}
+	}
+	role := "reflection"
+	if r.Scale == "compact" {
+		role = "reflection_compact"
+	}
+	rt = rt.ForRole(role)
 	p, _, err := store.Get[store.Pause](ctx, s.DB, "id=1")
 	if err != nil {
 		return err
 	}
 	brake := p.Until.After(now)
-	brainDown := s.Runtime != nil && !s.Runtime.AllowProd(rt.Provider)
+	brainDown := false
+	if s.Runtime != nil {
+		if err := s.DB.Write(ctx, func(tx *store.Tx) error {
+			brainDown = !s.Runtime.BindHealthyTx(ctx, tx, &rt)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	if !brake && !brainDown && s.Gate != nil {
 		if gerr := classifyGateErr(s.Gate(ctx, rt.Provider)); gerr != nil {
 			switch {
@@ -154,23 +179,12 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 			}
 		}
 	}
-	if s.Ledger != nil {
-		if rt.Capabilities(rt.Provider).SupportsRateLimitWindow {
-			pro, err := s.Ledger.Pro(ctx, rt.Provider)
-			if err != nil {
-				return err
-			}
-			brake = brake || pro.Rejected || pro.Utilization >= .75
+	if !brainDown && s.Ledger != nil && rt.Capabilities(rt.Provider).SupportsRateLimitWindow {
+		pro, err := s.Ledger.Pro(ctx, rt.Provider)
+		if err != nil {
+			return err
 		}
-		for _, scope := range []usage.Scope{usage.ScopeReflection, usage.ScopeTotal} {
-			left, err := s.Ledger.Available(ctx, scope)
-			if err != nil {
-				return err
-			}
-			if left < 280000 {
-				r.Scale = "compact"
-			}
-		}
+		brake = brake || pro.Rejected || pro.Utilization >= .75
 	}
 	if brake || (!force && expired(r, now)) {
 		return s.DB.Write(ctx, func(tx *store.Tx) error {
@@ -198,7 +212,7 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 		err = s.phases(ctx, r, &x, rt, force)
 	}
 	if err == nil {
-		err = s.publish(ctx, r, x)
+		err = s.publish(ctx, r, x, rt)
 	}
 	if err == nil {
 		return nil
@@ -207,6 +221,12 @@ func (s *Service) run(ctx context.Context, day string, force bool) error {
 	cleanup := s.DB.Write(c, func(tx *store.Tx) error {
 		if _, e := store.Update[store.Batch](c, tx, map[string]any{"state": "discarded"}, "bat_id=? AND state='open'", r.BatID); e != nil {
 			return e
+		}
+		if s.Runtime != nil {
+			cur, e := s.Runtime.SnapshotTx(c, tx)
+			if e != nil || cur.Gen != rt.Gen {
+				err = errBrainDown
+			}
 		}
 		if errors.Is(err, errBrake) {
 			return s.deferRun(c, tx, r, force, brakeDeferDelay, "REFLECT_DEFERRED_BRAKE")
@@ -353,15 +373,15 @@ func estimate(sys, prompt []byte) int64 {
 }
 
 func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, k wake.Kind, rt wake.RuntimeSnapshot, sys, prompt []byte, next int64, force bool) error {
+	if s.Runtime != nil && s.Runtime.Snapshot().Gen != rt.Gen {
+		return errBrainDown
+	}
 	if s.Slot != nil {
 		release, err := s.Slot(ctx)
 		if err != nil {
 			return err
 		}
 		defer release()
-	}
-	if s.Runtime != nil && (!s.Runtime.AllowProd(rt.Provider) || s.Runtime.Snapshot().Gen != rt.Gen) {
-		return fmt.Errorf("复盘驱动不可用: %w", errBrainDown)
 	}
 	self := k.Name == wake.KindReflectionSelf.Name
 	aud := audience(r)
@@ -416,21 +436,18 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 		NoPersist: true, MaxTurns: 42, Deadline: s.Clock.Now().Add(5*time.Minute)}
 	if r.Scale == "compact" {
 		open.MaxCalls, spec.MaxTurns = 12, 14
-		if rt.ModelChatLow != "" {
-			spec.Model = rt.ModelChatLow
-		}
 	}
-	tracker, err := s.reserve(ctx, r, rt.Provider, att, k.Scope, estimate(sys, prompt), next, force)
+	tracker, err := s.reserve(ctx, r, &rt, att, k.Scope, estimate(sys, prompt), next, force)
 	if err != nil {
 		return err
 	}
 	if tracker != nil {
-		tracker.WindowFence = rt.WindowFence(rt.Provider)
+		rt.BindTracker(tracker)
 	}
-	return s.invoke(ctx, open, spec, tracker)
+	return s.invoke(ctx, open, spec, tracker, rt)
 }
 
-func (s *Service) invoke(ctx context.Context, open gateway.OpenSpec, spec brain.RunSpec, tracker *usage.Tracker) error {
+func (s *Service) invoke(ctx context.Context, open gateway.OpenSpec, spec brain.RunSpec, tracker *usage.Tracker, rt wake.RuntimeSnapshot) error {
 	att := open.Att
 	if tracker != nil {
 		open.Usage, spec.Usage = tracker, tracker
@@ -441,6 +458,9 @@ func (s *Service) invoke(ctx context.Context, open gateway.OpenSpec, spec brain.
 		return s.Brain.Run(ctx, spec)
 	}()
 	wake.RecordRuns(ctx, s.DB, att, res)
+	if s.Runtime != nil {
+		s.Runtime.ReportResult(ctx, rt, res)
+	}
 	if tracker != nil {
 		if err := tracker.Settle(context.WithoutCancel(ctx)); err != nil {
 			return err
@@ -452,7 +472,8 @@ func (s *Service) invoke(ctx context.Context, open gateway.OpenSpec, spec brain.
 	if open.Kind == core.JobFreeTime && !res.Delivered() {
 		return errors.New("自由时间未交付")
 	}
-	if open.Kind != core.JobFreeTime && !res.OK && (res.ErrorClass == brain.ErrProxyUnavailable || res.ErrorClass == brain.ErrRateLimited) {
+	if open.Kind != core.JobFreeTime && !res.OK && (res.ErrorClass == brain.ErrProxyUnavailable || res.ErrorClass == brain.ErrRateLimited ||
+		res.ErrorClass == brain.ErrAuth || res.ErrorClass == brain.ErrConfig || res.ErrorClass == brain.ErrMCPUnavailable || res.ErrorClass == brain.ErrSpawnFailed) {
 		return fmt.Errorf("%s 运行失败 %s: %w", open.Kind, res.ErrorClass, errBrainDown)
 	}
 	if !res.OK || open.Kind != core.JobFreeTime && len([]rune(strings.TrimSpace(res.Text))) > 1000 {
@@ -472,8 +493,11 @@ func (s *Service) commitMemories(ctx context.Context, tx *store.Tx, ses, att str
 	return s.Memory.CommitDeliveredMemoriesTx(ctx, tx, ses, att, a, bat, ms, now)
 }
 
-func (s *Service) publish(ctx context.Context, r store.ReflectionRun, x Snapshot) error {
+func (s *Service) publish(ctx context.Context, r store.ReflectionRun, x Snapshot, rt wake.RuntimeSnapshot) error {
 	return s.DB.Write(ctx, func(tx *store.Tx) error {
+		if s.Runtime != nil && !s.Runtime.BindHealthyTx(ctx, tx, &rt) {
+			return errBrainDown
+		}
 		now := s.Clock.Now()
 		if err := memory.DefaultWriteFence(r.BatID) (ctx, tx, ""); err != nil {
 			return err
@@ -653,13 +677,17 @@ func (s *Service) deferRun(ctx context.Context, tx *store.Tx, r store.Reflection
 }
 
 // 获取槽位后复查驱动，并在预留事务中检查暂停、Pro 和两个阶段的最低额度。
-func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, provider, att string, scope usage.Scope, input, next int64, force bool) (*usage.Tracker, error) {
+func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, rt *wake.RuntimeSnapshot, att string, scope usage.Scope, input, next int64, force bool) (*usage.Tracker, error) {
+	provider := rt.Provider
 	var gateErr error
 	if s.Gate != nil {
 		gateErr = classifyGateErr(s.Gate(ctx, provider))
 	}
 	var tracker *usage.Tracker
 	err := s.DB.Write(ctx, func(tx *store.Tx) error {
+		if s.Runtime != nil && !s.Runtime.BindHealthyTx(ctx, tx, rt) {
+			return errBrainDown
+		}
 		p, _, err := store.Get[store.Pause](ctx, tx, "id=1")
 		if err != nil {
 			return err
@@ -671,7 +699,7 @@ func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, provider, 
 		if s.Ledger == nil {
 			return gateErr
 		}
-		if s.Runtime.Capabilities(provider).SupportsRateLimitWindow {
+		if rt.Capabilities(provider).SupportsRateLimitWindow {
 			pro, err := s.Ledger.ProIn(ctx, tx, provider)
 			if err != nil {
 				return err

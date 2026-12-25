@@ -328,7 +328,7 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 				if v.Effective.Reason != "" {
 					fmt.Fprintf(&sb, ":%s", v.Effective.Reason)
 				}
-				fmt.Fprintf(&sb, "）\n模型：chat=%s low=%s digest=%s check=%s",
+				fmt.Fprintf(&sb, "）\n主聊连接投影（实际目标见角色配置）：chat=%s low=%s digest=%s check=%s",
 					v.Runtime.ModelChat, v.Runtime.ModelChatLow, v.Runtime.ModelDigest, v.Runtime.ModelCheck)
 				if v.DigestProvider != "" && (v.DigestProvider != v.Runtime.Provider || (v.DigestModel != "" && v.DigestModel != v.Runtime.ModelDigest)) {
 					fmt.Fprintf(&sb, "\n概要：%s -> %s", v.DigestProvider, v.DigestModel)

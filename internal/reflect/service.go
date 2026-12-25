@@ -68,7 +68,7 @@ func (s *Service) runtime() wake.RuntimeSnapshot {
 	if s.Runtime != nil {
 		return s.Runtime.Snapshot()
 	}
-	return wake.RuntimeSnapshot{Provider: "claude", ModelChat: s.Config.Brain.Claude.ModelChat, ModelDigest: s.Config.Brain.Claude.ModelDigest}
+	return wake.RuntimeSnapshot{Provider: "claude", ModelChat: s.Config.Brain.Claude.ModelChat, ModelChatLow: s.Config.Brain.Claude.ModelChatLow, ModelDigest: s.Config.Brain.Claude.ModelDigest}
 }
 
 func (s *Service) ScheduleSummary(ctx context.Context, tx *store.Tx, ses string) error {

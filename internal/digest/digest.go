@@ -151,9 +151,9 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 		gateOutcome = wake.DigestGateOutcome{NoWriteback: true}
 		completed   bool
 	)
-	if in.Independent && isProd && s.State != nil {
+	if (in.Independent || in.Background || in.Binding.Gen > 0) && isProd && s.State != nil {
 		var ok bool
-		lease, ok = s.State.AcquireDigestGate(ctx, prov, in.Binding.Gen, in.Binding.ProviderRev)
+		lease, ok = s.State.AcquireDigestTarget(ctx, prov, in.Model, in.Binding.Gen, in.Binding.ProviderRev)
 		if !ok {
 			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_SKIPPED", "", prov, time.Time{}, false)
 		}
@@ -195,7 +195,11 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	if in.Timeout > 0 {
 		timeout = in.Timeout
 	}
-	tracker.WindowFence = in.Binding.WindowFence
+	if hasGate {
+		tracker.BindWindow(in.Binding.WindowFence, lease.StartVer)
+	} else {
+		tracker.WindowFence = in.Binding.WindowFence
+	}
 	res := s.runner.Run(ctx, brain.RunSpec{Driver: drv, Provider: prov, Wak: "digest", Att: runID, Model: in.Model, SystemPrompt: in.System, Prompt: in.Prompt,
 		Deadline: s.clock.Now().Add(timeout), MaxTurns: 1, Usage: tracker, Raw: true, NoPersist: true, MaxOutputTokens: s.cfg.OutCap})
 	// 同一个收尾：运行记录、结算。账本结算只看 Delivered / UsageKnown（R2-b）。
@@ -228,7 +232,7 @@ func (s *Service) Digest(ctx context.Context, in ctxbuild.DigestInput) (ctxbuild
 	case res.ErrorClass == brain.ErrAuth, res.ErrorClass == brain.ErrRateLimited, res.ErrorClass == brain.ErrProxyUnavailable:
 		// 独立概要故障已由 FinishDigestGate 隔离写回 brain_provider_states[B]，不阻断主聊天 A（Shared=""）；
 		// 同驱动概要按 04 §4.7.6 返回 Shared 故障，阻断注定失败的主请求。
-		if in.Independent {
+		if in.Independent || in.Background {
 			return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", "", prov, res.RetryAt, invoked)
 		}
 		return ctxbuild.DigestOutput{}, fail("CTX_DIGEST_FAILED", res.ErrorClass, prov, res.RetryAt, invoked)

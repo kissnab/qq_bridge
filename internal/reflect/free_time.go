@@ -67,8 +67,10 @@ func (s *Service) freeInput(ctx context.Context, log *visibility.ExposureLog) ([
 }
 
 func (s *Service) runFree(ctx context.Context) error {
+	ctx = core.WithoutQQ(ctx)
 	rt, releaseRuntime := s.acquireRuntime()
 	defer releaseRuntime()
+	rt = rt.ForRole("free_time")
 	att, wak, bat := core.NewID("att"), core.NewID("wak"), core.NewID("bat")
 	sys, err := os.ReadFile(s.Config.Paths.Identity)
 	if err != nil {
@@ -113,16 +115,7 @@ func (s *Service) runFree(ctx context.Context) error {
 		if p.Until.After(now) {
 			return skip("WAKE_PAUSED")
 		}
-		if s.Runtime != nil {
-			cur, err := s.Runtime.SnapshotTx(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if cur.Gen != rt.Gen || !s.Runtime.AllowProd(rt.Provider) {
-				return skip("WAKE_BRAIN_DOWN")
-			}
-		}
-		if gateErr != nil {
+		if gateErr != nil || s.Runtime != nil && !s.Runtime.BindHealthyTx(ctx, tx, &rt) {
 			return skip("WAKE_BRAIN_DOWN")
 		}
 		log := visibility.ExposureLog{Ctx: ctx, Tx: tx, Att: att, At: now}
@@ -156,9 +149,9 @@ func (s *Service) runFree(ctx context.Context) error {
 	spec := brain.RunSpec{Driver: rt.Driver(rt.Provider), Provider: rt.Provider, Wak: wak, Att: att, Model: rt.ModelChat, SystemPrompt: sys,
 		Prompt: prompt, Raw: true, NoPersist: true, MaxTurns: 14, Deadline: s.Clock.Now().Add(5*time.Minute)}
 	if tracker != nil {
-		tracker.WindowFence = rt.WindowFence(rt.Provider)
+		rt.BindTracker(tracker)
 	}
-	err = s.invoke(ctx, open, spec, tracker)
+	err = s.invoke(ctx, open, spec, tracker, rt)
 	if err == nil {
 		err = s.publishFree(ctx, bat, wak, notices)
 	}

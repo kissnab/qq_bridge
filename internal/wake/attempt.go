@@ -62,7 +62,7 @@ func (o *Orchestrator) execute(ctx context.Context, w store.Wake, firstAtt strin
 			}
 		}
 		if ctx.Err() != nil || g != "" {
-			o.brain.endProbe(ctx, snap.Provider, attID, probeNone)
+			o.brain.endProbe(ctx, snap.Provider, attID, probeNone, snap)
 			if snap.release != nil {
 				snap.release()
 			}
@@ -76,7 +76,7 @@ func (o *Orchestrator) execute(ctx context.Context, w store.Wake, firstAtt strin
 		out, class, delay := func() (outcome, string, time.Duration) {
 			defer snap.release()
 			out, class, delay := o.attempt(ctx, w, seq, attID, snap)
-			o.brain.endProbe(ctx, snap.Provider, attID, probeResult(out, class))
+			o.brain.endProbe(ctx, snap.Provider, attID, probeResult(out, class), snap)
 			return out, class, delay
 		}()
 		switch out {
@@ -119,7 +119,7 @@ func (o *Orchestrator) execute(ctx context.Context, w store.Wake, firstAtt strin
 // classOutcome 是 03 §8 的表。
 func (o *Orchestrator) classOutcome(c brain.ErrorClass) (outcome, string, time.Duration, time.Time) {
 	switch c {
-	case brain.ErrConfig, brain.ErrSpawnFailed:
+	case brain.ErrConfig, "model_error", brain.ErrSpawnFailed:
 		return outDefer, BrainConfigError, 0, time.Time{}
 	case brain.ErrDeliveryRecordFailed:
 		return outDefer, "", o.d.Config.DeliveryRetry, time.Time{}
@@ -143,15 +143,6 @@ func (o *Orchestrator) classOutcome(c brain.ErrorClass) (outcome, string, time.D
 		return outRetry, "", o.d.Config.BackoffDefault, time.Time{}
 	}
 	return outAbandon, "", 0, time.Time{} // invalid_output、max_turns、over_budget
-}
-
-func (o *Orchestrator) model(ctx context.Context, snap RuntimeSnapshot) string {
-	if o.d.Ledger != nil && snap.Capabilities(snap.Provider).SupportsRateLimitWindow {
-		if p, err := o.d.Ledger.Pro(ctx, snap.Provider); err == nil && usage.Tier(p.Utilization) >= 0.6 {
-			return snap.ModelChatLow // P-25
-		}
-	}
-	return snap.ModelChat
 }
 
 // chooseSession 选择恢复还是新建（03 §6.2）。返回会话和关闭原因（新建时）。
@@ -279,7 +270,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if w.Kind == KindCheck.Name && w.Priority == 5 {
 		k.Scope = usage.ScopeCheckFloor
 	}
-	model := o.model(ctx, snap)
+	model := snap.ModelChat
 	visionEnabled := SupportsVision(snap.Config(), snap.Provider, model)
 	sys, sysHash, parts, err := o.d.Builder.SystemFor(visionEnabled)
 	if err != nil {
@@ -343,7 +334,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	}
 	readOnlyCheck := false
 	if w.Kind == KindCheck.Name {
-		cfg := o.rt.Config()
+		cfg := snap.Config()
 		if !cfg.Autonomy.ActiveSendEnabled || !allowed(w.Chat, cfg.Autonomy.ActiveSendAllowChats) || !QuietUntil(cfg.Schedule, o.d.Clock.Now()).IsZero() {
 			readOnlyCheck = true
 		} else if ro, ok := o.d.Active.(interface {
@@ -385,7 +376,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		}
 		return outDefer, "budget", time.Minute
 	}
-	tracker.WindowFence = snap.WindowFence(snap.Provider)
+	snap.BindTracker(tracker)
 	// release 结束一次还没启动主运行的尝试：没有用量，结算即释放预留
 	release := func(reason string) {
 		o.endAttempt(ctx, att, bat, "", reason, false, false)
@@ -402,30 +393,19 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		case errors.As(derr, &de) && de.Shared != "":
 			// 共享故障（认证、限额、代理）：按已有规则报告大脑状态，不再发一个明知会被拒绝的主请求（04 §4.7.6）
 			release("DIGEST_SHARED_FAULT")
-			_, _, delay := o.reportClass(ctx, snap.Provider, snap.Gen, de.Shared, de.RetryAt)
+			_, _, delay := o.reportClass(ctx, snap, de.Shared, de.RetryAt)
 			return outDefer, string(de.Shared), delay
 		case derr != nil:
 			o.d.Log.Error("积压概要出错，按没有概要继续", "att", att.ID, "err", derr)
 		}
 		if invoked { // 概要实际调用过模型：启动主运行之前再看一次闸门
-			gated := o.fixGateBound(ctx, snap.Provider, att.ID, snap.Capabilities(snap.Provider)) != nil
-			proBrake := false
-			if snap.Capabilities(snap.Provider).SupportsRateLimitWindow {
-				if p, err := o.d.Ledger.Pro(ctx, snap.Provider); err == nil {
-					if !isActive(w.Kind) && (p.Rejected || usage.Tier(p.Utilization) >= 0.9) {
-						gated = true
-					} else if brake(w.Kind, p) || (usage.Tier(p.Utilization) >= .6 && model != snap.ModelChatLow) {
-						proBrake = true
-					}
+			if err := o.recheck(ctx, w, att.ID, snap); err != nil {
+				if isActive(w.Kind) && err.Error() == "WAKE_PRO_BRAKE" {
+					release("WAKE_PRO_BRAKE")
+					return outDefer, "WAKE_PRO_BRAKE", 0
 				}
-			}
-			if gated {
 				release("WAKE_GATED_AFTER_DIGEST")
 				return outDefer, string(brain.ErrGated), 0
-			}
-			if proBrake {
-				release("WAKE_PRO_BRAKE")
-				return outDefer, "WAKE_PRO_BRAKE", 0
 			}
 		}
 	}
@@ -468,7 +448,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		if typ, _, _ := core.ParseChat(w.Chat); typ == core.ChatGroup && o.enabled(KindCheck.Name, w.Chat) {
 			allowed = append(allowed, "attention_set")
 		}
-		if o.enabled(KindPlan.Name, w.Chat) || o.d.Identity.IsMaintainerChat(w.Chat) && o.rt.Config().Autonomy.Enabled && o.rt.Config().Autonomy.PlansEnabled {
+		if o.enabled(KindPlan.Name, w.Chat) || o.d.Identity.IsMaintainerChat(w.Chat) && snap.Config().Autonomy.Enabled && snap.Config().Autonomy.PlansEnabled {
 			allowed = append(allowed, "plan_create", "plan_update", "plan_cancel", "plan_list")
 		}
 		aud := o.buildAudience(ctx, w, ses.ID)
@@ -516,7 +496,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	res := o.d.Brain.Run(ctx, brain.RunSpec{Driver: snap.Driver(snap.Provider), Wak: w.ID, Att: att.ID, Provider: snap.Provider, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
 		Prompt: promptBytes, InlineImages: inlineImgs, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: tools, Token: token,
 		Refs: o.d.Builder.NewResolver(ctx, att.ID, ses.ID, w.Chat, built.ManifestID), ChineseContext: built.Chinese, Usage: tracker,
-		BeforeFix: func(ctx context.Context) error { return o.fixGateBound(ctx, snap.Provider, att.ID, snap.Capabilities(snap.Provider), w.Kind) },
+		BeforeFix: func(ctx context.Context) error { return o.fixGateBound(ctx, snap.target(), att.ID, snap.Capabilities(snap.Provider), w.Kind) },
 		BeforeDeliver: func(ctx context.Context, run int) error {
 			return o.d.DB.Write(ctx, func(tx *store.Tx) error {
 				if err := o.checkGate(ctx, tx, w); err != nil {
@@ -608,7 +588,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if class == "shutdown" {
 		return outDefer, "shutdown", 0
 	}
-	out, _, delay := o.reportClass(ctx, snap.Provider, snap.Gen, class, res.RetryAt)
+	out, _, delay := o.reportClass(ctx, snap, class, res.RetryAt)
 	if class == brain.ErrSessionLost {
 		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 			_, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "lost"}, "ses_id = ?", ses.ID)
@@ -988,14 +968,15 @@ func RecordRuns(ctx context.Context, db *store.DB, att string, res brain.Result)
 // fixGateFor 是校正运行的条件（03 §5.1）：没有全局暂停；对应驱动仍是 healthy，或者 limited 并且这次尝试持有探测租约。
 // 剩余时间、轮数和预留由 05 和账本检查。
 func (o *Orchestrator) fixGateFor(ctx context.Context, provider, att string, kinds ...string) error {
-	return o.fixGateBound(ctx, provider, att, o.rt.Capabilities(provider), kinds...)
+	return o.fixGateBound(ctx, modelKey{provider: provider}, att, o.rt.Capabilities(provider), kinds...)
 }
 
-func (o *Orchestrator) fixGateBound(ctx context.Context, provider, att string, caps brain.Capabilities, kinds ...string) error {
+func (o *Orchestrator) fixGateBound(ctx context.Context, key modelKey, att string, caps brain.Capabilities, kinds ...string) error {
 	if o.Paused(ctx) {
 		return errors.New("WAKE_PAUSED")
 	}
-	bs, err := o.brain.effectiveIn(ctx, o.d.DB, provider)
+	provider := key.provider
+	bs, err := o.brain.targetIn(ctx, o.d.DB, key)
 	if err != nil {
 		return err
 	}
@@ -1043,28 +1024,11 @@ func (o *Orchestrator) ReflectionGate(ctx context.Context, provider string) erro
 }
 
 // reportClass 按错误类别更新大脑状态（03 §8、05 §6.3、API-07），返回尝试的结果和延期时长。主运行和同驱动概要共享故障都走这里。
-func (o *Orchestrator) reportClass(ctx context.Context, provider string, gen int64, class brain.ErrorClass, hintRetryAt time.Time) (outcome, string, time.Duration) {
-	out, bstate, delay, retryAt := o.classOutcome(class)
-	if bstate == "" {
-		return out, bstate, delay
+func (o *Orchestrator) reportClass(ctx context.Context, snap RuntimeSnapshot, class brain.ErrorClass, hintRetryAt time.Time) (outcome, string, time.Duration) {
+	out, bstate, delay, _ := o.classOutcome(class)
+	if bstate != "" {
+		o.brain.reportBound(ctx, snap, class, hintRetryAt)
 	}
-	if bstate == BrainGatewayDown {
-		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error { return o.brain.ReportShared(ctx, tx, bstate, string(class)) })
-		return out, bstate, delay
-	}
-	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
-		// 代际屏障：切走再切回同一驱动（gen 已递增）时，旧代际的晚到失败不能污染新代际状态。
-		if gen > 0 && o.rt != nil {
-			if cur, err := o.rt.SnapshotTx(ctx, tx); err != nil || cur.Gen != gen && (cur.Provider == provider || o.rt.factory != nil) {
-				return nil
-			}
-		}
-		if bstate == BrainLimited {
-			rAt := o.brain.resolveLimitedRetryAtTx(ctx, tx, provider, hintRetryAt)
-			return o.brain.ReportLimitedProvider(ctx, tx, provider, string(class), rAt)
-		}
-		return o.brain.ReportProvider(ctx, tx, provider, bstate, string(class), retryAt)
-	})
 	return out, bstate, delay
 }
 

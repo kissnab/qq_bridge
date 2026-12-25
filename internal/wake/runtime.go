@@ -19,6 +19,7 @@ type RuntimeSnapshot struct {
 	Publication *PublishResult `json:"publication,omitempty"`
 	set *driverSet
 	release func()
+	stateVer int64
 	ProviderRev int64
 	ResolvedRoles config.ResolvedRoles `json:"resolved_roles,omitempty"`
 	Provider     string
@@ -39,6 +40,8 @@ type ModelOverrides struct {
 
 // RuntimeStore 管理持久化的大脑运行时状态（brain_runtime），支持安全热切换。
 type RuntimeStore struct {
+	modelErrors map[modelKey]string
+	states *BrainStates
 	publishMu sync.Mutex
 	pending *RuntimeSnapshot
 	pair config.Pair
@@ -46,7 +49,6 @@ type RuntimeStore struct {
 	factory DriverFactory
 	results map[string]PublishResult
 	last PublishResult
-	probing func(string) bool
 	db     *store.DB
 	cfg    config.Config
 	reg    *brain.Registry
@@ -74,7 +76,8 @@ func NewRuntimeStore(db *store.DB, cfg config.Config, reg *brain.Registry, ledge
 	if !ok {
 		prof, _ = cfg.BrainProfileFor("claude")
 	}
-	return &RuntimeStore{
+	r := &RuntimeStore{
+		modelErrors: make(map[modelKey]string),
 		db: db, results: make(map[string]PublishResult),
 		cfg:    cfg,
 		reg:    reg,
@@ -91,6 +94,8 @@ func NewRuntimeStore(db *store.DB, cfg config.Config, reg *brain.Registry, ledge
 		},
 		allowProdCheck: true,
 	}
+	r.states = &BrainStates{db: db, clock: clock, rt: r, ledger: ledger}
+	return r
 }
 
 func normalizeProvider(p string) string {
@@ -509,7 +514,7 @@ func (r *RuntimeStore) publish(ctx context.Context, v *driverSet, target string,
 			if err != nil {
 				return err
 			}
-			if found && (ps.ProbeAtt != "" || ps.CheckAtt != "") || r.probing != nil && prev.Revision(p) != next.Revision(p) && r.probing(p) {
+			if found && (ps.ProbeAtt != "" || ps.CheckAtt != "") || prev.Revision(p) != next.Revision(p) && r.states.IsDigestProbing(p) {
 				return fmt.Errorf("驱动 %s %w", p, errInFlight)
 			}
 			if prev.Revision(p) != next.Revision(p) {
@@ -621,6 +626,18 @@ func (r *RuntimeStore) publish(ctx context.Context, v *driverSet, target string,
 		r.mu.Unlock()
 		return RuntimeSnapshot{}, fmt.Errorf("%w: %w", errRuntimeWrite, err)
 	}
+	for key := range r.modelErrors {
+		keep := false
+		for _, role := range next.ResolvedRoles {
+			if key == (modelKey{role.Provider, role.Model, role.ProviderRev}) {
+				keep = true
+				break
+			}
+		}
+		if !keep {
+			delete(r.modelErrors, key)
+		}
+	}
 	r.snap = next
 	if r.reg != nil {
 		r.reg.Replace(drivers)
@@ -635,6 +652,13 @@ func (r *RuntimeStore) publish(ctx context.Context, v *driverSet, target string,
 		if old.ProviderRev != next.Revision(old.Provider) || old.Provider == dt.Provider && old.Model != dt.Model && len(clearedModels) == 0 {
 			cbDigest(old.Provider, old.Model)
 			cbDigest(dt.Provider, dt.Model)
+		}
+		oldSummary := ResolveSummaryTarget(prev, prev.Config())
+		newSummary := ResolveSummaryTarget(next, next.Config())
+		if oldSummary.Model != newSummary.Model || oldSummary.Provider != newSummary.Provider || oldSummary.ProviderRev != newSummary.ProviderRev {
+			if oldSummary.Provider != old.Provider || oldSummary.Model != old.Model {
+				cbDigest(oldSummary.Provider, oldSummary.Model)
+			}
 		}
 		for _, m := range clearedModels {
 			cbDigest(target, m)
@@ -669,17 +693,28 @@ func uniqueStrings(ss ...string) []string {
 	return out
 }
 
-// ResolveSummaryTarget keeps the pre-P1b background projection. Only the
-// synchronous backlog digest opts into the cross-provider role in this phase.
-func ResolveSummaryTarget(s RuntimeSnapshot, cfg config.Config) DigestTarget {
+// ResolveSummaryTarget 的调用主体是待摘要的会话，可能来自降档连接。
+func ResolveSummaryTarget(s RuntimeSnapshot, cfg config.Config, owner ...string) DigestTarget {
 	if s.set != nil {
 		cfg = s.Config()
 	}
-	cfg.Brain.Roles = config.BrainRolesConfig{}
-	legacy := s
-	legacy.set = nil
-	t := ResolveDigestTarget(legacy, cfg)
-	t.AllowProd = s.Allows(t.Provider)
-	t.Driver, t.ProviderRev, t.Identity = s.Driver(t.Provider), s.Revision(t.Provider), s.identity(t.Provider)
-	return t
+	if !cfg.Brain.Roles.IsExplicit() {
+		return ResolveDigestTarget(s, cfg, owner...)
+	}
+	roles := s.ResolvedRoles
+	if roles == nil {
+		roles, _ = cfg.ResolveRoles(nil)
+	}
+	p, model := roles["summary"].Provider, roles["summary"].Model
+	active := s.Provider
+	if active == "" {
+		active = roles["chat"].Provider
+	}
+	if len(owner) > 0 && owner[0] != "" {
+		active = normalizeProvider(owner[0])
+	}
+	return DigestTarget{
+		Provider: p, Model: model, Independent: p != active, Driver: s.Driver(p),
+		AllowProd: s.Allows(p), ProviderRev: s.Revision(p), Identity: s.identity(p),
+	}
 }

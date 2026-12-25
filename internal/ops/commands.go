@@ -308,7 +308,7 @@ func roleSummary(roles config.ResolvedRoles) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n角色配置（跨厂独立执行尚未全部启用）")
+	b.WriteString("\n角色配置（除 chat_check 沿用聊天策略外，其余角色均按配置执行。独立巡群轨道将在 P1d 启用）")
 	for _, name := range config.RoleNames() {
 		if v, ok := roles[name]; ok {
 			fmt.Fprintf(&b, "\n%s=%s/%s", name, v.Provider, v.Model)

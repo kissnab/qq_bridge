@@ -52,9 +52,10 @@ func (b *BrainStates) IsDigestProbing(provider string) bool {
 // DigestGateLease 表示独立概要准入通过后记录的版本与代际快照（不落盘占用 probe_att）。
 type DigestGateLease struct {
 	Provider        string
+	Model           string
 	StartVer        int64
 	StartRuntimeGen int64
-	ProviderRev int64
+	ProviderRev     int64
 	IsProbe         bool
 	holder          string
 }
@@ -70,6 +71,10 @@ type DigestGateOutcome struct {
 
 // AcquireDigestGate 在 SQLite 单写事务内原子校验独立概要目标驱动的健康状态，并对到期 limited 驱动设置进程内防重探测位（R2-a）。
 func (b *BrainStates) AcquireDigestGate(ctx context.Context, provider string, binding ...int64) (DigestGateLease, bool) {
+	return b.AcquireDigestTarget(ctx, provider, "", binding...)
+}
+
+func (b *BrainStates) AcquireDigestTarget(ctx context.Context, provider, model string, binding ...int64) (DigestGateLease, bool) {
 	prov := normalizeProvider(provider)
 	var (
 		lease   DigestGateLease
@@ -91,7 +96,7 @@ func (b *BrainStates) AcquireDigestGate(ctx context.Context, provider string, bi
 		} else if curSnap.Provider == prov {
 			return nil
 		}
-		ps, err := b.getProvider(ctx, tx, prov)
+		ps, err := b.targetIn(ctx, tx, modelKey{prov, model, curSnap.Revision(prov)})
 		if err != nil {
 			return err
 		}
@@ -128,6 +133,7 @@ func (b *BrainStates) AcquireDigestGate(ctx context.Context, provider string, bi
 	if err != nil {
 		return DigestGateLease{}, false
 	}
+	lease.Model = model
 	return lease, allowed
 }
 
@@ -177,13 +183,9 @@ func (b *BrainStates) FinishDigestGate(ctx context.Context, lease DigestGateLeas
 		now := b.clock.Now()
 		switch {
 		// 1. 确认的远端端点故障（无论 Delivered 为 true 或 false，R2-b）
-		case out.ErrorClass == brain.ErrAuth:
-			return b.ReportProvider(wctx, tx, prov, BrainAuthFailed, string(out.ErrorClass), time.Time{})
-		case out.ErrorClass == brain.ErrProxyUnavailable:
-			return b.ReportProvider(wctx, tx, prov, BrainProxyDown, string(out.ErrorClass), time.Time{})
-		case out.ErrorClass == brain.ErrRateLimited:
-			retryAt := b.resolveLimitedRetryAtTx(wctx, tx, prov, out.RetryAt)
-			return b.ReportLimitedProvider(wctx, tx, prov, string(out.ErrorClass), retryAt)
+		case out.ErrorClass == brain.ErrAuth || out.ErrorClass == brain.ErrProxyUnavailable ||
+			out.ErrorClass == brain.ErrRateLimited || isModelConfigReason(string(out.ErrorClass)) || out.ErrorClass == brain.ErrMCPUnavailable:
+			return b.reportFailureTx(wctx, tx, modelKey{prov, lease.Model, lease.ProviderRev}, out.ErrorClass, out.RetryAt)
 
 		// 2. 成功或非拒绝终态：若是到期探测则原子恢复为 healthy
 		case out.OK || out.ErrorClass == brain.ErrContentBlocked || out.ErrorClass == brain.ErrInvalidOutput || out.ErrorClass == brain.ErrOutputCap || out.ErrorClass == brain.ErrMaxTurns:
@@ -358,6 +360,9 @@ func (b *BrainStates) effectiveIn(ctx context.Context, q store.Querier, provider
 }
 
 func (b *BrainStates) get(ctx context.Context, q store.Querier) (store.BrainState, error) {
+	if b.rt != nil {
+		return b.targetIn(ctx, q, b.rt.Snapshot().target())
+	}
 	return b.effectiveIn(ctx, q, b.activeProvider())
 }
 
@@ -366,9 +371,13 @@ func (b *BrainStates) Get(ctx context.Context) (store.BrainState, error) {
 	return b.get(ctx, b.db)
 }
 
-// GetProvider 读取指定驱动的私有状态。
+// Effective 只读连接状态，不叠加特定模型故障。
 func (b *BrainStates) Effective(ctx context.Context, provider string) (store.BrainState, error) {
 	return b.effectiveIn(ctx, b.db, provider)
+}
+
+func (b *BrainStates) EffectiveTarget(ctx context.Context, s RuntimeSnapshot) (store.BrainState, error) {
+	return b.targetIn(ctx, b.db, s.target())
 }
 
 func (b *BrainStates) GetProvider(ctx context.Context, provider string) (store.BrainProviderState, error) {
@@ -506,16 +515,16 @@ func (b *BrainStates) ReportFault(ctx context.Context, state, reason string) err
 	return b.db.Write(ctx, func(tx *store.Tx) error { return b.Report(ctx, tx, state, reason, time.Time{}) })
 }
 
-// RecoveryChecks 是不消耗额度的恢复检查（05 §6.3）。为空的检查按通过处理。
+// RecoveryChecks 是不消耗额度的恢复检查（05 §6.3）。代理恢复必须有对应连接的检查结果。
 type RecoveryChecks struct {
 	Proxy          func(context.Context) error               // 兼容单驱动：proxy_down 检查
 	ProxyFor       func(ctx context.Context, p string) error // 多驱动：按驱动检查代理/连通性
 	ActiveProvider func() string
-	ExtraProviders func() []string             // 额外需要关注 proxy_down 恢复的驱动（如已配置的独立 digest_provider）
+	ExtraProviders func() []string             // 动态补充需要检查的角色连接
 	Gateway        func(context.Context) error // gateway_down：本机网关能初始化并列出工具
 }
 
-// RunRecovery 每分钟检查一次共享 gateway_down 以及活动驱动与独立概要驱动的 proxy_down 恢复条件。
+// RunRecovery 每分钟检查一次共享 gateway_down 以及全部角色连接的 proxy_down 恢复条件。
 func (b *BrainStates) RunRecovery(ctx context.Context, checks RecoveryChecks) {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -541,9 +550,9 @@ func (b *BrainStates) runRecoveryTick(ctx context.Context, checks RecoveryChecks
 	candidates := []string{prov}
 	if checks.ExtraProviders != nil {
 		candidates = append(candidates, checks.ExtraProviders()...)
-	} else if b.rt != nil {
-		snap := b.rt.Snapshot()
-		candidates = append(candidates, ResolveDigestTarget(snap, snap.Config()).Provider, snap.ResolvedRoles["healthcheck"].Provider)
+	}
+	if b.rt != nil {
+		candidates = append(candidates, b.rt.Snapshot().RoleProviders()...)
 	}
 	for _, p := range uniqueStrings(candidates...) {
 		if ps, err := b.getProvider(ctx, b.db, p); err == nil && ps.State == BrainProxyDown {
@@ -579,11 +588,20 @@ func (b *BrainStates) checkProviderOnce(ctx context.Context, cur store.BrainProv
 	if cur.State != BrainProxyDown {
 		return
 	}
+	var rev int64
+	if b.rt != nil {
+		s, release := b.rt.Acquire(cur.Provider)
+		defer release()
+		if s.Driver(cur.Provider) == nil {
+			return
+		}
+		rev = s.Revision(cur.Provider)
+	}
 	var err error
 	switch {
 	case checks.ProxyFor != nil:
 		err = checks.ProxyFor(ctx, cur.Provider)
-	case checks.Proxy != nil:
+	case checks.Proxy != nil && cur.Provider == b.activeProvider():
 		err = checks.Proxy(ctx)
 	default:
 		return
@@ -591,7 +609,16 @@ func (b *BrainStates) checkProviderOnce(ctx context.Context, cur store.BrainProv
 	if err != nil {
 		return
 	}
-	_ = b.db.Write(ctx, func(tx *store.Tx) error { _, err := b.RecoverProvider(ctx, tx, cur.Provider, cur.State, cur.Ver); return err })
+	_ = b.db.Write(ctx, func(tx *store.Tx) error {
+		if b.rt != nil {
+			s, err := b.rt.SnapshotTx(ctx, tx)
+			if err != nil || s.Revision(cur.Provider) != rev || s.Driver(cur.Provider) == nil {
+				return err
+			}
+		}
+		_, err := b.RecoverProvider(ctx, tx, cur.Provider, cur.State, cur.Ver)
+		return err
+	})
 }
 
 // 恢复探测的退避（00 §6.2）[初始值]：被拒绝但没有 resetsAt 时从 30 分钟开始加倍，最长 4 小时；探测没有结论时 5 分钟后再探。
@@ -658,12 +685,16 @@ func probeResult(out outcome, class string) probeEnd {
 }
 
 // endProbe 在尝试结束时释放该驱动的探测租约，并按结果更新对应驱动状态。
-func (b *BrainStates) endProbe(ctx context.Context, provider, att string, r probeEnd) {
+func (b *BrainStates) endProbe(ctx context.Context, provider, att string, r probeEnd, bound RuntimeSnapshot) {
 	if provider == "" {
 		provider = "claude"
 	}
 	ctx = context.WithoutCancel(ctx)
 	_ = b.db.Write(ctx, func(tx *store.Tx) error {
+		s, err := b.rt.SnapshotTx(ctx, tx)
+		if err != nil || s.Revision(provider) != bound.ProviderRev {
+			return err
+		}
 		cur, ok, err := store.Get[store.BrainProviderState](ctx, tx, "provider = ? AND probe_att = ?", provider, att)
 		if err != nil || !ok || att == "" {
 			return err
@@ -671,7 +702,7 @@ func (b *BrainStates) endProbe(ctx context.Context, provider, att string, r prob
 		now := b.clock.Now()
 		set := map[string]any{"probe_att": ""}
 		recovered := false
-		if cur.State == BrainLimited {
+		if cur.State == BrainLimited && cur.Ver == bound.stateVer {
 			switch r {
 			case probeRecovered:
 				set = map[string]any{"probe_att": "", "state": BrainHealthy, "ver": cur.Ver + 1, "since": store.Ms(now), "reason": "", "retry_at": int64(0), "probe_backoff_ms": int64(0)}

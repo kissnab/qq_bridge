@@ -130,7 +130,7 @@ func (o *Orchestrator) StartCheck(ctx context.Context, args ...string) (*CheckSt
 			model = snap.ModelChat
 		}
 		c.provider, c.gen, c.model = snap.Provider, snap.Gen, model
-		c.tracker.WindowFence = snap.WindowFence(c.provider)
+		c.tracker.BindWindow(snap.WindowFence(c.provider), bs.Ver)
 		c.release = snap.retain(c.provider)
 		c.ver, c.from = bs.Ver, bs.State
 		now := o.d.Clock.Now()
@@ -206,18 +206,28 @@ func (c *CheckStart) finish(ctx context.Context, res brain.Result) string {
 		if _, err := store.Update[store.Attempt](ctx, tx, map[string]any{"state": state, "error_class": string(class), "ended_at": store.Ms(now)}, "att_id = ?", c.att); err != nil {
 			return err
 		}
-		released, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{"check_att": ""}, "provider = ? AND check_att = ?", c.provider, c.att)
-		if err != nil {
-			return err
-		}
 		curSnap, err := o.rt.SnapshotTx(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if released != 1 || curSnap.Gen != c.gen || curSnap.Revision(c.provider) != c.rev {
+		if curSnap.Revision(c.provider) != c.rev {
+			return o.decide(ctx, tx, "attempt", c.att, state, reason, map[string]any{"fenced": true})
+		}
+		released, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{"check_att": ""}, "provider = ? AND check_att = ?", c.provider, c.att)
+		if err != nil {
+			return err
+		}
+		ps, err := o.brain.getProvider(ctx, tx, c.provider)
+		if err != nil {
+			return err
+		}
+		if released != 1 || ps.Ver != c.ver || curSnap.Gen != c.gen {
 			return o.decide(ctx, tx, "attempt", c.att, state, reason, map[string]any{"fenced": true})
 		}
 		if res.OK {
+			o.rt.mu.Lock()
+			delete(o.rt.modelErrors, modelKey{c.provider, c.model, c.rev})
+			o.rt.mu.Unlock()
 			if c.from == BrainAuthFailed {
 				ok, err := o.brain.RecoverProvider(ctx, tx, c.provider, BrainAuthFailed, c.ver)
 				if err != nil {
@@ -231,21 +241,8 @@ func (c *CheckStart) finish(ctx context.Context, res brain.Result) string {
 				}
 			}
 		} else if class != "shutdown" {
-			_, bstate, _, retryAt := o.classOutcome(class)
-			switch {
-			case bstate == BrainGatewayDown:
-				if err := o.brain.ReportShared(ctx, tx, bstate, string(class)); err != nil {
-					return err
-				}
-			case bstate == BrainLimited:
-				retryAt = o.brain.resolveLimitedRetryAtTx(ctx, tx, c.provider, res.RetryAt)
-				if err := o.brain.ReportLimitedProvider(ctx, tx, c.provider, string(class), retryAt); err != nil {
-					return err
-				}
-			case bstate != "":
-				if err := o.brain.ReportProvider(ctx, tx, c.provider, bstate, string(class), retryAt); err != nil {
-					return err
-				}
+			if err := o.brain.reportFailureTx(ctx, tx, modelKey{c.provider, c.model, c.rev}, class, res.RetryAt); err != nil {
+				return err
 			}
 		}
 		return o.decide(ctx, tx, "attempt", c.att, state, reason, map[string]any{"provider": c.provider, "class": string(class), "recovered": recovered})

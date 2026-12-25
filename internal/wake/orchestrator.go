@@ -120,6 +120,8 @@ type Orchestrator struct {
 	d      Deps
 	rt     *RuntimeStore
 	brain  *BrainStates
+	lowChats map[core.ChatKey]modelKey
+	tierChanges uint64
 	kick   chan struct{}
 	mu     sync.Mutex
 	autonomous core.ChatKey
@@ -157,11 +159,11 @@ func New(d Deps) *Orchestrator {
 	o := &Orchestrator{
 		d:      d,
 		rt:     rt,
-		brain:  &BrainStates{db: d.DB, clock: d.Clock, rt: rt, ledger: d.Ledger},
+		brain:  rt.states,
+		lowChats: make(map[core.ChatKey]modelKey),
 		kick:   make(chan struct{}, 1),
 		active: map[core.ChatKey]bool{},
 	}
-	rt.probing = o.brain.IsDigestProbing
 	return o
 }
 
@@ -554,10 +556,6 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	if err != nil {
 		return snap, "WAKE_BRAIN_DOWN"
 	}
-	prof, exists := snap.Config().BrainProfileFor(snap.Provider)
-	if o.rt.allowProdCheck && (!exists || !prof.AllowProd) || o.rt.reg != nil && snap.Driver(snap.Provider) == nil {
-		return snap, "WAKE_BRAIN_DOWN"
-	}
 	if w.Kind != KindFreeTime.Name && !o.d.Identity.IsMaintainerChat(w.Chat) {
 		if c, ok, _ := tx.GetChat(ctx, w.Chat); !ok || c.Status != store.ChatActive {
 			return snap, "WAKE_CHAT_INACTIVE"
@@ -579,13 +577,24 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	if o.quiet(ctx, tx, w, now) {
 		return snap, "WAKE_QUIET_HOURS"
 	}
-	bs, err := o.brain.effectiveIn(ctx, tx, snap.Provider)
+	snap, reason := o.chatRoute(ctx, tx, w, snap)
+	if reason != "" && reason != "WAKE_PRO_BRAKE" {
+		return snap, reason
+	}
+	if !o.rt.usable(snap) {
+		return snap, "WAKE_BRAIN_DOWN"
+	}
+	bs, err := o.brain.targetIn(ctx, tx, snap.target())
+	snap.stateVer = bs.Ver
 	if err != nil {
 		return snap, "WAKE_BRAIN_DOWN"
 	}
 	probe, acquire := false, false
 	switch {
 	case bs.State == BrainHealthy:
+		if reason != "" {
+			return snap, reason
+		}
 	case bs.State == BrainLimited && att != "" && bs.ProbeAtt == att:
 		probe = true // 已经持有租约。租约只越过 limited，状态转为其他故障时不再有效（03 §4.3 第 4 步）
 	case bs.State == BrainLimited && att != "" && bs.ProbeAtt == "" && bs.CheckAtt == "" && (bs.RetryAt.IsZero() || !now.Before(bs.RetryAt)) && !o.brain.IsDigestProbing(snap.Provider):
@@ -594,8 +603,10 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 		return snap, "WAKE_BRAIN_DOWN"
 	}
 	// 探测租约只豁免 rejected 和全停，仍遵守低档刹车（03 §4.3）。
-	if o.d.Ledger != nil && snap.Capabilities(snap.Provider).SupportsRateLimitWindow {
-		if pro, err := o.d.Ledger.ProIn(ctx, tx, snap.Provider); err == nil {
+	if o.d.Ledger != nil && (probe || snap.Provider != snap.ForRole("chat").Provider) && snap.Capabilities(snap.Provider).SupportsRateLimitWindow {
+		if pro, err := o.d.Ledger.ProIn(ctx, tx, snap.Provider); err != nil {
+			return snap, "WAKE_BRAIN_DOWN"
+		} else {
 			if probe {
 				pro.Rejected = false
 				pro.Utilization = min(pro.Utilization, .75)
@@ -608,15 +619,16 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	if acquire && w.Kind != KindFreeTime.Name {
 		// 其余闸门都通过之后才取租约，所以不会“拿了租约却被后面的闸门挡住”（03 §4.3 第 2 步）
 		n, err := store.Update[store.BrainProviderState](ctx, tx, map[string]any{"probe_att": att},
-			"provider = ? AND state = ? AND probe_att = ? AND check_att = ?", snap.Provider, BrainLimited, "", "")
+			"provider = ? AND state = ? AND ver = ? AND probe_att = ? AND check_att = ?", snap.Provider, BrainLimited, bs.Ver, "", "")
 		if err != nil || n == 0 {
 			return snap, "WAKE_BRAIN_DOWN"
 		}
 		if _, err := store.Update[store.Wake](ctx, tx, map[string]any{"probe": true}, "wak_id = ?", w.ID); err != nil {
 			return snap, "WAKE_BRAIN_DOWN"
 		}
-		_ = o.decide(ctx, tx, "wake", w.ID, "probe", "PROBE_ACQUIRED", map[string]any{"att": att, "provider": snap.Provider})
+		_ = o.decide(ctx, tx, "wake", w.ID, "probe", "PROBE_ACQUIRED", map[string]any{"att": att, "provider": snap.Provider, "revision": snap.ProviderRev, "ver": bs.Ver})
 	}
+	o.noteTier(ctx, tx, w, snap)
 	return snap, ""
 }
 

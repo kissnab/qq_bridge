@@ -450,7 +450,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Status.SetRuntime(func(ctx context.Context) (wake.RuntimeSnapshot, string) {
 		snap := a.Runtime.Snapshot()
 		st := ""
-		if bs, err := a.Wake.BrainStates().Effective(ctx, snap.Provider); err == nil {
+		if bs, err := a.Wake.BrainStates().EffectiveTarget(ctx, snap); err == nil {
 			st = bs.State
 		}
 		if snap.Driver(snap.Provider) == nil {
@@ -699,9 +699,7 @@ func (a *App) recoveryChecks() wake.RecoveryChecks {
 		Gateway:        a.Gateway.SelfCheck,
 		ActiveProvider: func() string { return a.Runtime.Snapshot().Provider },
 		ExtraProviders: func() []string {
-			snap := a.Runtime.Snapshot()
-			dt := wake.ResolveDigestTarget(snap, snap.Config())
-			return append([]string{dt.Provider, snap.ResolvedRoles["healthcheck"].Provider}, a.Runtime.ListDrivers()...)
+			return a.Runtime.Snapshot().RoleProviders()
 		},
 		ProxyFor: func(ctx context.Context, p string) error {
 			snap, release := a.Runtime.Acquire(p)

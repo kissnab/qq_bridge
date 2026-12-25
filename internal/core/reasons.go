@@ -213,6 +213,7 @@ func init() {
 		"PRO_BRAKE", "Pro 使用率刹车",
 		"BUDGET_DEFERRED", "本地额度不足，延期",
 		"WAKE_STARTED", "开始执行",
+		"CHAT_TIER_CHANGED", "聊天模型档位切换",
 		"WAKE_SUCCEEDED", "成功并已发布",
 		"WAKE_ABANDONED", "放弃，处理位置前移",
 		"WAKE_DEFERRED", "延期",
