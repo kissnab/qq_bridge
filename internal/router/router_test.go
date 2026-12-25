@@ -242,3 +242,70 @@ func TestOnSilentOpensBriefWindow(t *testing.T) {
 		t.Fatalf("expected ROUTE_FOLLOW_UP after silent mention, got %s", f.lastReason(s))
 	}
 }
+
+func TestFollowUpSilentNotCountedAndConsecutiveSilentCloses(t *testing.T) {
+	f := setup(t)
+	f.r.cfg.FollowInterval = 0
+	f.r.cfg.ChainMax = 2
+	f.r.cfg.SilentCloseCount = 3
+
+	f.r.OnSent(f.ctx, f.g, "out_init", wake.KindMention.Name, time.Now())
+
+	// 第 1 次跟进：开口发言（计入链长 = 1）
+	s1 := f.msg(20001, nil)
+	f.r.OnMessage(f.ctx, s1)
+	if f.lastReason(s1) != "ROUTE_FOLLOW_UP" {
+		t.Fatalf("follow 1: %s", f.lastReason(s1))
+	}
+	f.r.OnSent(f.ctx, f.g, "out_f1", wake.KindFollowUp.Name, time.Now())
+
+	// 连续 2 次跟进输出 [沉默]：不占 ChainMax 额度，也不提前关窗
+	for i := 0; i < 2; i++ {
+		s := f.msg(20001, nil)
+		f.r.OnMessage(f.ctx, s)
+		if f.lastReason(s) != "ROUTE_FOLLOW_UP" {
+			t.Fatalf("silent follow %d: %s", i, f.lastReason(s))
+		}
+		var lastWake store.Wake
+		ws, _ := store.List[store.Wake](f.ctx, f.db, "created_at DESC", 1, "chat = ?", string(f.g))
+		lastWake = ws[0]
+		f.r.OnSilent(f.ctx, f.g, lastWake.ID, wake.KindFollowUp.Name, time.Now())
+	}
+
+	// 再来 1 次跟进并开口（此时链长仍只=1<2，放行；开口后连续沉默计数归零，链长变 2）
+	sSpeak := f.msg(20001, nil)
+	f.r.OnMessage(f.ctx, sSpeak)
+	if f.lastReason(sSpeak) != "ROUTE_FOLLOW_UP" {
+		t.Fatalf("spoken after 2 silents should pass, got %s", f.lastReason(sSpeak))
+	}
+	f.r.OnSent(f.ctx, f.g, "out_f2", wake.KindFollowUp.Name, time.Now())
+
+	// 此时模拟中途收到 @她（即使被合并为 WAKE_COVERED，不经 OnSent(mention)），链长也应立即重置！
+	time.Sleep(5 * time.Millisecond)
+	sAt := f.msg(20001, func(m *store.Message) { m.AtMe = true })
+	f.r.OnMessage(f.ctx, sAt)
+	if f.lastReason(sAt) != "ROUTE_AT_ME" {
+		t.Fatalf("mention: %s", f.lastReason(sAt))
+	}
+	// 重置后模拟跟进轮连续 3 次 [沉默]：前 2 次放行，第 3 次沉默后立刻提前关窗！
+	for i := 0; i < 3; i++ {
+		time.Sleep(2 * time.Millisecond)
+		s := f.msg(20001, nil)
+		f.r.OnMessage(f.ctx, s)
+		if f.lastReason(s) != "ROUTE_FOLLOW_UP" {
+			t.Fatalf("post-reset follow %d: %s", i, f.lastReason(s))
+		}
+		ws, _ := store.List[store.Wake](f.ctx, f.db, "created_at DESC", 1, "chat = ?", string(f.g))
+		f.r.OnSilent(f.ctx, f.g, ws[0].ID, wake.KindFollowUp.Name, time.Now())
+	}
+	// 窗口已因连续 3 次沉默提前关闭，下一条普通群消息进入 ROUTE_HOLD
+	sAfter := f.msg(20001, nil)
+	f.r.OnMessage(f.ctx, sAfter)
+	if f.lastReason(sAfter) != "ROUTE_HOLD" {
+		t.Fatalf("expected ROUTE_HOLD after 3 consecutive silents, got %s", f.lastReason(sAfter))
+	}
+	fs, ok, _ := store.Get[store.FollowupState](f.ctx, f.db, "chat = ?", string(f.g))
+	if !ok || fs.ClosedReason != "FOLLOWUP_SILENT_CLOSE" {
+		t.Fatalf("expected closed_reason=FOLLOWUP_SILENT_CLOSE, got %+v", fs)
+	}
+}

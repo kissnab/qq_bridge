@@ -261,6 +261,7 @@ func init() {
 		"ROUTE_RESUBMIT", "推迟到期，重新判断",
 		"ROUTE_ENRICHED", "内容补全后重新判断",
 		"FOLLOWUP_CHAIN_LIMIT", "跟进链长用完",
+		"FOLLOWUP_SILENT_CLOSE", "连续沉默提前关闭跟进窗口",
 		"FOLLOWUP_DAILY_LIMIT", "跟进每日次数用完",
 		"ATTENTION_NOT_ALLOWED", "本类型不支持注意力设置",
 	)

@@ -47,6 +47,8 @@ type Config struct {
 	InputDebounceMax time.Duration
 	// 群聊明确触发后若模型输出 [沉默]，短暂打开的等待下文窗口（0 表示关闭）。
 	SilentFollowWindow time.Duration
+	// 跟进窗口内连续多少次跟进唤醒都输出 [沉默] 后提前关窗（0 表示关闭）。
+	SilentCloseCount int
 }
 
 // DefaultConfig 是初始值。
@@ -78,10 +80,12 @@ type Router struct {
 	chatLock  map[core.ChatKey]*sync.Mutex
 	debounced map[core.ChatKey]*debounceEntry
 	debGen    uint64
-	closed    bool
-	follow    sync.Mutex // 全群共用的跟进合计（02 §3.5 第 4 步）
-	ignored   map[core.PersonKey]bool
-	jobs      Jobs
+	closed       bool
+	follow       sync.Mutex // 全群共用的跟进合计（02 §3.5 第 4 步）
+	silentStreak map[core.ChatKey]int
+	silentWakes  map[string]struct{}
+	ignored      map[core.PersonKey]bool
+	jobs         Jobs
 }
 
 // SetJobs 接上 09。必须在开始处理消息之前调用。
@@ -97,6 +101,7 @@ func New(db *store.DB, enq Enqueuer, id core.Identity, cfg Config, clock core.Cl
 	}
 	r := &Router{db: db, enq: enq, id: id, cfg: cfg, clock: clock, log: log.With("module", "02"),
 		chatLock: map[core.ChatKey]*sync.Mutex{}, debounced: map[core.ChatKey]*debounceEntry{},
+		silentStreak: map[core.ChatKey]int{}, silentWakes: map[string]struct{}{},
 		ignored: map[core.PersonKey]bool{}}
 	for _, q := range cfg.IgnoredSenders {
 		r.ignored[core.QQPerson(q)] = true
@@ -215,6 +220,9 @@ func (r *Router) hadExplicit(ctx context.Context, seq int64) bool {
 }
 
 func (r *Router) enqueue(ctx context.Context, m store.Message, kind string, reason core.ReasonCode, deadline time.Time) {
+	if kind == wake.KindMention.Name {
+		r.resetFollowupChain(ctx, m.Chat, r.clock.Now())
+	}
 	res, err := r.enq.Enqueue(ctx, wake.Request{Kind: kind, Chat: m.Chat, Trigger: store.Trigger{Reason: reason, MsgSeq: m.Seq, Sender: m.Sender, Deadline: core.Millis(deadline)}})
 	if err != nil {
 		r.log.Error("提交唤醒失败", "msg", m.Seq, "err", err)
@@ -226,6 +234,44 @@ func (r *Router) enqueue(ctx context.Context, m store.Message, kind string, reas
 		return
 	}
 	r.decide(ctx, m.Seq, "wake", reason, map[string]any{"wake": res.Wake, "outcome": string(res.Outcome)})
+}
+
+// resetFollowupChain 在群聊收到明确触发（@她/点名/引用）时重置当前跟进链起点与连续沉默计数，
+// 避免明确触发被正在运行的 follow_up 合并（WAKE_COVERED）时漏掉清零。
+func (r *Router) resetFollowupChain(ctx context.Context, chat core.ChatKey, at time.Time) {
+	typ, _, _ := core.ParseChat(chat)
+	if typ != core.ChatGroup {
+		return
+	}
+	r.follow.Lock()
+	r.silentStreak[chat] = 0
+	r.follow.Unlock()
+	_ = r.db.Write(ctx, func(tx *store.Tx) error {
+		fs, ok, err := store.Get[store.FollowupState](ctx, tx, "chat = ?", string(chat))
+		if err != nil || !ok || !at.After(fs.ChainStartedAt) {
+			return err
+		}
+		_, err = store.Update[store.FollowupState](ctx, tx, map[string]any{"chain_started_at": store.Ms(at)}, "chat = ?", string(chat))
+		return err
+	})
+}
+
+func (r *Router) isWakeSilent(ctx context.Context, wakID string) bool {
+	if _, ok := r.silentWakes[wakID]; ok {
+		return true
+	}
+	ds, err := store.List[store.Decision](ctx, r.db, "dec_id DESC", 4, "subject_type = ? AND subject_id = ? AND reason_code = ?", "wake", wakID, "WAKE_SUCCEEDED")
+	if err != nil {
+		return false
+	}
+	for _, d := range ds {
+		if d.Detail != nil {
+			if silent, ok := d.Detail["silent"].(bool); ok && silent {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // personLimited 按人计数新建的唤醒（02 §5.1，来源是 03 的 wakes）。超过时返回需要等待的时长。
@@ -326,13 +372,22 @@ func (r *Router) followUp(ctx context.Context, m store.Message, now time.Time) b
 	r.follow.Lock()
 	defer r.follow.Unlock()
 	ws, _ := store.List[store.Wake](ctx, r.db, "created_at", 0, "chat = ? AND origin_reason = ? AND created_at >= ?", string(m.Chat), "ROUTE_FOLLOW_UP", store.Ms(fs.ChainStartedAt))
-	if len(ws) >= r.cfg.ChainMax {
-		_ = r.db.Write(ctx, func(tx *store.Tx) error {
-			_, err := store.Update[store.FollowupState](ctx, tx, map[string]any{"window_until": int64(0), "closed_reason": "FOLLOWUP_CHAIN_LIMIT"}, "chat = ?", string(m.Chat))
-			return err
-		})
-		r.decide(ctx, m.Seq, "hold", "FOLLOWUP_CHAIN_LIMIT", nil)
-		return true
+	if r.cfg.ChainMax > 0 {
+		spoken := 0
+		for _, w := range ws {
+			if !r.isWakeSilent(ctx, w.ID) {
+				spoken++
+			}
+		}
+		if spoken >= r.cfg.ChainMax {
+			r.silentStreak[m.Chat] = 0
+			_ = r.db.Write(ctx, func(tx *store.Tx) error {
+				_, err := store.Update[store.FollowupState](ctx, tx, map[string]any{"window_until": int64(0), "closed_reason": "FOLLOWUP_CHAIN_LIMIT"}, "chat = ?", string(m.Chat))
+				return err
+			})
+			r.decide(ctx, m.Seq, "hold", "FOLLOWUP_CHAIN_LIMIT", nil)
+			return true
+		}
 	}
 	y, mo, d := now.In(time.Local).Date()
 	midnight := time.Date(y, mo, d, 0, 0, 0, 0, time.Local)
@@ -361,6 +416,9 @@ func (r *Router) OnSent(ctx context.Context, chat core.ChatKey, outID, wakeKind 
 	if typ != core.ChatGroup {
 		return
 	}
+	r.follow.Lock()
+	r.silentStreak[chat] = 0
+	r.follow.Unlock()
 	_ = r.db.Write(ctx, func(tx *store.Tx) error {
 		fs, ok, err := store.Get[store.FollowupState](ctx, tx, "chat = ?", string(chat))
 		if err != nil {
@@ -383,18 +441,57 @@ func (r *Router) OnSent(ctx context.Context, chat core.ChatKey, outID, wakeKind 
 // OnPublished 实现 wake.Notifier：只记录，不改变跟进的状态（02 §2）。
 func (r *Router) OnPublished(ctx context.Context, chat core.ChatKey, wak, kind string) {}
 
-// OnSilent 实现 wake.SilentNotifier：群聊明确触发后若模型输出 [沉默]，短暂打开等待窗口接住对方随后的下文。
+// OnSilent 实现 wake.SilentNotifier：
+// 1. 群聊明确触发后若模型输出 [沉默]，短暂打开等待窗口接住对方随后的下文；
+// 2. 群聊跟进触发若输出 [沉默]，记录该唤醒为沉默轮（不占 ChainMax 开口额度），并在连续沉默达到 SilentCloseCount 时提前关窗。
 func (r *Router) OnSilent(ctx context.Context, chat core.ChatKey, wak, kind string, at time.Time) {
+	typ, _, _ := core.ParseChat(chat)
+	if typ != core.ChatGroup {
+		return
+	}
+	if kind == wake.KindFollowUp.Name {
+		var streak int
+		var shouldClose bool
+		r.follow.Lock()
+		if wak != "" {
+			if len(r.silentWakes) >= 256 {
+				clear(r.silentWakes)
+			}
+			r.silentWakes[wak] = struct{}{}
+		}
+		if r.cfg.SilentCloseCount > 0 {
+			r.silentStreak[chat]++
+			streak = r.silentStreak[chat]
+			if streak >= r.cfg.SilentCloseCount {
+				shouldClose = true
+				r.silentStreak[chat] = 0
+			}
+		}
+		r.follow.Unlock()
+		if shouldClose {
+			_ = r.db.Write(ctx, func(tx *store.Tx) error {
+				fs, ok, err := store.Get[store.FollowupState](ctx, tx, "chat = ?", string(chat))
+				if err != nil || !ok || !at.Before(fs.WindowUntil) {
+					return err
+				}
+				if _, err := store.Update[store.FollowupState](ctx, tx, map[string]any{"window_until": int64(0), "closed_reason": "FOLLOWUP_SILENT_CLOSE"}, "chat = ?", string(chat)); err != nil {
+					return err
+				}
+				return tx.InsertDecision(ctx, store.Decision{At: at, Module: "02", SubjectType: "wake", SubjectID: wak, Outcome: "closed",
+					Reason: "FOLLOWUP_SILENT_CLOSE", Detail: map[string]any{"silent_streak": streak}})
+			})
+		}
+		return
+	}
 	if r.cfg.QuietUntil != nil && !r.cfg.QuietUntil(at).IsZero() {
 		return
 	}
 	if r.cfg.SilentFollowWindow <= 0 || kind != wake.KindMention.Name {
 		return
 	}
-	typ, _, _ := core.ParseChat(chat)
-	if typ != core.ChatGroup {
-		return
-	}
+	r.follow.Lock()
+	r.silentStreak[chat] = 0
+	r.follow.Unlock()
 	_ = r.db.Write(ctx, func(tx *store.Tx) error {
 		fs, ok, err := store.Get[store.FollowupState](ctx, tx, "chat = ?", string(chat))
 		if err != nil {
