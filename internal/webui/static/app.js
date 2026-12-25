@@ -444,6 +444,8 @@ async function loadConfig() {
       api('/api/models').catch(() => ({ catalog: {} })),
     ]);
     state.config = cfgData.config;
+    state.migration = cfgData.roles_migration_preview;
+    state.legacyView = state.migration ? cfgData.resolved_roles : null;
     state.rawToml = cfgData.raw || '';
     state.dialects = cfgData.dialects || [];
     state.secrets = secData.items || [];
@@ -660,6 +662,7 @@ async function fetchApiModels() {
     });
     if (res.models && res.models.length > 0) {
       state.apiModalFetchedModels = res.models;
+      previewModels($('api-pool-preview'), res.models, $('api-pool'));
       toast(`已从上游拉取 ${res.models.length} 个模型，点击下方下拉箭头即可选择`, 'ok');
     }
   } catch (e) {
@@ -676,6 +679,188 @@ function secretPresentMap() {
     m[it.key] = !!it.present;
   }
   return m;
+}
+
+const roleLabels = {
+  chat: '主聊', chat_low: '低档', chat_check: '群注意力巡群', healthcheck: '/check 自检',
+  digest: '同步积压概要', summary: '后台会话摘要', reflection: '完整复盘',
+  reflection_compact: '压缩复盘', free_time: '内部自由时间',
+};
+const roleKeys = Object.keys(roleLabels);
+const hasTarget = t => !!(t?.provider || t?.model);
+const targetText = t => hasTarget(t) ? [t.provider, t.model].join(' / ') : '—';
+const poolLines = value => [...new Set(value.split(/\r?\n/).map(s => s.trim()).filter(Boolean))];
+const poolOwner = (brain, p) => p.startsWith('api:') ? brain.api[p.slice(4)] : brain[p];
+
+function previewModels(box, list, input) {
+  box.replaceChildren();
+  if (!list?.length) return;
+  const select = document.createElement('select');
+  for (const m of list) select.add(new Option(m.id, m.id));
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'btn btn-outline btn-sm';
+  add.textContent = '加入清单';
+  add.onclick = () => {
+    input.value = poolLines(input.value + '\n' + select.value).join('\n');
+    input.dispatchEvent(new Event('input'));
+  };
+  box.append(select, add);
+}
+
+function renderPools() {
+  const brain = state.config.brain;
+  const pools = $('model-pools');
+  pools.replaceChildren();
+  for (const p of ['claude', 'antigravity', ...Object.keys(brain.api || {}).sort().map(n => 'api:' + n)]) {
+    const owner = poolOwner(brain, p);
+    const card = document.createElement('div');
+    card.className = 'sub-card';
+    card.innerHTML = '<label class="field"><span></span><textarea rows="3" placeholder="每行一个模型 ID"></textarea></label><div class="pool-preview"></div>';
+    card.querySelector('span').textContent = p;
+    const input = card.querySelector('textarea');
+    input.value = (owner.models || []).join('\n');
+    input.oninput = () => {
+      owner.models = poolLines(input.value);
+      renderRoleSelects();
+    };
+    const choices = card.querySelector('.pool-preview');
+    previewModels(choices, state.models[owner.dialect || p], input);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-outline btn-sm';
+    button.textContent = p === 'claude' ? '刷新内置候选' : '拉取模型';
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        let models;
+        if (p === 'claude') {
+          models = (await api('/api/models')).catalog.claude;
+        } else {
+          const body = p === 'antigravity'
+            ? { provider: p, bin: $('cfg-agy-bin').value.trim() }
+            : { provider: 'api', dialect: owner.dialect, base_url: owner.base_url,
+                api_key_env: owner.api_key_env, proxy: owner.proxy, extra_headers: owner.extra_headers };
+          models = (await api('/api/models/fetch', { method: 'POST', body })).models;
+        }
+        if (!models?.length) throw new Error('未发现可用模型');
+        previewModels(choices, models, input);
+        toast('候选已更新，选择后可加入清单', 'ok');
+      } catch (e) {
+        toast(e.message, 'err');
+      } finally {
+        button.disabled = false;
+      }
+    };
+    card.append(button);
+    pools.append(card);
+  }
+}
+
+let routeRevision = 0;
+function showResolved(roles, error = '') {
+  $('route-error').textContent = error;
+  for (const key of roleKeys) {
+    const v = roles?.[key];
+    const hint = $('hint-' + key);
+    const source = v?.inherited_from ? '继承 ' + v.inherited_from : v?.source;
+    hint.textContent = v ? [targetText(v), source, ...(v.warnings || [])].filter(Boolean).join(' · ') : '待配置';
+    hint.classList.toggle('route-warning', !!v?.warnings?.length);
+  }
+}
+
+// 与保存共用服务端解析器。迟到的旧响应不得覆盖新选择。
+async function previewRoutes() {
+  const revision = ++routeRevision;
+  const explicit = $('use-roles').checked;
+  if (!explicit && state.legacyView) {
+    showResolved(state.legacyView);
+    return;
+  }
+  try {
+    const config = structuredClone(state.config);
+    config.brain.roles = explicit ? state.roleDraft : {};
+    config.brain.claude.allow_prod = $('cfg-claude-allow-prod').checked;
+    config.brain.antigravity.allow_prod = $('cfg-agy-allow-prod').checked;
+    if (explicit && !roleKeys.some(k => hasTarget(state.roleDraft[k]))) {
+      showResolved(null, '启用角色路由时请选择主聊模型');
+      return;
+    }
+    const data = await api('/api/config/validate', { method: 'POST', body: { mode: 'structured', config } });
+    if (revision === routeRevision) showResolved(data.resolved_roles, data.error);
+  } catch (e) {
+    if (revision === routeRevision) showResolved(null, e.message);
+  }
+}
+
+function renderRoleSelects() {
+  const brain = state.config.brain;
+  const options = [];
+  for (const p of ['claude', 'antigravity', ...Object.keys(brain.api || {}).sort().map(n => 'api:' + n)]) {
+    for (const model of poolOwner(brain, p).models || []) options.push({ provider: p, model });
+  }
+  const explicit = $('use-roles').checked;
+  $('role-routes').replaceChildren();
+  for (const key of roleKeys) {
+    const row = document.createElement('label');
+    row.className = 'route-row';
+    const title = document.createElement('span');
+    title.textContent = roleLabels[key] + ' · ' + key;
+    const sel = document.createElement('select');
+    sel.disabled = !explicit;
+    sel.add(new Option(!explicit ? '兼容模式' : key === 'chat' ? '请选择主聊（必填）' : '留空继承', ''));
+    const current = state.roleDraft[key];
+    for (const t of options) {
+      const selected = current?.provider === t.provider && current?.model === t.model;
+      sel.add(new Option(targetText(t), JSON.stringify(t), false, selected));
+    }
+    if (hasTarget(current) && !sel.value) {
+      sel.add(new Option(targetText(current) + '（清单外）', JSON.stringify(current), false, true));
+    }
+    sel.onchange = () => {
+      state.roleDraft[key] = sel.value ? JSON.parse(sel.value) : {};
+      previewRoutes();
+    };
+    const hint = document.createElement('small');
+    hint.id = 'hint-' + key;
+    row.append(title, sel, hint);
+    $('role-routes').append(row);
+  }
+  previewRoutes();
+}
+
+function renderRouting() {
+  state.roleDraft = structuredClone(state.config.brain.roles || {});
+  $('use-roles').checked = roleKeys.some(k => hasTarget(state.roleDraft[k]));
+  $('use-roles').onchange = renderRoleSelects;
+  $('cfg-agy-allow-prod').onchange = previewRoutes;
+  $('cfg-claude-allow-prod').onchange = previewRoutes;
+  const p = state.migration;
+  $('migration').hidden = !p;
+  if (p) {
+    $('migration-rows').replaceChildren();
+    for (const key of roleKeys) {
+      const row = $('migration-rows').insertRow();
+      row.insertCell().textContent = key;
+      for (const view of [p.disk, p.runtime, p.resolved_roles]) {
+        row.insertCell().textContent = targetText(view?.[key]);
+      }
+    }
+    $('migration-notes').textContent = p.notes.join('\n');
+    $('apply-migration').onclick = () => {
+      state.roleDraft = structuredClone(p.suggested);
+      for (const t of Object.values(state.roleDraft)) {
+        if (!t.provider || !t.model) continue;
+        const owner = poolOwner(state.config.brain, t.provider);
+        if (owner) owner.models = [...new Set([...(owner.models || []), t.model])];
+      }
+      $('use-roles').checked = true;
+      renderPools();
+      renderRoleSelects();
+    };
+  }
+  renderPools();
+  renderRoleSelects();
 }
 
 function renderConfigToUI() {
@@ -716,6 +901,7 @@ function renderConfigToUI() {
   $('cfg-claude-model-check').value = c.brain.claude.model_check || '';
 
   renderApiList();
+  renderRouting();
 
   // System tab
   $('cfg-id-self').value = c.identity.self_qq || '';
@@ -1083,6 +1269,8 @@ function renderApiList() {
 
 function collectConfigFromForms() {
   const c = structuredClone(state.config);
+  c.brain.roles = $('use-roles').checked ? structuredClone(state.roleDraft) : {};
+  if ($('use-roles').checked && !hasTarget(c.brain.roles.chat)) throw new Error('请选择主聊模型');
   c.brain.provider = $('cfg-brain-provider').value;
   c.brain.digest_provider = $('cfg-brain-digest-provider').value;
   c.brain.digest_model = $('cfg-brain-digest-model').value.trim();
@@ -1233,7 +1421,7 @@ async function validateOrSaveConfig(save, forceMode = null) {
     const res = await api('/api/config', { method: 'PUT', body: payload });
     state.config = res.config;
     state.rawToml = res.raw;
-    renderConfigToUI();
+    await loadConfig();
     updateBanners(res.restart_needed, true, '');
     if (state.activeTab === 'autonomy') {
       toast('config.toml 已保存，点击右上角「重启 bridge」后生效', 'ok', 5000);
@@ -1344,6 +1532,8 @@ function collectGeminiFieldsFromModal() {
 
 function openApiModal(editName = null) {
   state.editingApiName = editName;
+  $('api-pool').value = editName ? (state.config.brain.api[editName].models || []).join('\n') : '';
+  $('api-pool-preview').replaceChildren();
   state.apiModalFetchedModels = null;
   const sel = $('api-dialect');
   sel.innerHTML = state.dialects
@@ -1456,6 +1646,7 @@ async function saveApiModal() {
   }
 
   const endpoint = {
+    models: poolLines($('api-pool').value),
     dialect: $('api-dialect').value,
     base_url: $('api-base-url').value.trim(),
     probe_url: $('api-probe-url').value.trim(),
@@ -1479,7 +1670,8 @@ async function saveApiModal() {
     gemini: collectGeminiFieldsFromModal(),
   };
 
-  const nextCfg = collectConfigFromForms();
+  let nextCfg;
+  try { nextCfg = collectConfigFromForms(); } catch (e) { toast(e.message, 'err'); return; }
   if (!nextCfg.brain.api) nextCfg.brain.api = {};
   nextCfg.brain.api[name] = endpoint;
 
@@ -1515,20 +1707,22 @@ async function saveApiModal() {
 
 async function deleteApiEndpoint(name) {
   if (!confirm(`确认删除 API 端点 api:${name} 吗？（.env 中的密钥不会被自动删除）`)) return;
-  const nextCfg = collectConfigFromForms();
-  if (nextCfg.brain.provider === `api:${name}`) {
-    toast('该端点当前是默认主驱动，请先切换默认主驱动后再删除', 'err');
-    return;
-  }
-  if (nextCfg.brain.digest_provider === `api:${name}`) {
-    nextCfg.brain.digest_provider = '';
+  let nextCfg;
+  try { nextCfg = collectConfigFromForms(); } catch (e) { toast(e.message, 'err'); return; }
+  // 保留所有绑定，由后端根据本次提交的最终角色检查引用。
+  if (hasTarget(nextCfg.brain.roles.chat)) {
+    if (nextCfg.brain.provider === 'api:' + name) nextCfg.brain.provider = nextCfg.brain.roles.chat.provider;
+    if (nextCfg.brain.digest_provider === 'api:' + name) {
+      nextCfg.brain.digest_provider = '';
+      nextCfg.brain.digest_model = '';
+    }
   }
   delete nextCfg.brain.api[name];
   try {
     const res = await api('/api/config', { method: 'PUT', body: { mode: 'structured', config: nextCfg } });
     state.config = res.config;
     state.rawToml = res.raw;
-    renderConfigToUI();
+    await loadConfig();
     updateBanners(res.restart_needed, true, '');
     toast(`已删除 api:${name}`, 'ok');
   } catch (e) {

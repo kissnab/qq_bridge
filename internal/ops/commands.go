@@ -300,6 +300,26 @@ func (o *Ops) help(_ context.Context, r Request) (string, error) {
 	return strings.TrimSpace(b.String()), nil
 }
 
+func roleSummary(roles config.ResolvedRoles) string {
+	if len(roles) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n角色配置（跨厂独立执行尚未全部启用）")
+	for _, name := range config.RoleNames() {
+		if v, ok := roles[name]; ok {
+			fmt.Fprintf(&b, "\n%s=%s/%s", name, v.Provider, v.Model)
+			if v.InheritedFrom != "" {
+				fmt.Fprintf(&b, " ← %s", v.InheritedFrom)
+			}
+			for _, warning := range v.Warnings {
+				fmt.Fprintf(&b, " ⚠ %s", warning)
+			}
+		}
+	}
+	return b.String()
+}
+
 func (o *Ops) statusCmd(ctx context.Context, _ Request) (string, error) {
 	s := o.status.Snapshot(ctx)
 	var b strings.Builder
@@ -310,6 +330,9 @@ func (o *Ops) statusCmd(ctx context.Context, _ Request) (string, error) {
 	}
 	if s.Brain.Provider != "" {
 		fmt.Fprintf(&b, "大脑：%s（gen=%d，状态=%s，模型=%s）\n", s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat)
+		if summary := roleSummary(s.Brain.ResolvedRoles); summary != "" {
+			b.WriteString(strings.TrimPrefix(summary, "\n") + "\n")
+		}
 	}
 	fmt.Fprintf(&b, "今天：收到 %d 条，她发出 %d 条\n", s.Today.Received, s.Today.SentBySelf)
 	fmt.Fprintf(&b, "待发消息：%d\n", s.Queue.Outbox)

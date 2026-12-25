@@ -103,6 +103,27 @@ func dialectPresets() []DialectPreset {
 	}
 }
 
+func (s *Server) legacyRuntime() (*config.LegacyRuntimeOverride, bool) {
+	if resp, err := ops.CallCtl(s.sockPath(), []string{"__status"}, time.Second); err == nil && resp.Status != nil {
+		return resp.Status.Brain.Runtime, true
+	}
+	if st, err := ops.ReadStatusFile(s.statusPath()); err == nil {
+		return st.Brain.Runtime, false
+	}
+	return nil, false
+}
+
+func modelLibrary(cfg config.Config) map[string][]string {
+	m := map[string][]string{
+		"claude": cleanUniqueStrings(cfg.Brain.Claude.Models),
+		"antigravity": cleanUniqueStrings(cfg.Brain.Antigravity.Models),
+	}
+	for name, ac := range cfg.Brain.API {
+		m["api:"+name] = cleanUniqueStrings(ac.Models)
+	}
+	return m
+}
+
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	s.fileMu.Lock()
 	defer s.fileMu.Unlock()
@@ -139,8 +160,23 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		mtime = fi.ModTime().Format(time.RFC3339)
 	}
 
+	var legacy *config.LegacyRuntimeOverride
+	var preview *config.RolesMigrationPreview
+	if !cfg.Brain.Roles.IsExplicit() {
+		var live bool
+		legacy, live = s.legacyRuntime()
+		p := cfg.BuildRolesMigrationPreview(legacy)
+		if !live && legacy != nil {
+			p.Notes = append(p.Notes, "bridge 离线，运行值来自上次状态文件，可能已过期。")
+		}
+		preview = &p
+	}
+	roles, _ := cfg.ResolveRoles(legacy)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
+		"model_library":           modelLibrary(cfg),
+		"resolved_roles":          roles,
+		"roles_migration_preview": preview,
 		"exists":           exists,
 		"valid":            valid,
 		"validation_error": valError,
@@ -215,10 +251,12 @@ func (s *Server) handleValidateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg, tomlBytes, err := parseAndValidateConfigReq(req)
+	roles, _ := cfg.ResolveRoles(nil)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    true,
 			"valid": false,
+			"resolved_roles": roles,
 			"error": err.Error(),
 			"toml":  string(tomlBytes),
 		})
@@ -227,6 +265,7 @@ func (s *Server) handleValidateConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"valid":  true,
+		"resolved_roles": roles,
 		"config": cfg,
 		"toml":   string(tomlBytes),
 	})
@@ -246,8 +285,28 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 
 	s.fileMu.Lock()
 	cfgPath := s.configPath()
-	// 写前备份一份 .bak，方便必要时手动回退
+	// Validate 已检查候选配置的最终绑定。兼容模式还须保护启动时会覆盖磁盘的运行行。
 	if old, rerr := os.ReadFile(cfgPath); rerr == nil && len(old) > 0 {
+		if !cfg.Brain.Roles.IsExplicit() {
+			prev, _ := validateRawTOML(old)
+			var row *config.LegacyRuntimeOverride
+			for _, name := range prev.APINames() {
+				if _, kept := cfg.Brain.API[name]; kept {
+					continue
+				}
+				if row == nil {
+					row, _ = s.legacyRuntime()
+					if row == nil {
+						break
+					}
+				}
+				if row.Provider == "api:"+name {
+					s.fileMu.Unlock()
+					writeError(w, http.StatusBadRequest, "brain_runtime 仍引用 "+row.Provider+"，请先切换主聊或同次迁移角色")
+					return
+				}
+			}
+		}
 		_ = atomicWriteFile(cfgPath+".bak", old, 0o644)
 	}
 	if err := writePreservingInode(cfgPath, tomlBytes, 0o644); err != nil {
@@ -262,7 +321,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	// 失败不阻断保存（例如 bridge 未启动，或新增了需重启才注册的新 API 端点）。
 	brainReloaded := false
 	brainReloadMsg := ""
-	if resp, rerr := ops.CallCtl(s.sockPath(), []string{"brain", "reload"}, 3*time.Second); rerr == nil {
+	if cfg.Brain.Roles.IsExplicit() {
+		brainReloadMsg = "角色配置将在重启 bridge 后生效"
+	} else if resp, rerr := ops.CallCtl(s.sockPath(), []string{"brain", "reload"}, 3*time.Second); rerr == nil {
 		brainReloadMsg = strings.TrimSpace(resp.Text)
 		if strings.HasPrefix(brainReloadMsg, "已按 config.toml 重载大脑") {
 			brainReloaded = true
@@ -274,7 +335,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		"ok":               true,
 		"config":           cfg,
 		"raw":              string(tomlBytes),
-		"restart_needed":   s.isRestartNeeded(),
+		"restart_needed":   cfg.Brain.Roles.IsExplicit() || s.isRestartNeeded(),
 		"brain_reloaded":   brainReloaded,
 		"brain_reload_msg": brainReloadMsg,
 	})
@@ -314,6 +375,8 @@ func normalizeConfig(cfg *config.Config) {
 	cfg.Paths.Data = strings.TrimSpace(cfg.Paths.Data)
 	cfg.Paths.Identity = strings.TrimSpace(cfg.Paths.Identity)
 	cfg.Paths.Relations = strings.TrimSpace(cfg.Paths.Relations)
+	cfg.Brain.Claude.Models = cleanUniqueStrings(cfg.Brain.Claude.Models)
+	cfg.Brain.Antigravity.Models = cleanUniqueStrings(cfg.Brain.Antigravity.Models)
 	cfg.Brain.Provider = strings.TrimSpace(cfg.Brain.Provider)
 	cfg.Brain.DigestProvider = strings.TrimSpace(cfg.Brain.DigestProvider)
 	cfg.Brain.DigestModel = strings.TrimSpace(cfg.Brain.DigestModel)
@@ -359,6 +422,7 @@ func normalizeConfig(cfg *config.Config) {
 	cleanedAPI := make(map[string]config.APIBrainConfig, len(cfg.Brain.API))
 	for k, v := range cfg.Brain.API {
 		name := strings.TrimSpace(k)
+		v.Models = cleanUniqueStrings(v.Models)
 		v.Dialect = strings.TrimSpace(v.Dialect)
 		v.BaseURL = strings.TrimSpace(v.BaseURL)
 		v.ProbeURL = strings.TrimSpace(v.ProbeURL)

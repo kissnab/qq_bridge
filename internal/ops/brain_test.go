@@ -92,6 +92,31 @@ func TestRegisterBrainAndStatus(t *testing.T) {
 		t.Fatalf("unexpected /brain output: %s", bs)
 	}
 
+	cfg := config.Defaults()
+	cfg.Brain.DigestProvider = "antigravity"
+	fb.view.Runtime.ResolvedRoles, err = cfg.ResolveRoles(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw.SetRuntime(func(context.Context) (wake.RuntimeSnapshot, string) {
+		return fb.view.Runtime, "healthy"
+	})
+	for _, args := range [][]string{{"status"}, {"brain", "status"}} {
+		got := o.Exec(ctx, EntryLocal, args, "ctl")
+		if !strings.Contains(got, "digest=antigravity/") || !strings.Contains(got, "不能运行同步概要") ||
+			!strings.Contains(got, "chat_check=claude/") || !strings.Contains(got, "healthcheck=claude/") {
+			t.Fatal(got)
+		}
+	}
+	if err := sw.Write(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := ReadStatusFile(sw.path)
+	if err != nil || len(stored.Brain.ResolvedRoles) != 9 || stored.Brain.Runtime == nil ||
+		stored.Brain.Runtime.ModelCheck != fb.view.Runtime.ModelCheck {
+		t.Fatal(stored.Brain, err)
+	}
+
 	// QQ 执行 /brain use 需要二次确认
 	qqUse := o.Exec(ctx, EntryQQ, []string{"brain", "use", "antigravity", "--force", "gemini-2.5-pro"}, "m2")
 	if !strings.Contains(qqUse, "/confirm ") {

@@ -22,6 +22,7 @@ import (
 
 // ClaudeBrainConfig 是 Claude Code 驱动的配置。
 type ClaudeBrainConfig struct {
+	Models       []string `toml:"models" json:"models"`
 	Bin          string `toml:"bin" json:"bin"`
 	AllowProd    *bool  `toml:"allow_prod" json:"allow_prod,omitempty"`
 	ModelChat    string `toml:"model_chat" json:"model_chat"`
@@ -32,6 +33,7 @@ type ClaudeBrainConfig struct {
 
 // AntigravityBrainConfig 是 Antigravity 驱动的配置。
 type AntigravityBrainConfig struct {
+	Models         []string `toml:"models" json:"models"`
 	Bin            string `toml:"bin" json:"bin"`
 	AllowProd      *bool  `toml:"allow_prod" json:"allow_prod,omitempty"`
 	AuthMode       string `toml:"auth_mode" json:"auth_mode"`
@@ -51,7 +53,7 @@ type APICompatConfig struct {
 	MaxTokensField        string         `toml:"max_tokens_field" json:"max_tokens_field"`               // "" | "max_tokens" | "max_completion_tokens"
 	SystemRole            string         `toml:"system_role" json:"system_role"`                         // "" | "system" | "developer"
 	StreamIncludeUsage    *bool          `toml:"stream_include_usage" json:"stream_include_usage,omitempty"` // nil 表示按方言默认（true）
-	ReasoningEffort       string         `toml:"reasoning_effort" json:"reasoning_effort"`               // "" | "low" | "medium" | "high"
+	ReasoningEffort       string         `toml:"reasoning_effort" json:"reasoning_effort"`               // 空值省略，none 显式关闭推理
 	StripReasoningContent *bool          `toml:"strip_reasoning_content" json:"strip_reasoning_content,omitempty"` // nil 表示按默认（true）
 	SupportsVision        *bool          `toml:"supports_vision" json:"supports_vision,omitempty"`                 // nil 表示按实际模型默认判定（10 §7.1）
 	ExtraBody             map[string]any `toml:"extra_body" json:"extra_body,omitempty"`                           // 禁止包含受保护顶层字段
@@ -68,6 +70,7 @@ type APIGeminiConfig struct {
 
 // APIBrainConfig 是一个命名 HTTP/SSE API 端点的配置（[brain.api.<name>]）。
 type APIBrainConfig struct {
+	Models          []string `toml:"models" json:"models"`
 	Dialect         string            `toml:"dialect" json:"dialect"`                     // openai | deepseek | gemini | gemini-native | qwen | openrouter | custom
 	BaseURL         string            `toml:"base_url" json:"base_url"`                   // 如 https://api.deepseek.com/v1
 	ProbeURL        string            `toml:"probe_url" json:"probe_url"`                 // 可选：CheckHealth 探测地址，为空时用 base_url
@@ -311,6 +314,7 @@ type Config struct {
 	} `toml:"paths" json:"paths"`
 
 	Brain struct {
+		Roles       BrainRolesConfig `toml:"roles" json:"roles"`
 		Provider       string `toml:"provider" json:"provider"`               // "claude" | "antigravity" | "api:<name>"
 		DigestProvider string `toml:"digest_provider" json:"digest_provider"` // 可选：跨驱动独立指定积压概要执行方
 		DigestModel    string `toml:"digest_model" json:"digest_model"`       // 可选：跨驱动独立指定积压概要模型
@@ -325,11 +329,15 @@ type Config struct {
 	} `toml:"brain" json:"brain"`
 
 	Router struct {
-		IgnoredSenders  []int64 `toml:"ignored_senders" json:"ignored_senders"` // 不触发唤醒的发送者，例如其他机器人（02 §3.3）
-		GroupLimit10m   int     `toml:"group_limit_10m" json:"group_limit_10m"`
-		GroupLimit1h    int     `toml:"group_limit_1h" json:"group_limit_1h"`
-		PrivateLimit10m int     `toml:"private_limit_10m" json:"private_limit_10m"`
-		PrivateLimit1h  int     `toml:"private_limit_1h" json:"private_limit_1h"`
+		IgnoredSenders        []int64 `toml:"ignored_senders" json:"ignored_senders"` // 不触发唤醒的发送者，例如其他机器人（02 §3.3）
+		GroupLimit10m         int     `toml:"group_limit_10m" json:"group_limit_10m"`
+		GroupLimit1h          int     `toml:"group_limit_1h" json:"group_limit_1h"`
+		PrivateLimit10m       int     `toml:"private_limit_10m" json:"private_limit_10m"`
+		PrivateLimit1h        int     `toml:"private_limit_1h" json:"private_limit_1h"`
+		FollowupDailyPerGroup int     `toml:"followup_daily_per_group" json:"followup_daily_per_group"`
+		FollowupDailyTotal    int     `toml:"followup_daily_total" json:"followup_daily_total"`
+		FollowupChainMax      int     `toml:"followup_chain_max" json:"followup_chain_max"`
+		FollowupSilentClose   int     `toml:"followup_silent_close" json:"followup_silent_close"`
 	} `toml:"router" json:"router"`
 
 	OneBot struct {
@@ -454,6 +462,10 @@ func Defaults() Config {
 	c.Router.GroupLimit1h = 40
 	c.Router.PrivateLimit10m = 20
 	c.Router.PrivateLimit1h = 60
+	c.Router.FollowupDailyPerGroup = 150
+	c.Router.FollowupDailyTotal = 500
+	c.Router.FollowupChainMax = 20
+	c.Router.FollowupSilentClose = 3
 	c.OneBot.URL = "ws://napcat:3001"
 	c.OneBot.ActionTimeout = dur(10 * time.Second)
 	c.OneBot.HeartbeatMisses = 3
@@ -631,8 +643,18 @@ func (c Config) Validate() error {
 	if c.Media.JPEGQuality < 1 || c.Media.JPEGQuality > 100 {
 		bad("media.jpeg_quality 必须在 1..100 之间")
 	}
+	checkModels := func(prefix string, models []string) {
+		for i, id := range models {
+			if !validModelID(id) {
+				bad("%s.models[%d] 模型 ID 为空或含非法空白", prefix, i)
+			}
+		}
+	}
+	checkModels("brain.claude", c.Brain.Claude.Models)
+	checkModels("brain.antigravity", c.Brain.Antigravity.Models)
 	for _, name := range c.APINames() {
 		ac := c.Brain.API[name]
+		checkModels("brain.api."+name, ac.Models)
 		prefix := "brain.api." + name
 		if !apiNameRe.MatchString(name) {
 			bad("%s 名称只允许小写字母、数字、下划线和连字符", prefix)
@@ -642,7 +664,7 @@ func (c Config) Validate() error {
 		default:
 			bad("%s.dialect 不支持 %q", prefix, ac.Dialect)
 		}
-		if err := validateHTTPURL(ac.BaseURL); err != nil {
+		if err := validateHTTPURL(ac.BaseURL); err != nil && (ac.BaseURL != "" || len(c.CheckProviderReferences("api:"+name)) > 0) {
 			bad("%s.base_url 非法：%v", prefix, err)
 		}
 		if ac.ProbeURL != "" {
@@ -667,7 +689,7 @@ func (c Config) Validate() error {
 			bad("%s.compat.system_role 不支持 %q", prefix, ac.Compat.SystemRole)
 		}
 		switch ac.Compat.ReasoningEffort {
-		case "", "low", "medium", "high":
+		case "", "none", "minimal", "low", "medium", "high", "xhigh":
 		default:
 			bad("%s.compat.reasoning_effort 不支持 %q", prefix, ac.Compat.ReasoningEffort)
 		}
@@ -696,10 +718,14 @@ func (c Config) Validate() error {
 			bad("%s.gemini.thinking_budget 必须 >= -1", prefix)
 		}
 	}
-	if _, ok := c.BrainProfileFor(c.Brain.Provider); !ok {
+	if c.Brain.Roles.IsExplicit() {
+		if _, err := c.ResolveRoles(nil); err != nil {
+			bad("%v", err)
+		}
+	} else if _, ok := c.BrainProfileFor(c.Brain.Provider); !ok {
 		bad("brain.provider 不支持 %q", c.Brain.Provider)
 	}
-	if c.Brain.DigestProvider != "" {
+	if !c.Brain.Roles.IsExplicit() && c.Brain.DigestProvider != "" {
 		if _, ok := c.BrainProfileFor(c.Brain.DigestProvider); !ok {
 			bad("brain.digest_provider 不支持 %q", c.Brain.DigestProvider)
 		}

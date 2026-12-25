@@ -649,3 +649,101 @@ func TestAutonomyAllowChatsNormalizeAndReject(t *testing.T) {
 		t.Fatalf("expected 400 for invalid chat key, got %d %s", resp.StatusCode, body)
 	}
 }
+
+func TestRolesLibraryMigrationAndDelete(t *testing.T) {
+	srv, ts, _ := setupTestWebUI(t)
+	auth := map[string]string{"Authorization": "Bearer " + srv.Token()}
+	url := ts.URL + "/api/config"
+	get := func() config.Config {
+		t.Helper()
+		resp, raw := doReq(t, http.MethodGet, url, nil, auth, nil)
+		var data struct {
+			Config  config.Config                 `json:"config"`
+			Models  map[string][]string           `json:"model_library"`
+			Roles   config.ResolvedRoles          `json:"resolved_roles"`
+			Preview *config.RolesMigrationPreview `json:"roles_migration_preview"`
+		}
+		if err := json.Unmarshal(raw, &data); err != nil || resp.StatusCode != 200 || len(data.Roles) != 9 ||
+			data.Models == nil || (data.Preview == nil) != data.Config.Brain.Roles.IsExplicit() {
+			t.Fatal(err, string(raw))
+		}
+		if !data.Config.Brain.Roles.IsExplicit() && len(data.Roles["digest"].Warnings) == 0 {
+			t.Fatal("missing antigravity warning")
+		}
+		return data.Config
+	}
+	c := get()
+	save := func(want int) {
+		t.Helper()
+		resp, raw := doReq(t, http.MethodPut, url, map[string]any{"mode": "structured", "config": c}, auth, nil)
+		if resp.StatusCode != want {
+			t.Fatal(resp.StatusCode, string(raw))
+		}
+	}
+	yes := true
+	c.Brain.API = map[string]config.APIBrainConfig{"one": {
+		BaseURL: "https://example.com/v1", APIKeyEnv: "ONE_KEY", AllowProd: &yes,
+		Models: []string{" manual ", "manual"}, Compat: config.APICompatConfig{ReasoningEffort: "none"},
+	}}
+	c.Brain.Roles.Chat = config.RoleTarget{Provider: "api:one", Model: "manual"}
+	save(200)
+	resp, _ := doReq(t, http.MethodPost, ts.URL+"/api/models/fetch", map[string]string{"provider": "api", "base_url": "://invalid"}, auth, nil)
+	if resp.StatusCode < 400 {
+		t.Fatal("expected fetch failure")
+	}
+	c = get()
+	if ac := c.Brain.API["one"]; len(ac.Models) != 1 || ac.Models[0] != "manual" || ac.Compat.ReasoningEffort != "none" {
+		t.Fatal(ac)
+	}
+	delete(c.Brain.API, "one")
+	save(400)
+	if len(get().Brain.API) != 1 {
+		t.Fatal("invalid save changed disk")
+	}
+	c.Brain.Roles.Chat = config.RoleTarget{Provider: "claude", Model: "manual"}
+	save(200)
+	if len(get().Brain.API) != 0 {
+		t.Fatal("rebind and delete failed")
+	}
+}
+
+func TestLegacyRuntimePreviewAndDeletionGuard(t *testing.T) {
+	srv, ts, _ := setupTestWebUI(t)
+	auth := map[string]string{"Authorization": "Bearer " + srv.Token()}
+	url := ts.URL + "/api/config"
+	raw, err := os.ReadFile(srv.configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	withAPI := string(raw) + `
+[brain.api.live]
+base_url = "https://example.com/v1"
+api_key_env = "LIVE_KEY"
+allow_prod = true
+models = ["main", "low", "probe"]
+`
+	if err := os.WriteFile(srv.configPath(), []byte(withAPI), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var st ops.Status
+	st.Brain.Runtime = &config.LegacyRuntimeOverride{Provider: "api:live", ModelChat: "main", ModelChatLow: "low", ModelDigest: "low", ModelCheck: "probe"}
+	data, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srv.statusPath(), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, data = doReq(t, http.MethodGet, url, nil, auth, nil)
+	var view struct {
+		Preview config.RolesMigrationPreview `json:"roles_migration_preview"`
+	}
+	if err := json.Unmarshal(data, &view); err != nil || view.Preview.Disk["chat"].Provider != "antigravity" ||
+		view.Preview.Suggested.Healthcheck.Model != "probe" || view.Preview.Suggested.ChatCheck.Model != "main" {
+		t.Fatal(err, string(data))
+	}
+	resp, data := doReq(t, http.MethodPut, url, map[string]string{"mode": "raw", "raw": string(raw)}, auth, nil)
+	if resp.StatusCode != 400 || !strings.Contains(string(data), "brain_runtime") {
+		t.Fatal(resp.StatusCode, string(data))
+	}
+}

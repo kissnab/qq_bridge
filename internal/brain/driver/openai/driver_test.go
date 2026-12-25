@@ -974,3 +974,21 @@ func TestGeminiTerminalUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestReasoningEffortWirePresence(t *testing.T) {
+	for _, effort := range []string{"", "none", "high"} {
+		spec := ResolveDialect("openai", CompatOverrides{ReasoningEffort: effort})
+		raw, err := (openaiCodec{}).EncodeRequest(wireRequest{Model: "gpt-6.1-terra", Dialect: spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		got, present := body["reasoning_effort"]
+		if present != (effort != "") || present && got != effort {
+			t.Fatalf("effort=%q body=%s", effort, raw)
+		}
+	}
+}

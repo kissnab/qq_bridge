@@ -381,6 +381,18 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	if cfg.Router.PrivateLimit1h > 0 {
 		rtcfg.PrivateLimit1h = cfg.Router.PrivateLimit1h
 	}
+	if cfg.Router.FollowupDailyPerGroup > 0 {
+		rtcfg.DailyPerGroup = cfg.Router.FollowupDailyPerGroup
+	}
+	if cfg.Router.FollowupDailyTotal > 0 {
+		rtcfg.DailyTotal = cfg.Router.FollowupDailyTotal
+	}
+	if cfg.Router.FollowupChainMax >= 0 {
+		rtcfg.ChainMax = cfg.Router.FollowupChainMax
+	}
+	if cfg.Router.FollowupSilentClose >= 0 {
+		rtcfg.SilentCloseCount = cfg.Router.FollowupSilentClose
+	}
 	rtcfg.InputDebounce = 3 * time.Second
 	rtcfg.InputDebounceMax = 10 * time.Second
 	rtcfg.SilentFollowWindow = 60 * time.Second
@@ -405,13 +417,13 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Ops.RegisterCheck(a.Wake.StartCheck)
 	a.Ops.RegisterBrain(a.Wake)
 	a.Ops.RegisterMemory(a.Memory)
-	a.Status.SetBrain(func(ctx context.Context) (string, int64, string, string) {
+	a.Status.SetRuntime(func(ctx context.Context) (wake.RuntimeSnapshot, string) {
 		snap := a.Runtime.Snapshot()
 		st := ""
 		if bs, err := a.Wake.BrainStates().Get(ctx); err == nil {
 			st = bs.State
 		}
-		return snap.Provider, snap.Gen, st, snap.ModelChat
+		return snap, st
 	})
 	a.Status.SetDigest(func(context.Context) (string, string, bool) {
 		dt := wake.ResolveDigestTarget(a.Runtime.Snapshot(), cfg)

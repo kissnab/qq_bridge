@@ -16,6 +16,7 @@ import (
 
 // RuntimeSnapshot 是某次准入/尝试锁定的大脑驱动与模型快照。
 type RuntimeSnapshot struct {
+	ResolvedRoles config.ResolvedRoles `json:"resolved_roles,omitempty"`
 	Provider     string
 	Gen          int64
 	ModelChat    string
@@ -99,9 +100,62 @@ func (r *RuntimeStore) SetHooks(onSwitch func(from, to RuntimeSnapshot), onClear
 	r.onClearDigest = onClearDigest
 }
 
+// LegacyOverride 保留运行行的五列原值，独立概要覆盖由配置解析器处理。
+func (s RuntimeSnapshot) LegacyOverride() config.LegacyRuntimeOverride {
+	return config.LegacyRuntimeOverride{
+		Provider: s.Provider, ModelChat: s.ModelChat, ModelChatLow: s.ModelChatLow,
+		ModelDigest: s.ModelDigest, ModelCheck: s.ModelCheck,
+	}
+}
+
+// 同一运行行只有一个 provider。跨厂目标仅展示，不能将它的模型名传给主聊驱动。
+func chatProjection(roles config.ResolvedRoles) RuntimeSnapshot {
+	chat := roles["chat"]
+	local := func(name string) string {
+		if v := roles[name]; v.Provider == chat.Provider {
+			return v.Model
+		}
+		return chat.Model
+	}
+	return RuntimeSnapshot{
+		Gen: 1, Provider: chat.Provider, ModelChat: chat.Model,
+		ModelChatLow: local("chat_low"), ModelDigest: local("digest"), ModelCheck: local("healthcheck"),
+	}
+}
+
+// 每次分配独立视图，调用方修改 map 或警告切片不会影响调度快照。
+func (r *RuntimeStore) withRoles(s RuntimeSnapshot) RuntimeSnapshot {
+	cfg := r.cfg
+	if cfg.Brain.Roles.IsExplicit() {
+		cfg.Brain.Roles.Chat = config.RoleTarget{Provider: s.Provider, Model: s.ModelChat}
+	}
+	row := s.LegacyOverride()
+	s.ResolvedRoles, _ = cfg.ResolveRoles(&row)
+	if cfg.Brain.Roles.IsExplicit() {
+		actual := ResolveDigestTarget(s, cfg)
+		v := s.ResolvedRoles["digest"]
+		if actual.Provider != v.Provider || actual.Model != v.Model {
+			v.Warnings = append(v.Warnings, fmt.Sprintf("P1a 概要执行仍使用 %s/%s", actual.Provider, actual.Model))
+			if actual.Provider == "antigravity" {
+				v.Warnings = append(v.Warnings, "当前执行驱动不支持硬输出上限，不能运行同步概要")
+			}
+			s.ResolvedRoles["digest"] = v
+		}
+	}
+	return s
+}
+
 // Init 从数据库加载 brain_runtime；不存在时按 config.toml 写入初始行。
 func (r *RuntimeStore) Init(ctx context.Context) error {
-	var loaded RuntimeSnapshot
+	var loaded, disk RuntimeSnapshot
+	explicit := r.cfg.Brain.Roles.IsExplicit()
+	if explicit {
+		roles, err := r.cfg.ResolveRoles(nil)
+		if err != nil {
+			return err
+		}
+		disk = chatProjection(roles)
+	}
 	err := r.db.Write(ctx, func(tx *store.Tx) error {
 		cur, ok, err := store.Get[store.BrainRuntime](ctx, tx, "id = 1")
 		if err != nil {
@@ -111,6 +165,9 @@ func (r *RuntimeStore) Init(ctx context.Context) error {
 			r.mu.RLock()
 			initSnap := r.snap
 			r.mu.RUnlock()
+			if explicit {
+				initSnap = disk
+			}
 			row := store.BrainRuntime{
 				ID:           1,
 				Provider:     initSnap.Provider,
@@ -129,6 +186,16 @@ func (r *RuntimeStore) Init(ctx context.Context) error {
 			return nil
 		}
 		loaded = snapshotFromRow(cur)
+		if explicit && (cur.Provider != disk.Provider || loaded.LegacyOverride() != disk.LegacyOverride()) {
+			disk.Gen = cur.Gen + 1
+			loaded = disk
+			_, err := store.Update[store.BrainRuntime](ctx, tx, map[string]any{
+				"provider": disk.Provider, "gen": disk.Gen, "model_chat": disk.ModelChat,
+				"model_chat_low": disk.ModelChatLow, "model_digest": disk.ModelDigest,
+				"model_check": disk.ModelCheck, "updated_by": "init:roles", "updated_at": store.Ms(r.clock.Now()),
+			}, "id = 1")
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -155,7 +222,7 @@ func snapshotFromRow(cur store.BrainRuntime) RuntimeSnapshot {
 func (r *RuntimeStore) Snapshot() RuntimeSnapshot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.snap
+	return r.withRoles(r.snap)
 }
 
 // SnapshotTx 在调用方的写事务内读取当前运行时快照（数据库事务为唯一准源）。
@@ -166,7 +233,7 @@ func (r *RuntimeStore) SnapshotTx(ctx context.Context, tx *store.Tx) (RuntimeSna
 			return RuntimeSnapshot{}, err
 		}
 		if ok {
-			return snapshotFromRow(cur), nil
+			return r.withRoles(snapshotFromRow(cur)), nil
 		}
 	}
 	return r.Snapshot(), nil
@@ -341,6 +408,19 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 			return errors.New("model_chat 不能为空")
 		}
 
+		if r.cfg.Brain.Roles.IsExplicit() {
+			if overrides.ChatLow != "" || overrides.Check != "" || overrides.Digest != "" {
+				return errors.New("显式角色模式只支持临时覆盖主聊，请在角色路由中调整其他模型")
+			}
+			cfg := r.cfg
+			cfg.Brain.Roles.Chat = config.RoleTarget{Provider: target, Model: next.ModelChat}
+			roles, err := cfg.ResolveRoles(nil)
+			if err != nil {
+				return err
+			}
+			next = chatProjection(roles)
+			next.Gen = prev.Gen + 1
+		}
 		now := r.clock.Now()
 		row := store.BrainRuntime{
 			ID:           1,
@@ -453,11 +533,14 @@ func (r *RuntimeStore) Switch(ctx context.Context, target string, overrides Mode
 	if cbSwitch != nil {
 		cbSwitch(prev, next)
 	}
-	return next, nil
+	return r.withRoles(next), nil
 }
 
 // Reload 从 config.toml 重置当前运行的大脑驱动与模型。
 func (r *RuntimeStore) Reload(ctx context.Context, force bool) (RuntimeSnapshot, error) {
+	if chat := r.cfg.Brain.Roles.Chat; r.cfg.Brain.Roles.IsExplicit() {
+		return r.Switch(ctx, chat.Provider, ModelOverrides{Chat: chat.Model}, force, "reload")
+	}
 	prov := normalizeProvider(r.cfg.Brain.Provider)
 	prof, ok := r.cfg.BrainProfileFor(prov)
 	if !ok {

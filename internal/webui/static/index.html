@@ -189,7 +189,7 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h3>默认大脑与跨驱动积压概要</h3>
+                <h3>启动配置 · 旧版大脑默认值</h3>
                 <p class="muted small">修改启动配置并保存到 config.toml；新增或改动 API 端点后需重启 bridge。</p>
               </div>
               <div class="btn-row">
@@ -215,6 +215,27 @@
                 <input id="cfg-brain-slots" type="number" min="1" max="16" />
               </label>
             </div>
+          </div>
+
+          <div class="card">
+            <h3>模型库</h3>
+            <p class="muted">每行一个模型 ID。可从候选列表加入，刷新不会覆盖手工清单。连接和生产权限在下方管理。</p>
+            <div class="model-pools" id="model-pools"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>角色路由</h3>
+              <label class="switch-inline"><input type="checkbox" id="use-roles" />启用显式角色</label>
+            </div>
+            <p class="muted">启用后主聊必填，其他角色留空继承整对目标。保存后重启生效。当前阶段只投影主聊及同厂低档、自检与概要，独立巡群和其他跨厂执行尚未启用。</p>
+            <details id="migration">
+              <summary>预览从旧配置迁移</summary>
+              <div class="route-table"><table><thead><tr><th>角色</th><th>磁盘</th><th>运行</th><th>建议结果</th></tr></thead><tbody id="migration-rows"></tbody></table></div>
+              <p id="migration-notes"></p>
+              <button class="btn btn-outline btn-sm" id="apply-migration">填入建议并补齐模型库</button>
+            </details>
+            <div id="role-routes"></div>
+            <p id="route-error" role="status"></p>
           </div>
 
           <div class="grid-2">
@@ -712,6 +733,11 @@
             <input id="api-base-url" type="text" placeholder="https://api.deepseek.com/v1" />
           </label>
           <label class="field">
+            <span>模型库（每行一个 ID）</span>
+            <textarea rows="3" id="api-pool"></textarea>
+            <span id="api-pool-preview"></span>
+          </label>
+          <label class="field">
             <span>密钥环境变量名 (api_key_env)</span>
             <input id="api-key-env" type="text" placeholder="DEEPSEEK_API_KEY" />
           </label>
@@ -847,6 +873,9 @@
               <span>reasoning_effort</span>
               <select id="api-compat-effort">
                 <option value="">不传</option>
+                <option value="none">none（关闭推理）</option>
+                <option value="minimal">minimal</option>
+                <option value="xhigh">xhigh</option>
                 <option value="low">low</option>
                 <option value="medium">medium</option>
                 <option value="high">high</option>

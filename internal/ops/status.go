@@ -12,8 +12,10 @@ import (
 	"sort"
 	"time"
 
+	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
 // Version 是 bridge 的版本，构建时用 -ldflags 设置。
@@ -47,6 +49,8 @@ type Status struct {
 		Types []string `json:"types,omitempty"`
 	} `json:"alerts"`
 	Brain struct {
+		ResolvedRoles config.ResolvedRoles          `json:"resolved_roles,omitempty"`
+		Runtime       *config.LegacyRuntimeOverride `json:"runtime,omitempty"`
 		Provider          string `json:"provider,omitempty"`
 		Gen               int64  `json:"gen,omitempty"`
 		State             string `json:"state,omitempty"`
@@ -63,8 +67,14 @@ type StatusWriter struct {
 	path   string
 	clock  core.Clock
 	log    *slog.Logger
+	runtime func(context.Context) (wake.RuntimeSnapshot, string)
 	brain  func(context.Context) (provider string, gen int64, state string, modelChat string)
 	digest func(context.Context) (provider string, model string, independent bool)
+}
+
+// SetRuntime 从同一代快照读取主聊和角色投影。
+func (w *StatusWriter) SetRuntime(f func(context.Context) (wake.RuntimeSnapshot, string)) {
+	w.runtime = f
 }
 
 // SetBrain 设置读取当前活动大脑状态与模型的回调。
@@ -124,7 +134,12 @@ func (w *StatusWriter) Snapshot(ctx context.Context) Status {
 		}
 		sort.Strings(s.Alerts.Types)
 	}
-	if w.brain != nil {
+	if w.runtime != nil {
+		snap, state := w.runtime(ctx)
+		row := snap.LegacyOverride()
+		s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat = snap.Provider, snap.Gen, state, snap.ModelChat
+		s.Brain.Runtime, s.Brain.ResolvedRoles = &row, snap.ResolvedRoles
+	} else if w.brain != nil {
 		s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat = w.brain(ctx)
 	}
 	if w.digest != nil {

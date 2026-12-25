@@ -333,6 +333,7 @@ func (o *Ops) RegisterBrain(b BrainAdmin) {
 				if v.DigestProvider != "" && (v.DigestProvider != v.Runtime.Provider || (v.DigestModel != "" && v.DigestModel != v.Runtime.ModelDigest)) {
 					fmt.Fprintf(&sb, "\n概要：%s -> %s", v.DigestProvider, v.DigestModel)
 				}
+				sb.WriteString(roleSummary(v.Runtime.ResolvedRoles))
 				if v.Shared.State != wake.BrainHealthy {
 					fmt.Fprintf(&sb, "\n共享阻断：%s（%s）", v.Shared.State, v.Shared.Reason)
 				}

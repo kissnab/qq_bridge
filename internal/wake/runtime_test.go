@@ -187,3 +187,72 @@ func TestRuntimeSwitchBlockedByLeaseAndIsolation(t *testing.T) {
 		t.Fatalf("expected failure for non-active provider antigravity to be recorded on its row, got %+v", ps)
 	}
 }
+
+func TestRolesInitProjectionAndLegacyRestart(t *testing.T) {
+	f := setup(t)
+	cfg := multiCfg(true)
+	start := func() *RuntimeStore {
+		t.Helper()
+		rt := NewRuntimeStore(f.db, cfg, nil, nil, f.o.d.Clock, nil)
+		if err := rt.Init(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		return rt
+	}
+	old, err := start().Switch(f.ctx, "agy", ModelOverrides{Chat: "legacy", Check: "probe"}, true, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := start().Snapshot()
+	if s.Gen != old.Gen || s.LegacyOverride() != old.LegacyOverride() || s.ResolvedRoles["chat_check"].Model != "legacy" || s.ResolvedRoles["healthcheck"].Model != "probe" {
+		t.Fatal(s)
+	}
+	cfg.Brain.Roles = config.BrainRolesConfig{
+		Chat: config.RoleTarget{Provider: "claude", Model: "disk"},
+		ChatLow: config.RoleTarget{Provider: "claude", Model: "small"},
+		Digest: config.RoleTarget{Provider: "antigravity", Model: "foreign"},
+	}
+	rt := start()
+	s = rt.Snapshot()
+	if s.Gen != old.Gen+1 || s.Provider != "claude" || s.ModelChat != "disk" || s.ModelChatLow != "small" ||
+		s.ModelCheck != "disk" || s.ModelDigest != "disk" || s.ResolvedRoles["digest"].Model != "foreign" {
+		t.Fatal(s)
+	}
+	delete(s.ResolvedRoles, "chat")
+	if rt.Snapshot().ResolvedRoles["chat"].Model != "disk" {
+		t.Fatal("shared mutable snapshot")
+	}
+	row, found, err := store.Get[store.BrainRuntime](f.ctx, f.db, "id=1")
+	if err != nil || !found || snapshotFromRow(row).LegacyOverride() != s.LegacyOverride() || row.Gen != s.Gen || start().Snapshot().Gen != s.Gen {
+		t.Fatal(row, err)
+	}
+}
+
+func TestRolesFirstInitAndTemporaryChat(t *testing.T) {
+	f := setup(t)
+	if err := f.db.Write(f.ctx, func(tx *store.Tx) error {
+		_, err := store.Delete[store.BrainRuntime](f.ctx, tx, "id=1")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := multiCfg(true)
+	cfg.Brain.Roles.Chat = config.RoleTarget{Provider: "antigravity", Model: "first"}
+	cfg.Brain.Roles.Healthcheck = config.RoleTarget{Provider: "antigravity", Model: "probe"}
+	rt := NewRuntimeStore(f.db, cfg, nil, nil, nil, nil)
+	if err := rt.Init(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := rt.Snapshot()
+	if first.Gen != 1 || first.Provider != "antigravity" || first.ModelChatLow != "first" || first.ModelCheck != "probe" {
+		t.Fatal(first)
+	}
+	temp, err := rt.Switch(f.ctx, "agy", ModelOverrides{Chat: "temporary"}, true, "test")
+	if err != nil || temp.ResolvedRoles["chat_check"].Model != "temporary" || temp.ModelCheck != "probe" {
+		t.Fatal(temp, err)
+	}
+	back, err := rt.Reload(f.ctx, true)
+	if err != nil || back.Gen != 3 || back.LegacyOverride() != first.LegacyOverride() {
+		t.Fatal(back, err)
+	}
+}

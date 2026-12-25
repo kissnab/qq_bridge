@@ -1081,3 +1081,19 @@ input:focus, select:focus, textarea:focus {
   .content { padding: 14px 12px 36px; }
   .topbar { padding: 0 12px; }
 }
+
+.model-pools { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; }
+.model-pools textarea { font-family: var(--mono); resize: vertical; }
+.pool-preview, #api-pool-preview { display: flex; gap: 6px; margin: 8px 0; }
+.pool-preview select, #api-pool-preview select { flex: 1; min-width: 0; }
+.route-row { display: grid; grid-template-columns: 1fr 1.25fr 1.25fr; gap: 12px; padding: 10px 0; align-items: center; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.route-row select { min-width: 0; width: 100%; }
+.route-row small { color: var(--text-muted); }
+.route-row .route-warning, #route-error { color: #a14708; }
+#migration { padding: 12px; background: var(--primary-soft); border-radius: var(--radius-sm); }
+#migration summary { cursor: pointer; color: var(--primary); }
+#migration-notes { white-space: pre-line; }
+.route-table { overflow-x: auto; }
+.route-table table { width: 100%; text-align: left; }
+.route-table td, .route-table th { padding: 6px; }
+@media (max-width: 780px) { .route-row { grid-template-columns: 1fr; gap: 5px; } }
