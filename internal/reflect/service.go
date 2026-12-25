@@ -71,6 +71,17 @@ func (s *Service) runtime() wake.RuntimeSnapshot {
 	return wake.RuntimeSnapshot{Provider: "claude", ModelChat: s.Config.Brain.Claude.ModelChat, ModelChatLow: s.Config.Brain.Claude.ModelChatLow, ModelDigest: s.Config.Brain.Claude.ModelDigest}
 }
 
+func (s *Service) ScheduleTransientSummaryTx(ctx context.Context, tx *store.Tx, o store.Outbox) error {
+	if o.Source != "reply" || o.SesID == "" || o.State != store.OutSent {
+		return nil
+	}
+	ses, ok, err := store.Get[store.Session](ctx, tx, "ses_id=?", o.SesID)
+	if err != nil || !ok || ses.State != "closed" || ses.CloseReason != "transient_chat_check" {
+		return err
+	}
+	return s.ScheduleSummary(ctx, tx, ses.ID)
+}
+
 func (s *Service) ScheduleSummary(ctx context.Context, tx *store.Tx, ses string) error {
 	_, err := s.Scheduler.Schedule(ctx, tx, scheduler.JobSpec{Kind: core.JobSummarize, DedupeKey: "summarize:" + ses,
 		OnExists: scheduler.Keep, Payload: ses, DueAt: s.Clock.Now(), CreatedBy: "08"})

@@ -97,6 +97,31 @@ func (s *Service) Summarize(ctx context.Context, id string) error {
 	if _, ok, err := store.Get[store.Decision](ctx, s.DB, "module='08' AND subject_id=? AND reason_code IN ?", id, []string{"EPISODE_TOO_SHORT", "EPISODE_FAILED"}); err != nil || ok {
 		return err
 	}
+	if ses.CloseReason == "transient_chat_check" {
+		// 同一批可能分多条发送，等全部确认完再冻结来源。
+		var sent bool
+		err := s.DB.Write(ctx, func(tx *store.Tx) error {
+			n, err := store.Count[store.Outbox](ctx, tx, "ses_id=? AND source='reply' AND state IN ('pending','sending','unknown') AND confirm_closed_at=0", id)
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				return scheduler.ErrPending
+			}
+			n, err = store.Count[store.Outbox](ctx, tx, "ses_id=? AND source='reply' AND state='sent'", id)
+			if err != nil {
+				return err
+			}
+			sent = n > 0
+			if !sent {
+				return decision(ctx, tx, id, "EPISODE_TOO_SHORT")
+			}
+			return nil
+		})
+		if err != nil || !sent {
+			return err
+		}
+	}
 	var rows []store.EpisodeSource
 	var mark int64
 	err = s.DB.View(ctx, func(q store.Querier) error {

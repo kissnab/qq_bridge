@@ -208,3 +208,16 @@ func TestEngineNonStreamingTotalAndFailures(t *testing.T) {
 		t.Fatalf("res3=%+v u3=%+v", res3, u3)
 	}
 }
+
+func TestNoPersistForbidsFormatFix(t *testing.T) {
+	e, drv, u := newEngineEnv(t, Capabilities{SupportsResume: true, SupportsPerRequestUsage: true}, func(ctx context.Context, req InvokeRequest, _ InvokeSink) InvokeResult {
+		_ = req.BeforeDeliver(ctx, req.RunNo)
+		return InvokeResult{ExternalSessionID: "ext", Text: "[沉默]\n还有话", HasResult: true, NumTurns: 1, UsageKnown: true, Delivered: true}
+	})
+	spec := baseSpec(u)
+	spec.NoPersist = true
+	res := e.Run(t.Context(), spec)
+	if res.OK || res.ErrorClass != ErrInvalidOutput || len(drv.reqs) != 1 || !drv.reqs[0].NoPersist {
+		t.Fatalf("%+v", res)
+	}
+}

@@ -830,6 +830,7 @@ function renderRoleSelects() {
 }
 
 function renderRouting() {
+  $('isolated-chats').value = (state.config.brain.chat_check_isolated_chats || []).join('\n');
   state.roleDraft = structuredClone(state.config.brain.roles || {});
   $('use-roles').checked = roleKeys.some(k => hasTarget(state.roleDraft[k]));
   $('use-roles').onchange = renderRoleSelects;
@@ -1269,6 +1270,7 @@ function renderApiList() {
 
 function collectConfigFromForms() {
   const c = structuredClone(state.config);
+  c.brain.chat_check_isolated_chats = poolLines($('isolated-chats').value);
   c.brain.roles = $('use-roles').checked ? structuredClone(state.roleDraft) : {};
   if ($('use-roles').checked && !hasTarget(c.brain.roles.chat)) throw new Error('请选择主聊模型');
   c.brain.provider = $('cfg-brain-provider').value;

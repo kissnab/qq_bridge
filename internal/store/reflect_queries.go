@@ -38,7 +38,18 @@ func EpisodeSources(ctx context.Context, q Querier, ses string) ([]EpisodeSource
 					SELECT 1 FROM json_each(m.segments_json) seg
 					WHERE json_extract(seg.value,'$.type') IN ('long','forward','reply')
 				))
-		) SELECT * FROM delivered WHERE rn=1 ORDER BY seq`, ses).Scan(&rows).Error
+		), replies AS (
+			SELECT DISTINCT m.msg_seq AS seq, m.received_at AS received, m.chat, m.sender, m.from_self,
+				'msg' AS kind, 'included' AS outcome, m.text AS body
+			FROM outbox o JOIN messages m ON m.out_id=o.out_id AND m.platform_msg_id=o.platform_message_id
+			WHERE o.ses_id=? AND o.source='reply' AND o.state='sent' AND m.chat=o.chat
+				AND m.from_self=1 AND m.kind='chat' AND m.recalled_at=0
+		)
+		SELECT * FROM replies
+		UNION ALL
+		SELECT seq, received, chat, sender, from_self, kind, outcome, body FROM delivered
+		WHERE rn=1 AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.seq=delivered.seq)
+		ORDER BY seq`, ses, ses).Scan(&rows).Error
 	return rows, err
 }
 

@@ -227,7 +227,8 @@
               <h3>角色路由</h3>
               <label class="switch-inline"><input type="checkbox" id="use-roles" />启用显式角色</label>
             </div>
-            <p class="muted">主聊必填，其他角色留空继承整对目标。主聊、同厂低档、自检和同步概要支持热发布。独立巡群及其他跨厂执行尚未启用。</p>
+            <p class="muted">主聊必填，其他角色留空继承整对目标。保存后热生效。</p>
+            <label class="field"><span>独立巡群灰度（仅显式角色）</span><textarea id="isolated-chats" rows="2" placeholder="qq:g:123456"></textarea><small>留空全群启用，每行一个群聊键可限定范围。单填 none 全部回退到主聊策略。</small></label>
             <details id="migration">
               <summary>预览从旧配置迁移</summary>
               <div class="route-table"><table><thead><tr><th>角色</th><th>磁盘</th><th>运行</th><th>建议结果</th></tr></thead><tbody id="migration-rows"></tbody></table></div>

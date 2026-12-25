@@ -189,6 +189,10 @@ func (o *Orchestrator) decide(ctx context.Context, tx *store.Tx, subj, id, outco
 			return err
 		}
 	}
+	return o.audit(ctx, tx, subj, id, outcome, reason, detail)
+}
+
+func (o *Orchestrator) audit(ctx context.Context, tx *store.Tx, subj, id, outcome string, reason core.ReasonCode, detail map[string]any) error {
 	return tx.InsertDecision(ctx, store.Decision{At: o.d.Clock.Now(), Module: "03", SubjectType: subj, SubjectID: id, Outcome: outcome, Reason: reason, Detail: detail})
 }
 
@@ -524,7 +528,7 @@ func (o *Orchestrator) start(ctx context.Context, w store.Wake) bool {
 			return err
 		}
 		cur.State, cur.RangeFromSeq, cur.RangeToSeq, cur.StartedAt = StateRunning, ps, to, now
-		snap.release = snap.retain(snap.Provider, ResolveDigestTarget(snap, snap.Config()).Provider)
+		snap.release = snap.retain(snap.Provider, ResolveDigestTarget(snap, snap.Config(), snap.Provider).Provider)
 		run, firstSnap, started = cur, snap, true
 		return o.decide(ctx, tx, "wake", cur.ID, "running", "WAKE_STARTED", map[string]any{"from": ps, "to": to, "provider": snap.Provider, "gen": snap.Gen})
 	})
@@ -577,8 +581,8 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 	if o.quiet(ctx, tx, w, now) {
 		return snap, "WAKE_QUIET_HOURS"
 	}
-	snap, reason := o.chatRoute(ctx, tx, w, snap)
-	if reason != "" && reason != "WAKE_PRO_BRAKE" {
+	snap, independent, reason := o.wakeRoute(ctx, tx, w, snap)
+	if reason != "" && (independent || reason != "WAKE_PRO_BRAKE") {
 		return snap, reason
 	}
 	if !o.rt.usable(snap) {
@@ -603,7 +607,7 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 		return snap, "WAKE_BRAIN_DOWN"
 	}
 	// 探测租约只豁免 rejected 和全停，仍遵守低档刹车（03 §4.3）。
-	if o.d.Ledger != nil && (probe || snap.Provider != snap.ForRole("chat").Provider) && snap.Capabilities(snap.Provider).SupportsRateLimitWindow {
+	if o.d.Ledger != nil && (probe || !independent && snap.Provider != snap.ForRole("chat").Provider) && snap.Capabilities(snap.Provider).SupportsRateLimitWindow {
 		if pro, err := o.d.Ledger.ProIn(ctx, tx, snap.Provider); err != nil {
 			return snap, "WAKE_BRAIN_DOWN"
 		} else {
@@ -628,7 +632,9 @@ func (o *Orchestrator) gate(ctx context.Context, tx *store.Tx, w store.Wake, att
 		}
 		_ = o.decide(ctx, tx, "wake", w.ID, "probe", "PROBE_ACQUIRED", map[string]any{"att": att, "provider": snap.Provider, "revision": snap.ProviderRev, "ver": bs.Ver})
 	}
-	o.noteTier(ctx, tx, w, snap)
+	if !independent {
+		o.noteTier(ctx, tx, w, snap)
+	}
 	return snap, ""
 }
 

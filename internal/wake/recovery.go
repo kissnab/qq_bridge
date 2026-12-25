@@ -20,7 +20,9 @@ func (o *Orchestrator) Recover(ctx context.Context) error {
 			class = "crash" // 没有经过正常停止就中断，按 crash 计入（03 §9.1）
 		}
 		bat := store.Batch{ID: a.BatID}
-		o.endAttempt(ctx, a, bat, class, "WAKE_RECOVERED", delivered, delivered)
+		if err := o.endAttempt(ctx, a, bat, class, "WAKE_RECOVERED", delivered, delivered); err != nil {
+			return err
+		}
 		if o.d.Ledger != nil {
 			_ = o.d.Ledger.SettleAttempt(ctx, a.ID) // 单一账本口径：由 reservation_runs 裁定已知/未知（00 §6.6）
 		}
@@ -57,6 +59,20 @@ func (o *Orchestrator) Recover(ctx context.Context) error {
 	}
 	// 探测租约一律清空（03 §4.3 第 5 步）
 	return o.d.DB.Write(ctx, func(tx *store.Tx) error {
+		orphans, err := store.List[store.Session](ctx, tx, "", 0, "state='transient'")
+		if err != nil {
+			return err
+		}
+		for _, ses := range orphans {
+			if _, err := store.Update[store.Session](ctx, tx, map[string]any{
+				"state": "lost", "closed_at": store.Ms(o.d.Clock.Now()), "close_reason": "crash_recover",
+			}, "ses_id=?", ses.ID); err != nil {
+				return err
+			}
+			if err := o.decide(ctx, tx, "session", ses.ID, "lost", "SESSION_LOST", map[string]any{"reason": "crash_recover"}); err != nil {
+				return err
+			}
+		}
 		if _, err := store.Update[store.BrainState](ctx, tx, map[string]any{"probe_att": "", "check_att": ""}, "id = 1"); err != nil {
 			return err
 		}

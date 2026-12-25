@@ -51,6 +51,7 @@ type Status struct {
 		Types []string `json:"types,omitempty"`
 	} `json:"alerts"`
 	Brain struct {
+		CheckMode string `json:"chat_check_mode,omitempty"`
 		ResolvedRoles config.ResolvedRoles          `json:"resolved_roles,omitempty"`
 		Runtime       *config.LegacyRuntimeOverride `json:"runtime,omitempty"`
 		Provider          string `json:"provider,omitempty"`
@@ -140,6 +141,7 @@ func (w *StatusWriter) Snapshot(ctx context.Context) Status {
 	if w.runtime != nil {
 		snap, state := w.runtime(ctx)
 		row := snap.LegacyOverride()
+		s.Brain.CheckMode = checkMode(snap.Config())
 		s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat = snap.Provider, snap.Gen, state, snap.ModelChat
 		s.Brain.Runtime, s.Brain.ResolvedRoles = &row, snap.ResolvedRoles
 		dt := wake.ResolveDigestTarget(snap, snap.Config())

@@ -53,7 +53,7 @@ func (o *Orchestrator) execute(ctx context.Context, w store.Wake, firstAtt strin
 			err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
 				snap, g = o.gate(ctx, tx, w, attID)
 				if g == "" {
-					snap.release = snap.retain(snap.Provider, ResolveDigestTarget(snap, snap.Config()).Provider)
+					snap.release = snap.retain(snap.Provider, ResolveDigestTarget(snap, snap.Config(), snap.Provider).Provider)
 				}
 				return nil
 			})
@@ -147,6 +147,10 @@ func (o *Orchestrator) classOutcome(c brain.ErrorClass) (outcome, string, time.D
 
 // chooseSession 选择恢复还是新建（03 §6.2）。返回会话和关闭原因（新建时）。
 func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat core.ChatKey, provider, model, sysHash string, parts map[string]string, bound ...RuntimeSnapshot) (store.Session, bool, string, error) {
+	return o.chooseSessionForWake(ctx, tx, chat, provider, model, sysHash, parts, false, bound...)
+}
+
+func (o *Orchestrator) chooseSessionForWake(ctx context.Context, tx *store.Tx, chat core.ChatKey, provider, model, sysHash string, parts map[string]string, independent bool, bound ...RuntimeSnapshot) (store.Session, bool, string, error) {
 	now := o.d.Clock.Now()
 	cur, ok, err := store.Get[store.Session](ctx, tx, "chat = ? AND state = ?", string(chat), "active")
 	if err != nil {
@@ -162,7 +166,8 @@ func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat cor
 	} else {
 		caps = o.rt.Capabilities(provider)
 	}
-	if ok {
+	transient := independent && (len(bound) == 0 || bound[0].target() != bound[0].ForRole("chat").target())
+	if ok && !transient {
 		idle := now.Sub(cur.LastUsedAt)
 		if cur.LastUsedAt.IsZero() {
 			idle = now.Sub(cur.OpenedAt)
@@ -203,6 +208,9 @@ func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat cor
 		if reason == "" {
 			return cur, false, "", nil
 		}
+		transient = independent
+	}
+	if ok && !transient {
 		if _, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "closed", "closed_at": store.Ms(now), "close_reason": reason},
 			"ses_id = ?", cur.ID); err != nil {
 			return store.Session{}, false, "", err
@@ -213,13 +221,16 @@ func (o *Orchestrator) chooseSession(ctx context.Context, tx *store.Tx, chat cor
 	}
 	pj, _ := json.Marshal(parts)
 	s := store.Session{ID: core.NewID("ses"), Chat: chat, Provider: provider, Model: model, SystemHash: sysHash, SystemParts: pj, State: "active", OpenedAt: now, ModelUsage: json.RawMessage(`{}`)}
+	if transient {
+		s.State, reason = "transient", "transient_chat_check"
+	}
 	if err := store.Insert(ctx, tx, &s); err != nil {
 		return store.Session{}, false, "", err
 	}
 	if reason == "" {
 		reason = "none"
 	}
-	return s, true, reason, o.decide(ctx, tx, "session", s.ID, "new", "SESSION_NEW", map[string]any{"reason": reason, "provider": provider})
+	return s, true, reason, o.decide(ctx, tx, "session", s.ID, "new", "SESSION_NEW", map[string]any{"reason": reason, "provider": provider, "transient": transient})
 }
 
 // checkChatMessageSources 在交付前的写事务内复查 msg:<seq> 是否仍属于当前会话且未撤回（V-C03）。
@@ -286,6 +297,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	att.BatID = bat.ID
 	var ses store.Session
 	var newSes bool
+	var epoch int64
 	var plans []store.Plan
 	err = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 		var reason string
@@ -302,7 +314,15 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 				return err
 			}
 		}
-		ses, newSes, reason, err = o.chooseSession(ctx, tx, w.Chat, snap.Provider, model, sysHash, parts, snap)
+		if typ, _, _ := core.ParseChat(w.Chat); typ == core.ChatGroup {
+			chat, _, err := tx.GetChat(ctx, w.Chat)
+			if err != nil {
+				return err
+			}
+			epoch = chat.ChatEpoch
+		}
+		independent := w.Kind == KindCheck.Name && o.useIndependentCheck(w.Chat, snap)
+		ses, newSes, reason, err = o.chooseSessionForWake(ctx, tx, w.Chat, snap.Provider, model, sysHash, parts, independent, snap)
 		if err != nil {
 			return err
 		}
@@ -343,7 +363,11 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 			readOnlyCheck = ro.IsCheckReadOnly(ctx, w.Chat)
 		}
 	}
-	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{Plans: plans, BriefDay: briefDay, ReadOnlyCheck: readOnlyCheck, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
+	track := "main"
+	if ses.State == "transient" {
+		track = "transient_chat_check"
+	}
+	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{RouteTrack: track, ChatEpoch: epoch, Plans: plans, BriefDay: briefDay, ReadOnlyCheck: readOnlyCheck, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
 		DigestBinding: ctxbuild.DigestBinding{Driver: dt.Driver, AllowProd: dt.AllowProd, Identity: dt.Identity, Gen: snap.Gen, ProviderRev: dt.ProviderRev, WindowFence: snap.WindowFence(dt.Provider)},
 		DigestProvider: dt.Provider, DigestModel: dt.Model, DigestIndependent: dt.Independent,
 		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers, VisionEnabled: visionEnabled})
@@ -429,8 +453,10 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		return err
 	})
 	var baseline brain.ModelUsage
-	_ = json.Unmarshal(ses.ModelUsage, &baseline)
 	resume := ""
+	if ses.State != "transient" {
+		_ = json.Unmarshal(ses.ModelUsage, &baseline)
+	}
 	if !newSes {
 		resume = ses.ClaudeSessionID
 	}
@@ -493,7 +519,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		promptBytes = append(append([]byte(nil), promptBytes...), []byte(note)...)
 	}
 	var blocked error
-	res := o.d.Brain.Run(ctx, brain.RunSpec{Driver: snap.Driver(snap.Provider), Wak: w.ID, Att: att.ID, Provider: snap.Provider, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
+	res := o.d.Brain.Run(ctx, brain.RunSpec{NoPersist: ses.State == "transient", Driver: snap.Driver(snap.Provider), Wak: w.ID, Att: att.ID, Provider: snap.Provider, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
 		Prompt: promptBytes, InlineImages: inlineImgs, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: tools, Token: token,
 		Refs: o.d.Builder.NewResolver(ctx, att.ID, ses.ID, w.Chat, built.ManifestID), ChineseContext: built.Chinese, Usage: tracker,
 		BeforeFix: func(ctx context.Context) error { return o.fixGateBound(ctx, snap.target(), att.ID, snap.Capabilities(snap.Provider), w.Kind) },
@@ -570,7 +596,12 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 				return outRetryNow, "publish_conflict", 0
 			}
 			o.d.Log.Error("发布失败", "wake", w.ID, "err", err)
-			// 非版本冲突（如数据库故障）：按 publish_failed 挡住这个会话，等维护者处理（03 §9.2）
+			// 独立巡群回滚后退回调度，不能用 publish_failed 阻塞同群主聊。
+			if ses.State == "transient" {
+				o.endAttempt(ctx, att, bat, "publish_failed", "ATTEMPT_FAILED", true, true)
+				_ = tracker.Settle(context.WithoutCancel(ctx))
+				return outDefer, "WAKE_DEFERRED", 0
+			}
 			o.publishFailed(ctx, w, att, bat)
 		}
 		_ = tracker.Settle(context.WithoutCancel(ctx))
@@ -588,8 +619,11 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if class == "shutdown" {
 		return outDefer, "shutdown", 0
 	}
+	if ses.State == "transient" && class == brain.ErrInvalidOutput {
+		return outRetry, string(class), o.d.Config.BackoffDefault
+	}
 	out, _, delay := o.reportClass(ctx, snap, class, res.RetryAt)
-	if class == brain.ErrSessionLost {
+	if class == brain.ErrSessionLost && ses.State != "transient" {
 		_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
 			_, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "lost"}, "ses_id = ?", ses.ID)
 			return err
@@ -599,14 +633,14 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 }
 
 // endAttempt 结束一次失败或没有开始的尝试：批次丢弃，必要时会话 lost，清单结算（00 §6.1、03 §6.3）。
-func (o *Orchestrator) endAttempt(ctx context.Context, att store.Attempt, bat store.Batch, class, reason string, loseSession, delivered bool) {
+func (o *Orchestrator) endAttempt(ctx context.Context, att store.Attempt, bat store.Batch, class, reason string, loseSession, delivered bool) error {
 	ctx = context.WithoutCancel(ctx)
 	now := o.d.Clock.Now()
 	state := "failed"
 	if !delivered && class == "" {
 		state = "cancelled"
 	}
-	_ = o.d.DB.Write(ctx, func(tx *store.Tx) error {
+	err := o.d.DB.Write(ctx, func(tx *store.Tx) error {
 		if _, err := store.Update[store.Attempt](ctx, tx, map[string]any{"state": state, "error_class": class, "ended_at": store.Ms(now)}, "att_id = ?", att.ID); err != nil {
 			return err
 		}
@@ -618,10 +652,23 @@ func (o *Orchestrator) endAttempt(ctx context.Context, att store.Attempt, bat st
 				return err
 			}
 		}
-		if loseSession {
-			if _, err := store.Update[store.Session](ctx, tx, map[string]any{"state": "lost"}, "ses_id = ? AND state = ?", att.SesID, "active"); err != nil {
+		closeReason := "transient_aborted"
+		if reason == "WAKE_RECOVERED" {
+			closeReason = "crash_recover"
+		}
+		n, err := store.Update[store.Session](ctx, tx, map[string]any{
+			"state": "lost", "closed_at": store.Ms(now), "close_reason": closeReason,
+		}, "ses_id=? AND state='transient'", att.SesID)
+		if err != nil {
+			return err
+		}
+		if loseSession && n == 0 {
+			n, err = store.Update[store.Session](ctx, tx, map[string]any{"state": "lost"}, "ses_id=? AND state IN ('active','transient')", att.SesID)
+			if err != nil {
 				return err
 			}
+		}
+		if n > 0 {
 			if err := o.decide(ctx, tx, "session", att.SesID, "lost", "SESSION_LOST", map[string]any{"att": att.ID}); err != nil {
 				return err
 			}
@@ -629,6 +676,10 @@ func (o *Orchestrator) endAttempt(ctx context.Context, att store.Attempt, bat st
 		return o.decide(ctx, tx, "attempt", att.ID, state, core.ReasonCode(map[bool]string{true: "ATTEMPT_FAILED", false: "WAKE_DEFERRED"}[class != ""]),
 			map[string]any{"class": class, "reason": reason})
 	})
+	if err != nil {
+		o.d.Log.Error("尝试清理失败", "att", att.ID, "err", err)
+	}
+	return err
 }
 
 // publish 是发布事务（00 §5.3、03 §5 第 7 步）。P1 的批次只有待发消息，标记提交和发布在一个事务中完成。
@@ -729,8 +780,18 @@ func (o *Orchestrator) publish(ctx context.Context, w store.Wake, att store.Atte
 				ctxTokens = t
 			}
 		}
-		if _, err := store.Update[store.Session](ctx, tx, map[string]any{"claude_session_id": res.ClaudeSessionID, "last_used_at": store.Ms(now),
-			"context_tokens": ctxTokens, "model_usage_json": string(mu), "last_wake": w.ID}, "ses_id = ?", ses.ID); err != nil {
+		updates := map[string]any{"claude_session_id": res.ClaudeSessionID, "last_used_at": store.Ms(now),
+			"context_tokens": ctxTokens, "model_usage_json": string(mu), "last_wake": w.ID}
+		if ses.State == "transient" {
+			updates["state"], updates["closed_at"], updates["close_reason"] = "closed", store.Ms(now), "transient_chat_check"
+			// 只审计。摘要由发送确认事务调度。
+			if err := o.audit(ctx, tx, "session", ses.ID, "closed", "SESSION_CLOSED", map[string]any{
+				"reason": "transient_chat_check", "transient": true, "has_messages": hasMessages,
+			}); err != nil {
+				return err
+			}
+		}
+		if _, err := store.Update[store.Session](ctx, tx, updates, "ses_id = ?", ses.ID); err != nil {
 			return err
 		}
 		if err := o.d.Builder.Settle(ctx, tx, built.ManifestID, true); err != nil {

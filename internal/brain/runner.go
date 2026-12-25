@@ -194,7 +194,7 @@ func (e *Engine) Run(ctx context.Context, spec RunSpec) Result {
 	var inv *Invalid
 	errors.As(err, &inv)
 	res.Runs[0].InvalidRule = inv.Rule
-	if !drv.Capabilities().SupportsResume {
+	if !drv.Capabilities().SupportsResume || spec.NoPersist {
 		res.ErrorClass, res.FailedRun = ErrInvalidOutput, 0
 		return res
 	}

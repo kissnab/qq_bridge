@@ -315,6 +315,7 @@ type Config struct {
 	} `toml:"paths" json:"paths"`
 
 	Brain struct {
+		ChatCheckIsolatedChats []string `toml:"chat_check_isolated_chats" json:"chat_check_isolated_chats"`
 		Roles       BrainRolesConfig `toml:"roles" json:"roles"`
 		Provider       string `toml:"provider" json:"provider"`               // "claude" | "antigravity" | "api:<name>"
 		DigestProvider string `toml:"digest_provider" json:"digest_provider"` // 可选：跨驱动独立指定积压概要执行方
@@ -421,6 +422,7 @@ type EmbeddingConfig struct {
 // Defaults 返回所有初始值。config.toml 中没写的项保持这些值。
 func Defaults() Config {
 	var c Config
+	c.Brain.ChatCheckIsolatedChats = []string{}
 	c.Autonomy.AttentionAllowChats = []string{}
 	c.Autonomy.PlanAllowChats = []string{}
 	c.Autonomy.ActiveSendAllowChats = []string{}
@@ -540,13 +542,41 @@ func decodeConfig(path string, raw []byte) (Config, error) {
 		a.AttentionEnabled, a.PlansEnabled, a.FreeTimeEnabled = false, false, false
 		a.ActiveSendEnabled, a.ApprovalEnabled, c.Reflect.DailyBriefToMaintainer = false, false, false
 	}
+	c.Brain.ChatCheckIsolatedChats = c.IsolatedChats()
 	return c, c.Validate()
+}
+
+// IsolatedChats 返回规范化副本，不修改已发布的配置。
+func (c Config) IsolatedChats() []string {
+	list := make([]string, 0, len(c.Brain.ChatCheckIsolatedChats))
+	seen := make(map[string]bool)
+	for _, key := range c.Brain.ChatCheckIsolatedChats {
+		key = strings.TrimSpace(key)
+		if strings.EqualFold(key, "none") {
+			key = "none"
+		}
+		if key != "" && !seen[key] {
+			list = append(list, key)
+			seen[key] = true
+		}
+	}
+	return list
 }
 
 // Validate 检查数值是否在合理范围（00 §10）。
 func (c Config) Validate() error {
 	var errs []error
 	bad := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
+	list := c.IsolatedChats()
+	for _, key := range list {
+		if key == "none" {
+			if len(list) != 1 {
+				bad("brain.chat_check_isolated_chats 中 none 不能与群聊键混用")
+			}
+		} else if typ, _, err := core.ParseChat(core.ChatKey(key)); err != nil || typ != core.ChatGroup {
+			bad("brain.chat_check_isolated_chats 仅接受群聊键 qq:g:群号，收到 %q", key)
+		}
+	}
 	a := c.Autonomy
 	for _, d := range []time.Duration{a.CheckMinInterval.Duration, a.CheckDefaultInterval.Duration, a.CheckMaxInterval.Duration} {
 		if d < time.Minute || d%time.Minute != 0 {

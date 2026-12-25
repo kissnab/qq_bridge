@@ -303,12 +303,26 @@ func (o *Ops) help(_ context.Context, r Request) (string, error) {
 	return strings.TrimSpace(b.String()), nil
 }
 
-func roleSummary(roles config.ResolvedRoles) string {
+func checkMode(cfg config.Config) string {
+	if !cfg.Brain.Roles.IsExplicit() {
+		return "巡群沿用聊天策略"
+	}
+	list := cfg.IsolatedChats()
+	if len(list) == 0 {
+		return "全群启用独立巡群"
+	}
+	if list[0] == "none" {
+		return "独立巡群已关闭，沿用聊天策略"
+	}
+	return fmt.Sprintf("独立巡群灰度 %d 个群", len(list))
+}
+
+func roleSummary(roles config.ResolvedRoles, mode string) string {
 	if len(roles) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n角色配置（除 chat_check 沿用聊天策略外，其余角色均按配置执行。独立巡群轨道将在 P1d 启用）")
+	b.WriteString("\n角色配置（" + mode + "）")
 	for _, name := range config.RoleNames() {
 		if v, ok := roles[name]; ok {
 			fmt.Fprintf(&b, "\n%s=%s/%s", name, v.Provider, v.Model)
@@ -333,7 +347,7 @@ func (o *Ops) statusCmd(ctx context.Context, _ Request) (string, error) {
 	}
 	if s.Brain.Provider != "" {
 		fmt.Fprintf(&b, "大脑：%s（gen=%d，状态=%s，模型=%s）\n", s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat)
-		if summary := roleSummary(s.Brain.ResolvedRoles); summary != "" {
+		if summary := roleSummary(s.Brain.ResolvedRoles, s.Brain.CheckMode); summary != "" {
 			b.WriteString(strings.TrimPrefix(summary, "\n") + "\n")
 		}
 	}

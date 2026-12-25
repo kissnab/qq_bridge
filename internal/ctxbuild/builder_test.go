@@ -138,8 +138,8 @@ func TestTriggerPartial(t *testing.T) {
 	if !strings.Contains(p, "（后面还有约") {
 		t.Fatal("not cut")
 	}
-	its, _ := store.List[store.ManifestItem](f.ctx, f.db, "idx", 0, "manifest_id = ?", r.ManifestID)
-	if its[0].Outcome != "partial" || its[0].RenderedExcerpt == "" || !strings.Contains(p, its[0].RenderedExcerpt) {
+	its, err := store.List[store.ManifestItem](f.ctx, f.db, "idx", 0, "manifest_id=? AND item_kind='msg' AND item_key=?", r.ManifestID, itoa(a))
+	if err != nil || len(its) != 1 || its[0].Outcome != "partial" || its[0].RenderedExcerpt == "" || !strings.Contains(p, its[0].RenderedExcerpt) {
 		t.Fatalf("%+v", its)
 	}
 }

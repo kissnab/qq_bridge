@@ -178,7 +178,7 @@ func (o *Orchestrator) CheckHealthyTx(ctx context.Context, tx *store.Tx, chat co
 	if err != nil {
 		return false
 	}
-	snap, reason := o.chatRoute(ctx, tx, store.Wake{Kind: KindCheck.Name, Chat: chat}, snap)
+	snap, _, reason := o.wakeRoute(ctx, tx, store.Wake{Kind: KindCheck.Name, Chat: chat}, snap)
 	if reason != "" || !o.rt.usable(snap) {
 		return false
 	}

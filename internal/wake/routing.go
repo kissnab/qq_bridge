@@ -3,8 +3,10 @@ package wake
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/kissnab/claude_bridge/internal/config"
+	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
@@ -42,6 +44,34 @@ func (r *RuntimeStore) usable(s RuntimeSnapshot) bool {
 	}
 	d := s.Driver(s.Provider)
 	return r.reg == nil && !s.Config().Brain.Roles.IsExplicit() || d != nil && d.ReadyCheck() == nil
+}
+
+func (o *Orchestrator) useIndependentCheck(chat core.ChatKey, s RuntimeSnapshot) bool {
+	typ, _, err := core.ParseChat(chat)
+	cfg := s.Config()
+	if err != nil || typ != core.ChatGroup || !cfg.Brain.Roles.IsExplicit() || s.ResolvedRoles["chat_check"].Provider == "" {
+		return false
+	}
+	list := cfg.IsolatedChats()
+	return !slices.Contains(list, "none") && (len(list) == 0 || slices.Contains(list, string(chat)))
+}
+
+func (o *Orchestrator) wakeRoute(ctx context.Context, tx *store.Tx, w store.Wake, s RuntimeSnapshot) (RuntimeSnapshot, bool, string) {
+	if w.Kind != KindCheck.Name || !o.useIndependentCheck(w.Chat, s) {
+		target, reason := o.chatRoute(ctx, tx, w, s)
+		return target, false, reason
+	}
+	target := s.ForRole("chat_check")
+	if o.d.Ledger != nil && target.Capabilities(target.Provider).SupportsRateLimitWindow {
+		pro, err := o.d.Ledger.ProIn(ctx, tx, target.Provider)
+		if err != nil {
+			return target, true, "WAKE_BRAIN_DOWN"
+		}
+		if brake(w.Kind, pro) {
+			return target, true, "WAKE_PRO_BRAKE"
+		}
+	}
+	return target, true, ""
 }
 
 // 只在 DB 单写队列中读写档位。基准窗口决定是否降档，目标窗口只做制动。
@@ -95,7 +125,7 @@ func (o *Orchestrator) recheck(ctx context.Context, w store.Wake, att string, bo
 		if err != nil {
 			return err
 		}
-		cur, reason := o.chatRoute(ctx, tx, w, s)
+		cur, _, reason := o.wakeRoute(ctx, tx, w, s)
 		if reason != "" {
 			return errors.New(reason)
 		}

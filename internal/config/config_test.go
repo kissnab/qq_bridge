@@ -299,3 +299,29 @@ func TestAutonomyConfig(t *testing.T) {
 		t.Fatalf("disabled autonomy: %+v %v", got.Autonomy, err)
 	}
 }
+
+func TestCheckIsolationHotConfig(t *testing.T) {
+	boot := baseValidConfig()
+	c := boot
+	for _, list := range [][]string{{"qq:g:123456", "NONE"}, {"qq:p:123456"}, {"bad"}} {
+		c.Brain.ChatCheckIsolatedChats = list
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "chat_check_isolated_chats") {
+			t.Fatal(list, err)
+		}
+	}
+	for _, key := range []string{"qq:g:123456", "none"} {
+		c.Brain.ChatCheckIsolatedChats = []string{" " + key, "", key + " "}
+		if key == "none" {
+			c.Brain.ChatCheckIsolatedChats[0] = "NONE"
+		}
+		if got := c.IsolatedChats(); len(got) != 1 || got[0] != key {
+			t.Fatal(got)
+		}
+		if err := c.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if cold := ColdFields(boot, c, Secrets{}, Secrets{}); len(cold) != 0 {
+			t.Fatal(cold)
+		}
+	}
+}

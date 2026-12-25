@@ -306,6 +306,8 @@ const catchUpLimit = 8
 
 func (s *Service) catchUp(ctx context.Context, r *store.ReflectionRun) error {
 	pending, err := store.List[store.Session](ctx, s.DB, "last_used_at,ses_id", catchUpLimit, `state='closed' AND last_used_at<?
+		AND (sessions.close_reason <> 'transient_chat_check' OR EXISTS (
+			SELECT 1 FROM outbox o WHERE o.ses_id=sessions.ses_id AND o.source='reply' AND o.state='sent'))
 		AND NOT EXISTS (SELECT 1 FROM episodes e WHERE e.ses_id=sessions.ses_id)
 		AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.module='08' AND d.subject_id=sessions.ses_id AND d.reason_code IN ('EPISODE_TOO_SHORT','EPISODE_FAILED'))`, store.Ms(r.CutoffAt))
 	if err != nil || len(pending) == 0 {

@@ -34,6 +34,7 @@ type ActivePolicy interface {
 
 // Sender 按会话顺序发送待发消息，确认送达，并维护系统回声的隔离（06 §2.1、§5）。
 type Sender struct {
+	OnReplySentTx func(context.Context, *store.Tx, store.Outbox) error
 	Active ActivePolicy
 	db    *store.DB
 	ch    Channel
@@ -398,8 +399,8 @@ func (s *Sender) succeeded(ctx context.Context, o store.Outbox, segs []core.Segm
 		if late || cur.State == store.OutUnknown {
 			reason = "SEND_CONFIRMED_LATE"
 		}
-		if _, err := s.transition(ctx, tx, o, store.OutboxUpdate{From: cur.State, To: store.OutSent, Reason: reason, PlatformMessageID: pid,
-			SentAt: now, IncResultVer: cur.State == store.OutUnknown && !cur.ConfirmClosedAt.IsZero()}); err != nil {
+		if ok, err := s.transition(ctx, tx, cur, store.OutboxUpdate{From: cur.State, To: store.OutSent, Reason: reason, PlatformMessageID: pid,
+			SentAt: now, IncResultVer: cur.State == store.OutUnknown && !cur.ConfirmClosedAt.IsZero()}); err != nil || !ok {
 			return err
 		}
 		seq, _, err := s.ing.UpsertSelfResponse(ctx, tx, o.Chat, pid, segs, now)
@@ -414,6 +415,12 @@ func (s *Sender) succeeded(ctx context.Context, o store.Outbox, segs []core.Segm
 		}
 		if err := s.link(ctx, tx, seq, o.ID, o.Source); err != nil {
 			return err
+		}
+		if cur.Source == "reply" && s.OnReplySentTx != nil {
+			cur.State, cur.SentAt, cur.PlatformMessageID = store.OutSent, now, pid
+			if err := s.OnReplySentTx(ctx, tx, cur); err != nil {
+				return err
+			}
 		}
 		if err := s.releaseSuspects(ctx, tx, o); err != nil {
 			return err

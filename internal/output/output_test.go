@@ -225,3 +225,37 @@ func TestRecoverSending(t *testing.T) {
 		t.Fatalf("%+v", o)
 	}
 }
+
+func TestReplySentHookSeesLinkedResponseInTransaction(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := config.Defaults()
+	cfg.Identity.SelfQQ, cfg.Identity.MaintainerQQ = selfQQ, maintQQ
+	p := ingest.New(ingest.Deps{DB: db, Identity: cfg.IdentityInfo(), Config: cfg})
+	s := New(db, nil, p, cfg.IdentityInfo(), cfg, nil, nil)
+	calls := 0
+	s.OnReplySentTx = func(ctx context.Context, tx *store.Tx, o store.Outbox) error {
+		calls++
+		rows, err := store.EpisodeSources(ctx, tx, o.SesID)
+		if err != nil || len(rows) != 1 || rows[0].Body != "已发送" || o.State != store.OutSent {
+			t.Errorf("out=%+v rows=%+v err=%v", o, rows, err)
+		}
+		return err
+	}
+	for _, source := range []string{"reply", "system"} {
+		o := store.Outbox{ID: source, Source: source, Chat: core.PrivateChat(maintQQ), State: store.OutSending, SesID: "patrol"}
+		if err := db.Write(ctx, func(tx *store.Tx) error { return tx.InsertOutbox(ctx, o) }); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			s.succeeded(ctx, o, []core.Segment{{Type: "text", Data: map[string]any{"text": "已发送"}}}, source, false)
+		}
+	}
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+}

@@ -371,6 +371,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 	if cfg.Reflect.Enabled {
 		a.Reflect = internalTasks
+		a.Sender.OnReplySentTx = a.Reflect.ScheduleTransientSummaryTx
 		a.Memory.OnPublished = a.Reflect.Changed
 		onClose = a.Reflect.ScheduleSummary
 		a.Ops.RegisterReflect(a.Reflect)

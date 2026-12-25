@@ -815,3 +815,23 @@ func TestPairedSaveAndCtlQuery(t *testing.T) {
 		t.Fatal("query failed or replayed save")
 	}
 }
+
+func TestPatrolRolloutFormRoundTrip(t *testing.T) {
+	c := config.Defaults()
+	c.Identity.SelfQQ, c.Identity.MaintainerQQ = 10001, 10002
+	c.Brain.ChatCheckIsolatedChats = nil
+	ensureNonNilConfigFields(&c)
+	if c.Brain.ChatCheckIsolatedChats == nil {
+		t.Fatal("群聊列表应编码为空数组")
+	}
+	c.Brain.ChatCheckIsolatedChats = []string{" qq:g:12345 ", "qq:g:12345", ""}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, toml, err := parseAndValidateConfigReq(configMutationReq{Mode: "structured", Config: raw})
+	if err != nil || !bytes.Contains(toml, []byte("chat_check_isolated_chats")) ||
+		len(got.Brain.ChatCheckIsolatedChats) != 1 || got.Brain.ChatCheckIsolatedChats[0] != "qq:g:12345" {
+		t.Fatal(got.Brain.ChatCheckIsolatedChats, err)
+	}
+}

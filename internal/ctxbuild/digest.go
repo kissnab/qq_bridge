@@ -108,6 +108,7 @@ type Plan struct {
 	memAud       visibility.Audience
 	episodes     string
 	earlier      string
+	patrol      string
 	quoted      string
 	newMessages string
 	sendText    string
@@ -341,6 +342,7 @@ func (pl *Plan) render(digest string, withOmit bool) string {
 	sec("memories", pl.memoriesText)
 	sec("recent_episodes", pl.episodes)
 	sec("earlier", pl.earlier)
+	sec("patrol_context", pl.patrol)
 	p.WriteString(digest)
 	sec("quoted", pl.quoted)
 	sec("new_messages", pl.newMessages)
@@ -405,9 +407,12 @@ func (b *Builder) Compose(ctx context.Context, pl *Plan) (BuildResult, error) {
 			Delivery: "built", EstTokens: res.EstTokens, CreatedAt: pl.now}); err != nil {
 			return err
 		}
+		if err := recordRoute(ctx, tx, pl.spec, res.ManifestID); err != nil {
+			return err
+		}
 		for i, it := range items {
 			excerpt := ""
-			if it.kind == "msg" && it.outcome == "partial" {
+			if (it.kind == "msg" || it.kind == "backfill") && it.outcome == "partial" {
 				excerpt = it.text
 			}
 			if err := store.Insert(ctx, tx, &store.ManifestItem{DeliveryVerified: true, RenderedExcerpt: excerpt, ManifestID: res.ManifestID, Idx: i, Section: it.section, Kind: it.kind, Key: it.key,
