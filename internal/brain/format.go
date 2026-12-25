@@ -13,7 +13,7 @@ const (
 	FormatV2a = "format_v2a"
 	formatV2a = `输出格式：
 - 每条要发的消息单独一行。
-- 想引用某条消息时，在那一行开头写 [引用 m3]。
+- 想引用某条消息时，在那一行开头只写 [引用 m3]（不要在方括号里附带原消息内容）。
 - 不想说话时，只输出一行：[沉默]
 - 要发很长的内容（比如讲故事）时，单独写成一段：第一行 [长文 标题=…]，最后一行 [/长文]。这段会整体发出，不会分成很多条。
 - 不要输出其他内容。`
@@ -98,11 +98,57 @@ type Invalid struct {
 func (i *Invalid) Error() string { return "输出无效：" + i.Rule }
 
 var (
-	quoteRe     = regexp.MustCompile(`^\[引用\s*(m\d+)\]\s*(.*)$`)
+	quoteHeadRe = regexp.MustCompile(`^(?:\[|【)引用\s*(m\d+)`)
+	quoteLeakRe = regexp.MustCompile(`(?:\[|【)引用\s*m\d+`)
 	attentionRe = regexp.MustCompile(`^\[注意力\s+分钟=(\d+)(?:\s+备注=(.*))?\]$`)
 	longOpenRe  = regexp.MustCompile(`^\[长文(?:\s+标题=(.*))?\]$`)
 	englishWord = regexp.MustCompile(`[A-Za-z]{2,}`)
 )
+
+// parseQuotePrefix 解析行首引用前缀。兼容标准写法 [引用 m3] 以及模型模仿上下文写出的
+// [引用 m3：原消息摘录]（支持全/半角冒号与摘录内嵌套括号如 [引用 m3：[聊天记录（2条）]]）。
+func parseQuotePrefix(line string) (ref, rest string, ok bool) {
+	loc := quoteHeadRe.FindStringSubmatchIndex(line)
+	if loc == nil {
+		return "", "", false
+	}
+	ref = line[loc[2]:loc[3]]
+	openBr, closeBr := '[', ']'
+	if strings.HasPrefix(line, "【") {
+		openBr, closeBr = '【', '】'
+	}
+	tail := strings.TrimLeft(line[loc[1]:], " \t")
+	if tail == "" {
+		return "", "", false
+	}
+	// 标准写法：[引用 m3] 正文
+	if strings.HasPrefix(tail, string(closeBr)) {
+		return ref, strings.TrimSpace(tail[len(string(closeBr)):]), true
+	}
+	// 模仿上下文写法：[引用 m3：摘录] 正文 / [引用 m3: 摘录] 正文
+	var afterColon string
+	switch {
+	case strings.HasPrefix(tail, "："):
+		afterColon = tail[len("："):]
+	case strings.HasPrefix(tail, ":"):
+		afterColon = tail[1:]
+	default:
+		return "", "", false
+	}
+	depth := 1
+	for i, r := range afterColon {
+		switch r {
+		case openBr:
+			depth++
+		case closeBr:
+			depth--
+			if depth == 0 {
+				return ref, strings.TrimSpace(afterColon[i+len(string(closeBr)):]), true
+			}
+		}
+	}
+	return "", "", false
+}
 
 // ParseOptions 是一次解析的上下文。
 type ParseOptions struct {
@@ -191,18 +237,21 @@ func Parse(text string, opt ParseOptions, r Rules) (ChatReply, error) {
 		}
 		controlOnly = false
 		msg := ReplyMessage{Text: line}
-		if m := quoteRe.FindStringSubmatch(line); m != nil {
-			msg.Text = strings.TrimSpace(m[2])
+		if ref, rest, ok := parseQuotePrefix(line); ok {
+			msg.Text = rest
 			if msg.Text == "" {
 				return out, &Invalid{Rule: "empty_message"}
 			}
 			if opt.Refs != nil {
-				if seq, ok, reason := opt.Refs.Resolve(m[1]); ok {
+				if seq, resolved, reason := opt.Refs.Resolve(ref); resolved {
 					msg.QuoteOf = seq
 				} else {
 					out.Notes = append(out.Notes, reason) // 去掉引用、保留文本（05 §5.2）
 				}
 			}
+		}
+		if quoteLeakRe.MatchString(msg.Text) {
+			return out, &Invalid{Rule: "quote_format"}
 		}
 		out.Messages = append(out.Messages, msg)
 	}
@@ -255,7 +304,9 @@ func leaked(text string, r Rules) string {
 }
 
 // Leaked 供 06 发送前的最后检查使用。
-func Leaked(text string, r Rules) bool { return strings.Contains(text, "[注意力") || leaked(text, r) != "" }
+func Leaked(text string, r Rules) bool {
+	return strings.Contains(text, "[注意力") || quoteLeakRe.MatchString(text) || leaked(text, r) != ""
+}
 
 // englishLeak：一条消息有 4 个以上英文单词，并且英文字母多于汉字（E09）。
 func englishLeak(s string) bool {

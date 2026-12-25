@@ -93,3 +93,42 @@ func TestAttentionControlNeverSent(t *testing.T) {
 		}
 	}
 }
+
+func TestParseQuoteWithExcerptAndLeakGuard(t *testing.T) {
+	// 兼容模型模仿上下文写出带原文摘录、嵌套方括号、英文冒号或全角括号的引用前缀
+	cases := []struct {
+		in      string
+		wantRef int64
+		wantTxt string
+	}{
+		{"[引用 m3：而且你最近不是减肥]好算盘，替他胖两斤是吧", 3, "好算盘，替他胖两斤是吧"},
+		{"[引用 m3: [聊天记录（2条）]] 这段挺有意思", 3, "这段挺有意思"},
+		{"【引用 m3：昨天那句】收到了", 3, "收到了"},
+		{"[引用 m9：不存在的原消息] 照样保留正文", 0, "照样保留正文"},
+	}
+	for _, tc := range cases {
+		out, inv := parse(t, tc.in)
+		if inv != nil {
+			t.Fatalf("%q: unexpected invalid %v", tc.in, inv)
+		}
+		if len(out.Messages) != 1 || out.Messages[0].QuoteOf != tc.wantRef || out.Messages[0].Text != tc.wantTxt {
+			t.Fatalf("%q: got %+v, want ref=%d txt=%q", tc.in, out.Messages, tc.wantRef, tc.wantTxt)
+		}
+	}
+
+	// 空正文、未闭合或句中残留引用标记必须拦截，禁止裸发
+	bad := map[string]string{
+		"[引用 m3：只有摘录没正文]":       "empty_message",
+		"[引用 m3：没有闭合括号 好算盘":      "quote_format",
+		"前面说一句 [引用 m3：句中残留] 后面": "quote_format",
+	}
+	for in, wantRule := range bad {
+		_, inv := parse(t, in)
+		if inv == nil || inv.Rule != wantRule {
+			t.Fatalf("%q: got %v, want %s", in, inv, wantRule)
+		}
+		if !Leaked(in, DefaultRules()) {
+			t.Fatalf("%q: Leaked should return true", in)
+		}
+	}
+}
