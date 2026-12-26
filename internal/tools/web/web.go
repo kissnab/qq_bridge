@@ -1,4 +1,4 @@
-// Package web 是 web_search 工具（05 §7.5、P-31）：只返回搜索结果的标题、网站、网址和摘要，不打开网页。
+// Package web 提供 web_fetch 和 web_search。搜索工具（05 §7.5、P-31）：只返回搜索结果的标题、网站、网址和摘要，不打开网页。
 // 搜索词检查、缓存、每引擎限速和切换、去重、每天的次数和故障告警都在这里；后台只负责“搜索词 → 若干条结果”。
 package web
 
@@ -17,6 +17,7 @@ import (
 
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/gateway"
+	"github.com/kissnab/claude_bridge/internal/weburl"
 )
 
 // Config 是网页搜索的参数（05 §7.5、§10）[初始值]。
@@ -296,28 +297,8 @@ func (s *Searcher) prune() {
 	}
 }
 
-// 跟踪参数（05 §7.5 第 4 步）。
-var tracking = map[string]bool{"spm": true, "from": true, "ref": true, "ref_src": true, "fbclid": true, "gclid": true, "msclkid": true, "yclid": true,
-	"igshid": true, "si": true, "share_source": true, "share_medium": true, "vd_source": true, "mc_cid": true, "mc_eid": true, "_hsenc": true, "_hsmi": true,
-	"wfr": true, "utm_source": true}
-
-// normURL 去掉跟踪参数、片段和末尾斜杠；不是 http(s) 的返回空。
 func normURL(raw string) (string, string) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", ""
-	}
-	u.Scheme, u.Host, u.Fragment, u.RawFragment, u.User = strings.ToLower(u.Scheme), strings.ToLower(u.Host), "", "", nil
-	q := u.Query()
-	for k := range q {
-		if tracking[strings.ToLower(k)] || strings.HasPrefix(strings.ToLower(k), "utm_") {
-			q.Del(k)
-		}
-	}
-	u.RawQuery = q.Encode()
-	u.Path = strings.TrimRight(u.Path, "/")
-	u.RawPath = ""
-	return u.String(), strings.TrimPrefix(u.Hostname(), "www.")
+	return weburl.Normalize(raw)
 }
 
 // redirect 判断是不是搜索引擎的跳转链接。

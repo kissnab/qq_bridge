@@ -254,7 +254,8 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	if a.Autonomy.Enabled() || a.Autonomy.PlansEnabled() || cfg.Autonomy.Enabled {
 		chatKinds = append(chatKinds, wake.KindCheck.Name, wake.KindPlan.Name, wake.KindBrief.Name)
 	}
-	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: chatKinds, Web: searcher(cfg, db, a.Alerter), Media: a.Media, Memory: a.Memory})...)
+	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: chatKinds, Web: searcher(cfg, db, a.Alerter),
+		WebFetch: fetcher(cfg, db, httpsProxy, noProxy), Media: a.Media, Memory: a.Memory})...)
 	var gwURL string
 	if a.gwLn, gwURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
 		db.Close()

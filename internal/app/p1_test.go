@@ -16,8 +16,10 @@ import (
 
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/store"
 	fk "github.com/kissnab/claude_bridge/internal/testing/fakenapcat"
+	"github.com/kissnab/claude_bridge/internal/tools/web"
 )
 
 var fakeClaude string
@@ -466,5 +468,80 @@ func TestP1Digest(t *testing.T) {
 	e.waitLong(func() bool { n, _ := store.Count[store.Reservation](e.ctx, e.a.DB, "state = ?", "open"); return n == 0 })
 	if n, _ := store.Count[store.ChatDigest](e.ctx, e.a.DB, "chat = ?", string(chat)); n != 1 {
 		t.Fatal("digest not cached")
+	}
+}
+
+func TestP1WebFetch(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, "<title>网页标题</title><article>网页正文</article>")
+	}))
+	t.Cleanup(srv.Close)
+	const link = "http://8.8.8.8/news"
+	run := reply("看到了")
+	run["calls"] = []map[string]any{
+		{"tool": "web_fetch", "args": map[string]any{"url": link}},
+		{"tool": "web_fetch", "args": map[string]any{"url": link + "?utm_source=x"}},
+	}
+	var cfg config.Config
+	e := startP1With(t, func(c *config.Config) {
+		c.Search.FetchProxy, c.Search.FetchDailyLimit = srv.URL, 1
+		cfg = *c
+	}, run)
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text(link)))
+	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 1 })
+	tools, err := os.ReadFile(filepath.Join(e.state, "0.tools"))
+	if err != nil || !strings.Contains(string(tools), "mcp__bridge__web_fetch") || strings.Contains(string(tools), "web_search") {
+		t.Fatalf("tools: %s %v", tools, err)
+	}
+	for _, name := range []string{"0.tool0", "0.tool1"} {
+		out, err := os.ReadFile(filepath.Join(e.state, name))
+		if err != nil || !strings.Contains(string(out), "<web_page>") || !strings.Contains(string(out), "网页正文") || !strings.Contains(string(out), "</web_page>") {
+			t.Fatalf("%s: %s %v", name, out, err)
+		}
+	}
+	calls, err := store.List[store.ToolCall](e.ctx, e.a.DB, "started_at", 0, "tool = ?", "web_fetch")
+	if err != nil || len(calls) != 2 || hits.Load() != 1 {
+		t.Fatalf("calls: %+v %v", calls, err)
+	}
+	var cached, network int
+	for _, c := range calls {
+		if c.Status == "ok" && c.Meta["network"] == true {
+			network++
+		}
+		if c.Reason == "FETCH_CACHED" && c.Meta["network"] == false {
+			cached++
+		}
+	}
+	if cached != 1 || network != 1 {
+		t.Fatalf("calls: %+v", calls)
+	}
+	if err := e.a.DB.Write(e.ctx, func(tx *store.Tx) error {
+		return tx.TouchPerson(e.ctx, core.QQPerson(12345678), "群友", nil, time.Now())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 重建实例，用真实 people 和 tool_calls 验证隐私检查优先于额度恢复。
+	def := (web.FetchProvider{F: fetcher(cfg, e.a.DB, "", "")}).Tools()[0]
+	for path, reason := range map[string]core.ReasonCode{
+		"/10001": "FETCH_BLOCKED", "/10002": "FETCH_BLOCKED", "/12345678": "FETCH_BLOCKED", "/next": "FETCH_DAILY_LIMIT",
+	} {
+		args, _ := json.Marshal(map[string]string{"url": link + path})
+		res, err := def.Handler(e.ctx, gateway.Call{Args: args})
+		if err != nil || res.Reason != reason || hits.Load() != 1 {
+			t.Fatalf("%s: %+v %v", path, res, err)
+		}
+	}
+}
+
+func TestP1WebFetchDisabled(t *testing.T) {
+	e := startP1With(t, func(c *config.Config) { c.Search.FetchEnabled = false }, reply("好"))
+	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("在吗")))
+	e.waitLong(func() bool { return len(e.fake.Calls("send_private_msg")) >= 1 })
+	tools, err := os.ReadFile(filepath.Join(e.state, "0.tools"))
+	if err != nil || !strings.Contains(string(tools), "mcp__bridge__history_search") || strings.Contains(string(tools), "web_fetch") {
+		t.Fatalf("tools: %s %v", tools, err)
 	}
 }

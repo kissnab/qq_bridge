@@ -8,6 +8,7 @@ import (
 
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/weburl"
 )
 
 // esc 转义正文中的 & < >（04 §4.3）：别人发的文字无法产生任何标签。方括号不转义。
@@ -189,17 +190,7 @@ func (r *renderer) body(m store.Message) (string, bool) {
 				b.WriteString(esc(text))
 			}
 		case "json":
-			parts := []string{}
-			for _, k := range []string{"source", "title", "desc"} {
-				if v := str(k); v != "" {
-					parts = append(parts, esc(v))
-				}
-			}
-			if len(parts) == 0 {
-				b.WriteString("[分享卡片]")
-			} else {
-				b.WriteString("[分享：" + strings.Join(parts, " · ") + "]")
-			}
+			b.WriteString(renderCard(str))
 		case "file":
 			b.WriteString("[文件：" + esc(str("name")) + "]")
 		case "poke":
@@ -384,17 +375,7 @@ func (r *renderer) forward(m store.Message) string {
 					body.WriteString("@某人")
 				}
 			case "json":
-				var parts []string
-				for _, k := range []string{"source", "title", "desc"} {
-					if v := str(k); v != "" {
-						parts = append(parts, esc(v))
-					}
-				}
-				if len(parts) == 0 {
-					body.WriteString("[分享卡片]")
-				} else {
-					body.WriteString("[分享：" + strings.Join(parts, " · ") + "]")
-				}
+				body.WriteString(renderCard(str))
 			case "file":
 				if nm := str("name"); nm != "" {
 					body.WriteString("[文件：" + esc(nm) + "]")
@@ -416,4 +397,21 @@ func (r *renderer) forward(m store.Message) string {
 	}
 	b.WriteString("</forward>")
 	return b.String()
+}
+
+func renderCard(str func(string) string) string {
+	var parts []string
+	for _, key := range []string{"source", "title", "desc"} {
+		if value := str(key); value != "" {
+			parts = append(parts, esc(value))
+		}
+	}
+	card := "[分享卡片]"
+	if len(parts) != 0 {
+		card = "[分享：" + strings.Join(parts, " · ") + "]"
+	}
+	if link, _ := weburl.Normalize(str("url")); link != "" && len([]rune(link)) <= 260 {
+		card += " 链接：" + esc(link)
+	}
+	return card
 }

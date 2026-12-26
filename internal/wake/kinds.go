@@ -21,7 +21,7 @@ type Kind struct {
 
 // chatTools 是聊天唤醒开放的工具（05 §7.4、07 §5.2）。没有登记的工具不会开放。
 var chatTools = []string{
-	"history_search", "web_search", "view_image",
+	"history_search", "web_search", "web_fetch", "view_image",
 	"memory_search", "memory_save", "memory_grant_request", "memory_grant_confirm", "memory_grant_revoke", "note_save",
 }
 

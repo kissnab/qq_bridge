@@ -90,6 +90,7 @@ func TestForwardRichRenderAndQuoteSummary(t *testing.T) {
 				{Type: "text", Data: map[string]any{"text": "啥子回去吧"}},
 				{Type: "image", Data: map[string]any{"summary": "[动画表情]"}},
 				{Type: "json", Data: map[string]any{"source": "哔哩哔哩", "title": "演示视频"}},
+				{Type: "json", Data: map[string]any{"title": "带链接", "url": "https://example.com/a?utm_source=x&id=2"}},
 			}},
 			{Idx: 1, ClaimedName: "幻月", Time: f.now, Segments: []core.Segment{
 				{Type: "forward", Data: map[string]any{"nested": true, "count": 4}},
@@ -119,9 +120,31 @@ func TestForwardRichRenderAndQuoteSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt := string(res.Prompt)
-	for _, want := range []string{"啥子回去吧", "[图片：动画表情]", "[分享：哔哩哔哩 · 演示视频]", "[聊天记录（4条）]", "[引用 m" + itoa(fwdSeq) + "：[聊天记录（2条）]]"} {
+	for _, want := range []string{"啥子回去吧", "[图片：动画表情]", "[分享：哔哩哔哩 · 演示视频]", "[分享：带链接] 链接：https://example.com/a?id=2", "[聊天记录（4条）]", "[引用 m" + itoa(fwdSeq) + "：[聊天记录（2条）]]"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("expected %q in rendered prompt, got:\n%s", want, prompt)
 		}
+	}
+}
+
+func TestShareCardURL(t *testing.T) {
+	const base = "[分享：来源 · 标题 · 介绍]"
+	for raw, suffix := range map[string]string{
+		"https://EXAMPLE.org/a/?utm_source=x&id=3&b=1#top": " 链接：https://example.org/a?b=1&amp;id=3",
+		"http://example.org/?spm=x": " 链接：http://example.org",
+		"": "", "javascript:alert(1)": "", "https:///bad": "", "ftp://example.org": "",
+		"https://example.org/" + strings.Repeat("x", 261): "",
+	} {
+		data := map[string]any{"source": "来源", "title": "标题", "desc": "介绍"}
+		if raw != "" {
+			data["url"] = raw
+		}
+		got, _ := (&renderer{}).body(store.Message{Segments: []core.Segment{{Type: "json", Data: data}}})
+		if got != base+suffix {
+			t.Errorf("%q: %q", raw, got)
+		}
+	}
+	if !strings.Contains(CtxGuideV3, "<web_page>") || !strings.Contains(CtxGuideV3, "web_fetch") {
+		t.Fatal("missing web page guidance")
 	}
 }

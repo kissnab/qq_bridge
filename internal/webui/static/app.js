@@ -920,6 +920,10 @@ function renderConfigToUI() {
   $('cfg-search-url').value = c.search.url || '';
   $('cfg-search-limit').value = c.search.daily_limit ?? 100;
   $('cfg-search-engines').value = (c.search.engines || []).join(', ');
+  $('cfg-fetch-enabled').checked = c.search.fetch_enabled ?? true;
+  $('cfg-fetch-limit').value = c.search.fetch_daily_limit ?? 60;
+  $('cfg-fetch-timeout').value = c.search.fetch_timeout || '15s';
+  $('cfg-fetch-proxy').value = c.search.fetch_proxy || 'inherit';
 
   $('cfg-bf-maxmsg').value = c.backfill.max_messages ?? 300;
   $('cfg-bf-maxage').value = c.backfill.max_age || '24h0m0s';
@@ -1315,6 +1319,10 @@ function collectConfigFromForms() {
   c.search.url = $('cfg-search-url').value.trim();
   c.search.daily_limit = parseInt($('cfg-search-limit').value, 10) || 0;
   c.search.engines = $('cfg-search-engines').value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+  c.search.fetch_enabled = $('cfg-fetch-enabled').checked;
+  c.search.fetch_daily_limit = Number($('cfg-fetch-limit').value);
+  c.search.fetch_timeout = $('cfg-fetch-timeout').value.trim();
+  c.search.fetch_proxy = $('cfg-fetch-proxy').value.trim();
 
   c.backfill.max_messages = parseInt($('cfg-bf-maxmsg').value, 10) || 300;
   c.backfill.max_age = $('cfg-bf-maxage').value.trim();

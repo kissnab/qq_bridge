@@ -220,6 +220,10 @@ func TestConfigRoundTripAndValidation(t *testing.T) {
 		},
 	}
 	got.Config.Brain.DigestProvider = "api:deepseek"
+	got.Config.Search.FetchEnabled = false
+	got.Config.Search.FetchDailyLimit = 27
+	got.Config.Search.FetchTimeout.Duration = 9 * time.Second
+	got.Config.Search.FetchProxy = "  direct  "
 
 	cfgPath := filepath.Join(root, "config.toml")
 	fiBefore, err := os.Stat(cfgPath)
@@ -242,6 +246,9 @@ func TestConfigRoundTripAndValidation(t *testing.T) {
 		t.Fatalf("expected config.toml.bak: %v", err)
 	}
 	reloaded, err := config.Load(cfgPath)
+	if err == nil && (reloaded.Search.FetchEnabled || reloaded.Search.FetchDailyLimit != 27 || reloaded.Search.FetchTimeout.Duration != 9*time.Second || reloaded.Search.FetchProxy != "direct") {
+		t.Fatalf("fetch round trip: %+v", reloaded.Search)
+	}
 	if err != nil {
 		t.Fatalf("config.Load after save failed: %v", err)
 	}

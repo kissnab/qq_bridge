@@ -16,6 +16,7 @@ import (
 type Deps struct {
 	History   history.Searcher
 	ChatKinds []string      // 聊天唤醒的类型
+	WebFetch  *web.Fetcher
 	Web       *web.Searcher // 为空时不提供 web_search（没有配置后台）
 	Media     img.Viewer    // 为空时不提供 view_image（10 §5）
 	Memory    *mem.Service  // 为空时不提供记忆与授权工具（07 §5.2）
@@ -28,6 +29,9 @@ func All(d Deps) []gateway.Provider {
 	}
 	if d.Web != nil {
 		ps = append(ps, web.Provider{S: d.Web, Kinds: d.ChatKinds})
+	}
+	if d.WebFetch != nil {
+		ps = append(ps, web.FetchProvider{F: d.WebFetch, Kinds: d.ChatKinds})
 	}
 	if d.Media != nil {
 		ps = append(ps, toolmedia.Provider{V: d.Media, Kinds: d.ChatKinds})

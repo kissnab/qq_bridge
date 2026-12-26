@@ -383,6 +383,11 @@ type Config struct {
 	} `toml:"send" json:"send"`
 
 	Search struct {
+		FetchEnabled    bool     `toml:"fetch_enabled" json:"fetch_enabled"`
+		FetchDailyLimit int      `toml:"fetch_daily_limit" json:"fetch_daily_limit"`
+		FetchTimeout    Duration `toml:"fetch_timeout" json:"fetch_timeout"`
+		FetchProxy      string   `toml:"fetch_proxy" json:"fetch_proxy"`
+
 		URL        string   `toml:"url" json:"url"`                 // open-webSearch 的地址；为空时不提供 web_search（05 §7.5）
 		Engines    []string `toml:"engines" json:"engines"`         // 按顺序选第一个可用的
 		DailyLimit int      `toml:"daily_limit" json:"daily_limit"` // 全天合计访问后台的次数
@@ -491,6 +496,10 @@ func Defaults() Config {
 	c.Backfill.ResyncDelay = dur(time.Minute)
 	c.Search.Engines = []string{"baidu", "sogou", "bing", "duckduckgo"}
 	c.Search.DailyLimit = 100
+	c.Search.FetchEnabled = true
+	c.Search.FetchDailyLimit = 60
+	c.Search.FetchTimeout = dur(15 * time.Second)
+	c.Search.FetchProxy = "inherit"
 	c.Send.MinGap = dur(time.Second)
 	c.Send.FontRegular = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
 	c.Send.FontBold = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
@@ -567,6 +576,15 @@ func (c Config) IsolatedChats() []string {
 func (c Config) Validate() error {
 	var errs []error
 	bad := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
+	if n := c.Search.FetchDailyLimit; n < 1 || n > 500 {
+		bad("search.fetch_daily_limit 必须在 1 到 500 之间")
+	}
+	if d := c.Search.FetchTimeout.Duration; d < 2*time.Second || d > time.Minute {
+		bad("search.fetch_timeout 必须在 2s 到 60s 之间")
+	}
+	if err := ValidateProxyURL(c.Search.FetchProxy); err != nil {
+		bad("search.fetch_proxy 非法：%v", err)
+	}
 	list := c.IsolatedChats()
 	for _, key := range list {
 		if key == "none" {

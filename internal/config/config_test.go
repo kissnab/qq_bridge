@@ -325,3 +325,27 @@ func TestCheckIsolationHotConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchConfig(t *testing.T) {
+	c := baseValidConfig()
+	if !c.Search.FetchEnabled || c.Search.FetchDailyLimit != 60 || c.Search.FetchTimeout.Duration != 15*time.Second || c.Search.FetchProxy != "inherit" {
+		t.Fatalf("defaults: %+v", c.Search)
+	}
+	for _, tc := range []struct {
+		limit int
+		secs  int
+		proxy string
+		field string
+	}{
+		{1, 2, "direct", ""}, {500, 60, "socks5://proxy:1080", ""},
+		{0, 15, "inherit", "fetch_daily_limit"}, {501, 15, "inherit", "fetch_daily_limit"},
+		{60, 1, "direct", "fetch_timeout"}, {60, 61, "direct", "fetch_timeout"},
+		{60, 15, "ftp://example.com", "fetch_proxy"},
+	} {
+		c.Search.FetchDailyLimit, c.Search.FetchTimeout, c.Search.FetchProxy = tc.limit, dur(time.Duration(tc.secs)*time.Second), tc.proxy
+		err := c.Validate()
+		if tc.field == "" && err != nil || tc.field != "" && (err == nil || !strings.Contains(err.Error(), "search."+tc.field)) {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}

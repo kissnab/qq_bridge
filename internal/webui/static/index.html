@@ -614,6 +614,10 @@
                   </label>
                   <label class="field"><span>每日限额 (daily_limit)</span><input id="cfg-search-limit" type="number" min="0" /></label>
                   <label class="field span-3"><span>搜索引擎优先级（逗号分隔）</span><input id="cfg-search-engines" type="text" placeholder="baidu, sogou, bing, duckduckgo" /></label>
+                  <label class="field"><span>独立开启网页读取 (fetch_enabled)</span><input id="cfg-fetch-enabled" type="checkbox" /></label>
+                  <label class="field"><span>每日读取限额 (fetch_daily_limit)</span><input id="cfg-fetch-limit" type="number" min="1" max="500" /></label>
+                  <label class="field"><span>读取超时 (fetch_timeout，2s–60s)</span><input id="cfg-fetch-timeout" type="text" placeholder="15s" /></label>
+                  <label class="field span-3"><span>网页读取代理 (fetch_proxy)</span><input id="cfg-fetch-proxy" type="text" placeholder="inherit、direct 或代理 URL" /></label>
                 </div>
               </div>
 

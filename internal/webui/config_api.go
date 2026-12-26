@@ -335,6 +335,7 @@ func normalizeConfig(cfg *config.Config) {
 	cfg.Brain.DigestProvider = strings.TrimSpace(cfg.Brain.DigestProvider)
 	cfg.Brain.DigestModel = strings.TrimSpace(cfg.Brain.DigestModel)
 	cfg.OneBot.URL = strings.TrimSpace(cfg.OneBot.URL)
+	cfg.Search.FetchProxy = strings.TrimSpace(cfg.Search.FetchProxy)
 	cfg.Search.URL = strings.TrimSpace(cfg.Search.URL)
 
 	cleanNames := make([]string, 0, len(cfg.Identity.Names))

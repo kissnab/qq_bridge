@@ -71,6 +71,12 @@ func AllReasons() []ReasonCode {
 }
 
 func init() {
+	reg("05",
+		"FETCH_CACHED", "网页读取命中缓存",
+		"FETCH_BLOCKED", "网页地址被安全策略拦截",
+		"FETCH_DAILY_LIMIT", "网页读取达到每日上限",
+		"FETCH_FAILED", "网页读取失败",
+	)
 	reg("14",
 		"CHECK_NO_NEW_MSG", "无合格新消息",
 		"CHECK_MUTED", "会话静音",
