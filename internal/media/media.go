@@ -376,7 +376,7 @@ func setSegment(ctx context.Context, tx *store.Tx, seq int64, idx int, medID str
 	if err != nil {
 		return err
 	}
-	if idx < 0 || idx >= len(m.Segments) || m.Segments[idx].Type != "image" {
+	if idx < 0 || idx >= len(m.Segments) || (m.Segments[idx].Type != "image" && m.Segments[idx].Type != "mface") {
 		return nil
 	}
 	if m.Segments[idx].Data == nil {

@@ -79,8 +79,10 @@ func (p *Processor) expandForward(ctx context.Context, seq int64, k core.ChatKey
 					switch s.Type {
 					case "text":
 						seg.Data = map[string]any{"text": onebot.Str(s.Data["text"])}
-					case "image":
-						if sum := onebot.Str(s.Data["summary"]); sum != "" {
+					case "image", "mface":
+						if s.Type == "mface" {
+							seg.Data = mfaceData(s.Data)
+						} else if sum := onebot.Str(s.Data["summary"]); sum != "" {
 							seg.Data = map[string]any{"summary": sum}
 						}
 						if url := onebot.Str(s.Data["url"]); sink != nil && url != "" && len(files) < maxForwardImages {
@@ -101,16 +103,7 @@ func (p *Processor) expandForward(ctx context.Context, seq int64, k core.ChatKey
 							seg.Data["count"] = len(sub)
 						}
 					case "face":
-						seg.Data = map[string]any{"id": onebot.Str(s.Data["id"])}
-						if raw, ok := s.Data["raw"].(map[string]any); ok {
-							if ft := onebot.Str(raw["faceText"]); ft != "" {
-								seg.Data["name"] = ft
-							}
-						}
-					case "mface":
-						if sum := onebot.Str(s.Data["summary"]); sum != "" {
-							seg.Data = map[string]any{"summary": sum}
-						}
+						seg.Data = faceData(s.Data)
 					case "at":
 						qq := onebot.Str(s.Data["qq"])
 						if qq == "all" {

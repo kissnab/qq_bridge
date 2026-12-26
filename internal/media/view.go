@@ -262,6 +262,11 @@ func (s *Service) ResolveFileForChat(ctx context.Context, chat core.ChatKey, med
 	return file, "", nil
 }
 
+// IsImageCandidate 用于按消息选图，避免无图表情占用图片名额。
+func IsImageCandidate(seg core.Segment) bool {
+	return seg.Type == "image" || (seg.Type == "mface" && (seg.Data["has_media"] == true || seg.Data["med_id"] != nil))
+}
+
 // View 实现生产空间的看图查询与预处理（10 §5.2）。
 func (s *Service) View(ctx context.Context, spec ViewSpec) (ViewResult, error) {
 	if id := strings.TrimSpace(spec.Ref); strings.HasPrefix(id, "med_") {
@@ -290,13 +295,13 @@ func (s *Service) View(ctx context.Context, spec ViewSpec) (ViewResult, error) {
 		return ViewResult{MsgSeq: seq, Reason: "MEDIA_NOT_VISIBLE"}, nil
 	}
 	if hasIdx {
-		if segIdx < 0 || segIdx >= len(m.Segments) || m.Segments[segIdx].Type != "image" {
+		if segIdx < 0 || segIdx >= len(m.Segments) || (m.Segments[segIdx].Type != "image" && m.Segments[segIdx].Type != "mface") {
 			return ViewResult{MsgSeq: seq, SegIdx: segIdx, ArgErr: fmt.Sprintf("m%d#%d 不是图片段", seq, segIdx)}, nil
 		}
 	} else {
 		var idxs []int
 		for i, seg := range m.Segments {
-			if seg.Type == "image" {
+			if IsImageCandidate(seg) {
 				idxs = append(idxs, i)
 			}
 		}
@@ -316,6 +321,9 @@ func (s *Service) View(ctx context.Context, spec ViewSpec) (ViewResult, error) {
 	}
 	now := s.clock.Now()
 	if !found {
+		if seg := m.Segments[segIdx]; seg.Type == "mface" && seg.Data["has_media"] != true {
+			return ViewResult{MsgSeq: seq, SegIdx: segIdx, Reason: "MEDIA_NOT_FOUND"}, nil
+		}
 		if now.Sub(m.ReceivedAt) < pendingWindow {
 			return ViewResult{MsgSeq: seq, SegIdx: segIdx, Reason: "MEDIA_PENDING", Note: "这张图还在保存中，稍后再试。"}, nil
 		}

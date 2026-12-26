@@ -161,8 +161,21 @@ func (r *renderer) body(m store.Message) (string, bool) {
 			b.WriteString(quote)
 		case "image":
 			b.WriteString(r.imageSeg(m, segIdx, str("summary"), str("emoji_id") != ""))
+		case "mface":
+			label := strings.Trim(str("summary"), "[]")
+			if r.visionEnabled && d["has_media"] == true {
+				if st := r.src.mediaState(m, segIdx); st == MediaSaved || st == MediaPending {
+					b.WriteString(r.imageSeg(m, segIdx, str("summary"), true))
+					continue
+				}
+			}
+			if label != "" {
+				b.WriteString("[表情包：" + esc(label) + "]")
+			} else {
+				b.WriteString("[表情包]")
+			}
 		case "face":
-			if n := str("name"); n != "" {
+			if n := faceLabel(str); n != "" {
 				b.WriteString("[表情：" + esc(n) + "]")
 			} else {
 				b.WriteString("[表情]")
@@ -270,6 +283,9 @@ func (r *renderer) imageSeg(m store.Message, segIdx int, summary string, isEmoji
 		}
 		return fmt.Sprintf("[图片 %s，未查看]", ref)
 	case MediaPending:
+		if m.Segments[segIdx].Type == "mface" && emojiLabel != "" {
+			return fmt.Sprintf("[表情包：%s，%s（正在保存）]", emojiLabel, ref)
+		}
 		if direct {
 			return fmt.Sprintf("[图片 %s（正在保存，若查看失败可告诉对方稍等一下）]", ref)
 		}
@@ -287,11 +303,11 @@ func (r *renderer) firstVisibleImageRef(m store.Message) string {
 		return ""
 	}
 	for segIdx, s := range m.Segments {
-		if s.Type != "image" {
+		if s.Type != "image" && !(s.Type == "mface" && s.Data["has_media"] == true) {
 			continue
 		}
 		st := r.src.mediaState(m, segIdx)
-		if st == MediaSaved || st == MediaPending {
+		if st == MediaSaved || (s.Type == "image" && st == MediaPending) {
 			return fmt.Sprintf("m%d#%d", m.Seq, segIdx)
 		}
 	}
@@ -330,7 +346,7 @@ func (r *renderer) forward(m store.Message) string {
 			switch s.Type {
 			case "text":
 				body.WriteString(esc(str("text")))
-			case "image":
+			case "image", "mface":
 				sum := strings.Trim(str("summary"), "[]")
 				if owner := str("file_ref"); r.visionEnabled && owner != "" {
 					state, id := r.src.forwardFile(m, owner)
@@ -342,12 +358,18 @@ func (r *renderer) forward(m store.Message) string {
 						}
 						continue
 					}
-					if state == MediaPending {
+					if state == MediaPending && s.Type == "image" {
 						body.WriteString("[图片（正在保存）]")
 						continue
 					}
 				}
-				if sum != "" {
+				if s.Type == "mface" {
+					if sum != "" {
+						body.WriteString("[表情：" + esc(sum) + "]")
+					} else {
+						body.WriteString("[表情]")
+					}
+				} else if sum != "" {
 					body.WriteString("[图片：" + esc(sum) + "]")
 				} else {
 					body.WriteString("[图片]")
@@ -358,11 +380,9 @@ func (r *renderer) forward(m store.Message) string {
 				} else {
 					body.WriteString("[聊天记录]")
 				}
-			case "face", "mface":
-				if nm := strings.Trim(str("name"), "[]"); nm != "" {
+			case "face":
+				if nm := faceLabel(str); nm != "" {
 					body.WriteString("[表情：" + esc(nm) + "]")
-				} else if sum := strings.Trim(str("summary"), "[]"); sum != "" {
-					body.WriteString("[表情：" + esc(sum) + "]")
 				} else {
 					body.WriteString("[表情]")
 				}
@@ -397,6 +417,15 @@ func (r *renderer) forward(m store.Message) string {
 	}
 	b.WriteString("</forward>")
 	return b.String()
+}
+
+func faceLabel(str func(string) string) string {
+	for _, k := range []string{"name", "summary"} {
+		if v := strings.Trim(strings.TrimSpace(str(k)), "[]/"); v != "" {
+			return v
+		}
+	}
+	return core.FaceName(str("id"))
 }
 
 func renderCard(str func(string) string) string {

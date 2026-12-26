@@ -59,6 +59,39 @@ func addFlag(flags []string, f string) []string {
 	return append(flags, f)
 }
 
+func faceData(d map[string]any) map[string]any {
+	id := onebot.Str(d["id"])
+	data := map[string]any{"id": id}
+	name := ""
+	if raw, ok := d["raw"].(map[string]any); ok {
+		name = onebot.Str(raw["faceText"])
+	}
+	if name == "" {
+		name = onebot.Str(d["name"])
+	}
+	if name == "" {
+		name = onebot.Str(d["summary"])
+	}
+	name = strings.Trim(strings.TrimSpace(name), "[]/")
+	if name == "" {
+		name = core.FaceName(id)
+	}
+	if name != "" {
+		data["name"] = name
+	}
+	return data
+}
+
+func mfaceData(d map[string]any) map[string]any {
+	data := map[string]any{}
+	for _, k := range []string{"summary", "emoji_id", "emoji_package_id", "key"} {
+		if v := onebot.Str(d[k]); v != "" {
+			data[k] = v
+		}
+	}
+	return data
+}
+
 // normalize 把 OneBot 消息段转为内部格式。selfQQ 用于识别 @ 她；names 已经过 normName。
 func normalize(raw []onebot.RawSegment, selfQQ int64, names []string, l limits) normalized {
 	var n normalized
@@ -110,13 +143,20 @@ func normalize(raw []onebot.RawSegment, selfQQ int64, names []string, l limits) 
 				seg.Data["limited"] = true
 				n.flags = addFlag(n.flags, "IMAGE_LIMITED")
 			}
-		case "face":
-			seg.Data["id"] = onebot.Str(d["id"])
-			if raw, ok := d["raw"].(map[string]any); ok {
-				if ft := onebot.Str(raw["faceText"]); ft != "" {
-					seg.Data["name"] = ft
+		case "mface":
+			seg.Data = mfaceData(d)
+			if url := onebot.Str(d["url"]); url != "" {
+				images++
+				if images <= l.imgMax {
+					seg.Data["has_media"] = true
+					n.images = append(n.images, imageRef{idx: len(n.segs), url: url})
+				} else {
+					seg.Data["limited"] = true
+					n.flags = addFlag(n.flags, "IMAGE_LIMITED")
 				}
 			}
+		case "face":
+			seg.Data = faceData(d)
 		case "record":
 			seg.Data["file_size"] = onebot.Str(d["file_size"])
 		case "video":

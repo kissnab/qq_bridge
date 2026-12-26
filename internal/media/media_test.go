@@ -203,3 +203,41 @@ func TestDeactivatedWhileDownloading(t *testing.T) {
 		}
 	}
 }
+
+func TestMFaceSaveAndView(t *testing.T) {
+	f := setup(t)
+	var seq int64
+	err := f.db.Write(f.ctx, func(tx *store.Tx) error {
+		var err error
+		seq, _, err = tx.InsertMessage(f.ctx, store.Message{
+			Chat: f.g, PlatformID: "sticker", Sender: core.QQPerson(20001), Kind: core.KindChat,
+			Origin: "realtime", PlatformTime: time.Now(), ReceivedAt: time.Now(),
+			Segments: []core.Segment{
+				{Type: "mface"},
+				{Type: "mface", Data: map[string]any{"summary": "[猫]", "has_media": true}},
+			},
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.Ingest(f.ctx, seq, 1, f.url+"/a.png")
+	ref := f.ref(seq)
+	m, err := f.db.GetMessage(f.ctx, seq)
+	if err != nil || ref.State != "saved" || ref.MedID == "" || m.Segments[1].Data["med_id"] != ref.MedID ||
+		m.Segments[1].Data["summary"] != "[猫]" || m.Segments[0].Data["med_id"] != nil {
+		t.Fatal(m.Segments, ref, err)
+	}
+	base := "m" + itoa64(seq)
+	for _, id := range []string{base + "#1", base} {
+		got, err := f.s.View(f.ctx, ViewSpec{Chat: f.g, Ref: id})
+		if err != nil || got.Image == nil || got.SegIdx != 1 || got.MedID != ref.MedID {
+			t.Fatal(id, got, err)
+		}
+	}
+	got, err := f.s.View(f.ctx, ViewSpec{Chat: f.g, Ref: base + "#0"})
+	if err != nil || got.Image != nil || got.Reason != "MEDIA_NOT_FOUND" {
+		t.Fatal(got, err)
+	}
+}

@@ -114,6 +114,19 @@ func TestForwardFileRendering(t *testing.T) {
 			}
 			node.Segments = append(node.Segments, core.Segment{Type: "image", Data: data})
 		}
+		for _, state := range []string{"saved", "pending", "failed", ""} {
+			data := map[string]any{"summary": "[狗]"}
+			if state != "" {
+				id := "m" + itoa(seq) + ":fn0#" + itoa(int64(len(node.Segments)))
+				data["file_ref"] = id
+				if err := store.Insert(ctx, tx, &store.FileRef{OwnerType: "forward_node", OwnerID: id, Chat: g,
+					MsgSeq: seq, State: state, MedID: "med_dog", At: now}); err != nil {
+					return err
+				}
+			}
+			node.Segments = append(node.Segments, core.Segment{Type: "mface", Data: data})
+		}
+		node.Segments = append(node.Segments, core.Segment{Type: "mface"})
 		return tx.SetForward(ctx, seq, "done", 1, []store.ForwardNode{node})
 	})
 	if err != nil {
@@ -127,11 +140,69 @@ func TestForwardFileRendering(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := renderer{b: b, src: src, attrMax: 20, visionEnabled: true}
-	if out := r.forward(m); !strings.Contains(out, "[图片 med_0，未查看][表情包：猫，med_1，未查看][图片（正在保存）][图片：猫][图片][图片]") {
+	if out := r.forward(m); !strings.Contains(out, "[图片 med_0，未查看][表情包：猫，med_1，未查看][图片（正在保存）][图片：猫][图片][图片]"+
+		"[表情包：狗，med_dog，未查看][表情：狗][表情：狗][表情：狗][表情]") {
 		t.Fatal(out)
 	}
 	r.visionEnabled = false
-	if out := r.forward(m); !strings.Contains(out, "[图片][图片：猫][图片][图片：猫][图片][图片]") || strings.Contains(out, "med_") {
+	if out := r.forward(m); !strings.Contains(out, "[图片][图片：猫][图片][图片：猫][图片][图片]"+
+		"[表情：狗][表情：狗][表情：狗][表情：狗][表情]") || strings.Contains(out, "med_") {
 		t.Fatal(out)
+	}
+}
+
+func TestMFaceRendering(t *testing.T) {
+	now := time.Now()
+	src := newSource(context.Background(), nil, nil, now)
+	r := renderer{src: src, visionEnabled: true}
+	m := store.Message{Seq: 7, Chat: core.GroupChat(1), AtMe: true, ReceivedAt: now, Segments: []core.Segment{
+		{Type: "mface"},
+		{Type: "mface", Data: map[string]any{"summary": "[<猫>]"}},
+		{Type: "mface", Data: map[string]any{"summary": "[狗]", "has_media": true}},
+	}}
+	const prefix = "[表情包][表情包：&lt;猫&gt;]"
+	key := MediaRefKey{Seq: 7, SegIdx: 2}
+	for _, tc := range []struct {
+		state  MediaState
+		vision bool
+		want   string
+		ref    string
+	}{
+		{MediaSaved, true, "[表情包：狗，m7#2，发给你的，可用 view_image 查看]", "m7#2"},
+		{MediaPending, true, "[表情包：狗，m7#2（正在保存）]", ""},
+		{MediaFailed, true, "[表情包：狗]", ""},
+		{MediaExpired, true, "[表情包：狗]", ""},
+		{MediaSaved, false, "[表情包：狗]", ""},
+	} {
+		r.visionEnabled = tc.vision
+		src.mediaStates[key] = tc.state
+		if got, _ := r.body(m); got != prefix+tc.want {
+			t.Errorf("state=%s vision=%t: %s", tc.state, tc.vision, got)
+		}
+		if tc.vision && r.firstVisibleImageRef(m) != tc.ref {
+			t.Errorf("state=%s ref=%q", tc.state, r.firstVisibleImageRef(m))
+		}
+	}
+	if got := plainBody(&r, m); got != "[表情][表情包：<猫>][表情包：狗]" {
+		t.Fatal(got)
+	}
+}
+
+func TestFaceRenderFallback(t *testing.T) {
+	b := New(nil, DefaultConfig(), core.Identity{SelfQQ: 10001}, nil)
+	r := renderer{b: b, src: newSource(t.Context(), nil, nil, time.Now()), attrMax: 20}
+	m := store.Message{
+		Seq: 12, Chat: core.GroupChat(1), Kind: core.KindChat,
+		Segments: []core.Segment{
+			{Type: "face", Data: map[string]any{"id": "178"}},
+			{Type: "face", Data: map[string]any{"id": "277", "name": "/汪汪"}},
+			{Type: "face", Data: map[string]any{"id": "999999"}},
+		},
+	}
+	if got, _ := r.body(m); got != "[表情：斜眼笑][表情：汪汪][表情]" {
+		t.Fatalf("body=%q", got)
+	}
+	if got := plainBody(&r, m); got != "[表情：斜眼笑][表情：汪汪][表情]" {
+		t.Fatalf("plainBody=%q", got)
 	}
 }

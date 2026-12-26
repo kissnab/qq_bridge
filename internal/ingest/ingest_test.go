@@ -641,3 +641,73 @@ func TestForwardImageLimitAndPending(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeMFace(t *testing.T) {
+	const url = "https://example.invalid/sticker"
+	n := normalize([]onebot.RawSegment{
+		{Type: "mface", Data: map[string]any{"summary": "[无图]", "url": ""}},
+		{Type: "image", Data: map[string]any{"url": "picture"}},
+		{Type: "mface", Data: map[string]any{"summary": "[猫]", "emoji_id": "abc", "emoji_package_id": float64(42), "key": "k", "url": url}},
+		{Type: "mface", Data: map[string]any{"summary": "[超限]", "url": url}},
+	}, selfQQ, nil, limits{segMax: 4, imgMax: 2})
+	if len(n.segs) != 4 || len(n.images) != 2 || n.images[1] != (imageRef{idx: 2, url: url}) {
+		t.Fatalf("%+v", n)
+	}
+	if d := n.segs[0].Data; len(d) != 1 || d["summary"] != "[无图]" {
+		t.Fatal(d)
+	}
+	d := n.segs[2].Data
+	if n.segs[2].Type != "mface" || len(d) != 5 || d["summary"] != "[猫]" || d["emoji_id"] != "abc" ||
+		d["emoji_package_id"] != "42" || d["key"] != "k" || d["has_media"] != true {
+		t.Fatal(d)
+	}
+	if d := n.segs[3].Data; len(d) != 2 || d["limited"] != true || d["summary"] != "[超限]" ||
+		len(n.flags) != 1 || n.flags[0] != "IMAGE_LIMITED" {
+		t.Fatal(d, n.flags)
+	}
+}
+
+func TestForwardMFace(t *testing.T) {
+	const url = "https://example.invalid/sticker"
+	e := newEnv(t, func(f *fk.Fake) {
+		f.SetForward("stickers", []map[string]any{{
+			"time": 100, "nickname": "甲", "content": []any{
+				map[string]any{"type": "mface", "data": map[string]any{"summary": "[无图]"}},
+				map[string]any{"type": "mface", "data": map[string]any{
+					"summary": "[猫]", "emoji_id": "abc", "emoji_package_id": 42, "key": "k", "url": url,
+				}},
+			},
+		}})
+	})
+	sink := forwardSink{files: make(chan media.FileIngestSpec, 2)}
+	e.p.d.Media = sink
+	e.start()
+	g := core.GroupChat(groupA)
+	e.allow(g)
+	e.fake.Push(e.fake.GroupMessage(groupA, friend, "甲", map[string]any{"type": "forward", "data": map[string]any{"id": "stickers"}}))
+	seq := e.waitMsgs(g, 1)[0].Seq
+	id := fmt.Sprintf("m%d:fn0#1", seq)
+	select {
+	case spec := <-sink.files:
+		if spec.OwnerID != id || spec.OwnerType != "forward_node" || spec.Chat != g || spec.MsgSeq != seq ||
+			spec.URL != url || spec.ExpectedKind != "image" {
+			t.Fatal(spec)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing forward mface download")
+	}
+	nodes, err := e.db.ForwardNodes(e.ctx, seq)
+	if err != nil || len(nodes) != 1 || len(nodes[0].Segments) != 2 {
+		t.Fatal(nodes, err)
+	}
+	segs := nodes[0].Segments
+	d := segs[1].Data
+	if segs[0].Data["file_ref"] != nil || segs[1].Type != "mface" || d["file_ref"] != id || d["url"] != nil ||
+		d["summary"] != "[猫]" || d["emoji_id"] != "abc" || d["emoji_package_id"] != "42" || d["key"] != "k" {
+		t.Fatal(segs)
+	}
+	refs, err := store.List[store.FileRef](e.ctx, e.db, "", 0, "msg_seq = ?", seq)
+	if err != nil || len(refs) != 1 || refs[0].OwnerID != id || refs[0].State != "pending" {
+		t.Fatal(refs, err)
+	}
+}

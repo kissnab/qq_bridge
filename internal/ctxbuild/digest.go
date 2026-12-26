@@ -156,8 +156,25 @@ func plainBody(r *renderer, m store.Message) string {
 		case "reply":
 		case "image":
 			b.WriteString("[图片]")
+		case "mface":
+			summary, _ := s.Data["summary"].(string)
+			if label := strings.Trim(summary, "[]"); label != "" {
+				b.WriteString("[表情包：" + label + "]")
+			} else {
+				b.WriteString("[表情]")
+			}
 		case "face":
-			b.WriteString("[表情]")
+			name, _ := s.Data["name"].(string)
+			name = strings.Trim(strings.TrimSpace(name), "[]/")
+			if name == "" {
+				id, _ := s.Data["id"].(string)
+				name = core.FaceName(id)
+			}
+			if name != "" {
+				b.WriteString("[表情：" + name + "]")
+			} else {
+				b.WriteString("[表情]")
+			}
 		case "forward":
 			b.WriteString("[聊天记录]")
 		case "long":

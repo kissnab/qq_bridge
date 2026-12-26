@@ -3,6 +3,10 @@ package wake
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/png"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +16,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/gateway"
+	"github.com/kissnab/claude_bridge/internal/media"
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
@@ -111,5 +116,59 @@ func TestWakeTextOnlyModelDegradesImageAndExcludesViewImageTool(t *testing.T) {
 	}
 	if slices.Contains(spec.Tools, "view_image") {
 		t.Fatalf("text-only model must NOT receive view_image tool, got %v", spec.Tools)
+	}
+}
+
+func TestCollectInlineMFace(t *testing.T) {
+	f := setup(t)
+	svc := media.New(f.db, media.DefaultConfig(t.TempDir()), nil, nil)
+	f.o.d.Media = svc
+	now := time.Now()
+	med := store.Media{ID: "med_sticker", Kind: "image", SHA256: strings.Repeat("a", 64), Ext: ".png",
+		MIME: "image/png", Width: 2, Height: 2, CreatedAt: now, LastSeenAt: now}
+	segs := make([]core.Segment, maxAutoInlineImages)
+	for i := range segs {
+		segs[i] = core.Segment{Type: "mface", Data: map[string]any{"summary": "[无图]"}}
+	}
+	idx := len(segs)
+	segs = append(segs, core.Segment{Type: "mface", Data: map[string]any{"summary": "[猫]", "has_media": true}})
+	var seq int64
+	err := f.db.Write(f.ctx, func(tx *store.Tx) error {
+		var err error
+		seq, _, err = tx.InsertMessage(f.ctx, store.Message{
+			Chat: f.chat, PlatformID: "sticker", Sender: core.QQPerson(10002), Origin: "realtime",
+			Kind: core.KindChat, PlatformTime: now, ReceivedAt: now,
+			Segments: segs,
+		})
+		if err != nil {
+			return err
+		}
+		if err := store.Insert(f.ctx, tx, &med); err != nil {
+			return err
+		}
+		return store.Insert(f.ctx, tx, &store.MediaRef{MsgSeq: seq, SegIdx: idx, MedID: med.ID, State: "saved", At: now})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := store.Wake{Chat: f.chat, RangeToSeq: seq}
+	if imgs, tokens := f.o.collectInlineImages(f.ctx, w, nil, "api:test", true); len(imgs) != 0 || tokens != 0 {
+		t.Fatal("inlined missing file", imgs, tokens)
+	}
+	file, err := os.Create(svc.Path(med))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(file, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	imgs, tokens := f.o.collectInlineImages(f.ctx, w, nil, "api:test", true)
+	if len(imgs) != 1 || imgs[0].Ref != fmt.Sprintf("m%d#%d", seq, idx) || imgs[0].MedID != med.ID ||
+		len(imgs[0].Data) == 0 || tokens <= 0 || tokens != imgs[0].EstTokens {
+		t.Fatal(imgs, tokens)
 	}
 }

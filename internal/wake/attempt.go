@@ -1149,7 +1149,7 @@ func (o *Orchestrator) collectInlineImages(ctx context.Context, w store.Wake, tr
 	var refs []string
 	for _, m := range candMsgs {
 		for idx, seg := range m.Segments {
-			if seg.Type != "image" {
+			if !media.IsImageCandidate(seg) {
 				continue
 			}
 			refs = append(refs, fmt.Sprintf("m%d#%d", m.Seq, idx))
