@@ -57,6 +57,13 @@ func New(d Deps) *Service {
 	return &Service{Deps: d, summarySlot: make(chan struct{}, 1), summaryFailures: make(map[string]summaryFailure), dir: filepath.Join(d.Config.Paths.Data, d.Config.Reflect.ExportDir), rename: os.Rename}
 }
 
+func (s *Service) cfg() config.Config {
+	if s.Runtime != nil {
+		return s.Runtime.Config()
+	}
+	return s.Config
+}
+
 func (s *Service) acquireRuntime() (wake.RuntimeSnapshot, func()) {
 	if s.Runtime != nil {
 		return s.Runtime.Acquire()

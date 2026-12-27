@@ -244,8 +244,7 @@ func ColdFields(boot, disk Config, before, after Secrets) []string {
 		if len(c.Router.IgnoredSenders) == 0 {
 			c.Router.IgnoredSenders = nil
 		}
-		for _, list := range []*[]string{&c.Identity.Names, &c.Search.Engines, &c.Schedule.FreeTimeSlots,
-			&c.Autonomy.AttentionAllowChats, &c.Autonomy.PlanAllowChats, &c.Autonomy.ActiveSendAllowChats} {
+		for _, list := range []*[]string{&c.Identity.Names, &c.Search.Engines} {
 			if len(*list) == 0 {
 				*list = nil
 			}
@@ -255,9 +254,15 @@ func ColdFields(boot, disk Config, before, after Secrets) []string {
 	a, b := reflect.ValueOf(boot), reflect.ValueOf(disk)
 	for i := 0; i < a.NumField(); i++ {
 		name := a.Type().Field(i).Tag.Get("toml")
-		if name != "brain" && !reflect.DeepEqual(a.Field(i).Interface(), b.Field(i).Interface()) {
+		if name != "brain" && name != "autonomy" && name != "schedule" && !reflect.DeepEqual(a.Field(i).Interface(), b.Field(i).Interface()) {
 			out = append(out, name)
 		}
+	}
+	if boot.Autonomy.ApprovalEnabled != disk.Autonomy.ApprovalEnabled {
+		out = append(out, "autonomy.approval_enabled")
+	}
+	if boot.Autonomy.ApprovalExpireDays != disk.Autonomy.ApprovalExpireDays {
+		out = append(out, "autonomy.approval_expire_days")
 	}
 	if boot.Brain.Slots != disk.Brain.Slots {
 		out = append(out, "brain.slots")
@@ -305,5 +310,9 @@ func (p Pair) ReadConfig() (Config, error) {
 	if m.Pending {
 		path, _ = p.backups()
 	}
-	return Load(path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	return decodeConfig(path, raw)
 }

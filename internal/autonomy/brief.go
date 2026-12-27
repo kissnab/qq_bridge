@@ -17,7 +17,8 @@ import (
 const briefPrefix = "out_brief_"
 
 func (s *Service) briefEnabled() bool {
-	return s.Config.Autonomy.Enabled && s.Config.Reflect.DailyBriefToMaintainer
+	cfg := s.cfg()
+	return cfg.Autonomy.Enabled && cfg.Reflect.DailyBriefToMaintainer
 }
 
 // briefTargetTime 计算业务日 day 次日早上的指定汇报时间；未配置则返回零值。
@@ -71,17 +72,17 @@ func (s *Service) DailyBrief(ctx context.Context, j store.Job) error {
 	var pokeWake bool
 	err := s.DB.Write(ctx, func(tx *store.Tx) error {
 		now := s.Clock.Now()
-		if target := briefTargetTime(day, s.Config.Reflect.DailyBriefTime, now.Location()); !target.IsZero() && now.Before(target) {
+		if target := briefTargetTime(day, s.cfg().Reflect.DailyBriefTime, now.Location()); !target.IsZero() && now.Before(target) {
 			return &scheduler.DeferError{Until: target}
 		}
-		if end := wake.QuietUntil(s.Config.Schedule, now); !end.IsZero() {
+		if end := wake.QuietUntil(s.cfg().Schedule, now); !end.IsZero() {
 			return &scheduler.DeferError{Until: end}
 		}
 		stats, ok, err := store.Get[store.DailyStat](ctx, tx, "day=?", day)
 		if err != nil || !ok {
 			return err
 		}
-		chat := s.Config.IdentityInfo().MaintainerChat()
+		chat := s.cfg().IdentityInfo().MaintainerChat()
 		id := core.NewID("out_brief")
 		added, err := store.InsertIgnore(ctx, tx, &store.AutonomyEvent{
 			EventKey: "brief:" + day, BusinessDay: day, EventKind: "brief", Chat: chat,
@@ -92,7 +93,7 @@ func (s *Service) DailyBrief(ctx context.Context, j store.Job) error {
 		}
 		body := formatBriefCard(day, stats)
 		if err := tx.InsertOutbox(ctx, store.Outbox{ID: id, Source: "system", Chat: chat, Kind: "text",
-			Text: body, State: store.OutPending, PublishedAt: now, ExpiresAt: now.Add(s.Config.Send.ExpireSystem.Duration)}); err != nil {
+			Text: body, State: store.OutPending, PublishedAt: now, ExpiresAt: now.Add(s.cfg().Send.ExpireSystem.Duration)}); err != nil {
 			return err
 		}
 		if s.Wake != nil {

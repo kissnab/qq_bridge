@@ -187,7 +187,7 @@ func TestAttentionBatchAndPrivacy(t *testing.T) {
 	res, err := b.Build(f.ctx, ctxbuild.BuildSpec{Chat: f.chat, Att: core.NewID("att"), Ses: core.NewID("ses"), NewSession: true, ToSeq: seq, Triggers: []int64{seq}})
 	f.must(err)
 	p := string(res.Prompt)
-	if strings.Contains(p,"私密备注") || !strings.Contains(p,"37 分钟") || !strings.Contains(p,"10:37") || !strings.Contains(p,"无需重复设置") {
+	if strings.Contains(p,"私密备注") || !strings.Contains(p,"37 分钟") || !strings.Contains(p,"10:37") || !strings.Contains(p,"attention_set") || !strings.Contains(p,"热聊") || strings.Contains(p,"无需重复设置") {
 		t.Fatal(p)
 	}
 }
@@ -499,5 +499,139 @@ func TestCheckReadOnlyThrottleAndDenyReasons(t *testing.T) {
 	f.must(f.Check(f.ctx, f.job()))
 	if f.runtime().PendingWak == "" {
 		t.Fatal("expected low-frequency read-only check after 3h")
+	}
+}
+
+func TestCheckCooldownReasons(t *testing.T) {
+	for _, mode := range []string{"reserved", "cooldown"} {
+		t.Run(mode, func(t *testing.T) {
+			f := setup(t, true)
+			f.msg(false)
+			until := f.job().DueAt.Add(20 * time.Minute)
+			f.must(f.DB.Write(f.ctx, func(tx *store.Tx) error {
+				if mode == "reserved" {
+					return reserve(f.ctx, tx, contact, f.chat, "sending", f.clock.Now())
+				}
+				_, err := store.Update[store.AttentionRuntime](f.ctx, tx, map[string]any{
+					"cooldown_until": store.Ms(until),
+					"updated_at":     store.Ms(f.clock.Now()),
+				}, "chat=?", f.chat)
+				return err
+			}))
+			f.poll()
+			f.reason("CHECK_COOLDOWN")
+			rows, err := f.DB.DecisionsByReason(f.ctx, "CHECK_DAILY_LIMIT")
+			f.must(err)
+			if !core.ValidReason("CHECK_COOLDOWN") || len(rows) != 0 || f.runtime().PendingWak != "" ||
+				mode == "cooldown" && !f.job().DueAt.Equal(until) {
+				t.Fatal(rows, f.runtime())
+			}
+		})
+	}
+}
+
+func TestCheckReturnReasons(t *testing.T) {
+	for _, reason := range []string{"WAKE_BRAIN_DOWN", "WAKE_PRO_BRAKE", "WAKE_DEFERRED:budget"} {
+		for _, priority := range []int{5, 6} {
+			want := core.ReasonCode("CHECK_BRAIN_DOWN")
+			if reason == "WAKE_DEFERRED:budget" {
+				want = "CHECK_BUDGET_LIMIT"
+			}
+			if priority == 5 {
+				want = "CHECK_GUARANTEE_DEFERRED"
+			}
+			t.Run(reason+"/"+string(want), func(t *testing.T) {
+				f := setup(t, true)
+				f.msg(false)
+				f.poll()
+				w := store.Wake{Kind: JobChatCheck, Chat: f.chat, ID: f.runtime().PendingWak, Priority: priority, DeferReason: reason}
+				if w.ID == "" || !core.ValidReason(want) {
+					t.Fatal(w, want)
+				}
+				f.must(f.DB.Write(f.ctx, func(tx *store.Tx) error {
+					// 当天已用过保底，使预算不足分支直接延期。
+					if _, err := store.Update[store.AttentionRuntime](f.ctx, tx, map[string]any{
+						"floor_day":  day(f.clock.Now()),
+						"updated_at": store.Ms(f.clock.Now()),
+					}, "chat=?", f.chat); err != nil {
+						return err
+					}
+					return f.Return(f.ctx, tx, w)
+				}))
+				for _, code := range []core.ReasonCode{"CHECK_BRAIN_DOWN", "CHECK_BUDGET_LIMIT", "CHECK_GUARANTEE_DEFERRED"} {
+					rows, err := f.DB.DecisionsByReason(f.ctx, code)
+					f.must(err)
+					if (len(rows) > 0) != (code == want) {
+						t.Fatal(code, want, rows)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPublishAttentionDuringCheck(t *testing.T) {
+	f := setup(t, true)
+	f.msg(false)
+	f.poll()
+	before := f.runtime()
+	f.must(f.publish(f.stage("reflection_main", 24), nil))
+	after := f.runtime()
+	n, err := store.Count[store.Job](f.ctx, f.DB, "kind=? AND state IN ('pending','running')", JobChatCheck)
+	f.must(err)
+	if before.PendingWak == "" || before.PendingWak != after.PendingWak || !before.NextDueAt.Equal(after.NextDueAt) ||
+		after.SettingVer == "" || n != 0 {
+		t.Fatal(before, after, n)
+	}
+	f.clock.at = f.clock.at.Add(time.Minute)
+	f.must(f.DB.Write(f.ctx, func(tx *store.Tx) error {
+		return f.Finish(f.ctx, tx, store.Wake{ID: after.PendingWak, Chat: f.chat, Kind: JobChatCheck}, true)
+	}))
+	if f.runtime().PendingWak != "" || f.job().DueAt.Sub(f.clock.Now()) != 24*time.Minute {
+		t.Fatal(f.runtime())
+	}
+}
+
+func TestPublishAttentionHonorsCooldown(t *testing.T) {
+	f := setup(t, true)
+	until := f.clock.Now().Add(45 * time.Minute)
+	f.must(f.DB.Write(f.ctx, func(tx *store.Tx) error {
+		_, err := store.Update[store.AttentionRuntime](f.ctx, tx, map[string]any{
+			"cooldown_until": store.Ms(until),
+			"updated_at":     store.Ms(f.clock.Now()),
+		}, "chat=?", f.chat)
+		return err
+	}))
+	f.must(f.publish(f.stage("chat_mention", 20), nil))
+	if !f.runtime().NextDueAt.Equal(until) || !f.job().DueAt.Equal(until) {
+		t.Fatal(f.runtime(), f.job())
+	}
+}
+
+func TestHotAttentionDefaultsAndAllowList(t *testing.T) {
+	f := setup(t, true)
+	c := f.Config
+	c.Autonomy.CheckDefaultInterval.Duration = 28 * time.Minute
+	f.must(f.ApplyHotConfig(f.ctx, c))
+	if f.job().DueAt.Sub(f.clock.Now()) != 28*time.Minute {
+		t.Fatal(f.job())
+	}
+	f.must(f.publish(f.stage("chat_mention", 22), nil))
+	c.Autonomy.CheckDefaultInterval.Duration = 32 * time.Minute
+	f.must(f.ApplyHotConfig(f.ctx, c))
+	if f.job().DueAt.Sub(f.clock.Now()) != 22*time.Minute {
+		t.Fatal("explicit interval lost")
+	}
+	c.Autonomy.AttentionAllowChats = []string{string(core.GroupChat(99999))}
+	f.must(f.ApplyHotConfig(f.ctx, c))
+	n, err := store.Count[store.Job](f.ctx, f.DB, "kind=? AND state='pending'", JobChatCheck)
+	f.must(err)
+	if f.Allows(f.chat) || n != 0 {
+		t.Fatal(n)
+	}
+	c.Autonomy.AttentionAllowChats = nil
+	f.must(f.ApplyHotConfig(f.ctx, c))
+	if !f.Allows(f.chat) || f.job().DueAt.Sub(f.clock.Now()) != 22*time.Minute {
+		t.Fatal(f.runtime())
 	}
 }

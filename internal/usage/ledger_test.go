@@ -251,7 +251,7 @@ func TestCappedReservation(t *testing.T) {
 func TestPriorityGuards(t *testing.T) {
 	ctx := context.Background()
 	l, db, c := setup(t, map[Scope]int64{ScopeTotal: 1_000_000, ScopeReflection: 100_000})
-	l.cfg.PriorityGuardEnabled = true
+	l.SetPriorityGuardEnabled(true)
 	// 预留 730000，恰好剩 200000 + 70000。已登记的实耗不能重复扣减。
 	tr, err := l.Begin(ctx, "check", ScopeCheck, 361_000, false)
 	if err != nil {
@@ -271,6 +271,11 @@ func TestPriorityGuards(t *testing.T) {
 	if _, err := l.Begin(ctx, "blocked", ScopeCheck, 1000, false); !errors.Is(err, ErrPriorityReserved) {
 		t.Fatalf("check: %v", err)
 	}
+	l.SetPriorityGuardEnabled(false)
+	if err := check(); err != nil {
+		t.Fatal("disable priority guard", err)
+	}
+	l.SetPriorityGuardEnabled(true)
 	if _, err := l.BeginMaintainerFor(ctx, "claude", "direct", 1000, false); err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +299,7 @@ func TestPriorityEmergencyAndHardLimit(t *testing.T) {
 	if _, err := l.Begin(ctx, "old", ScopeCheck, 41_000, false); err != nil {
 		t.Fatal(err)
 	}
-	l.cfg.PriorityGuardEnabled = true
+	l.SetPriorityGuardEnabled(true)
 	if _, err := l.Begin(ctx, "ordinary", ScopePrivate, 1000, false); !errors.Is(err, ErrPriorityReserved) {
 		t.Fatal(err)
 	}

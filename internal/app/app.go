@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -250,10 +251,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Builder.SetMemory(a.Memory)
 	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
 	a.Gateway = gateway.New(db, nil, log)
-	chatKinds := wake.ChatKinds()
-	if a.Autonomy.Enabled() || a.Autonomy.PlansEnabled() || cfg.Autonomy.Enabled {
-		chatKinds = append(chatKinds, wake.KindCheck.Name, wake.KindPlan.Name, wake.KindBrief.Name)
-	}
+	chatKinds := append(wake.ChatKinds(), wake.KindCheck.Name, wake.KindPlan.Name, wake.KindBrief.Name)
 	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: chatKinds, Web: searcher(cfg, db, a.Alerter),
 		WebFetch: fetcher(cfg, db, httpsProxy, noProxy), Media: a.Media, Memory: a.Memory})...)
 	var gwURL string
@@ -352,24 +350,14 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 	a.Builder.SetDigester(a.Digest)
 	a.Autonomy.Ledger = a.Ledger
-	if a.Autonomy.PlansEnabled() {
-		a.Memory.PublishPlanTx = a.Autonomy.PublishPlanTx
-		a.Gateway.Register(tools.Plans{Service: a.Autonomy})
-	}
-	if a.Autonomy.Enabled() {
-		a.Memory.PublishAttentionTx = a.Autonomy.PublishAttentionTx
-		a.Gateway.Register(tools.Autonomy{Service: a.Autonomy})
-		a.Builder.AttentionEnabled = a.Autonomy.Allows
-	}
+	a.Memory.PublishPlanTx = a.Autonomy.PublishPlanTx
+	a.Memory.PublishAttentionTx = a.Autonomy.PublishAttentionTx
+	a.Gateway.Register(tools.Plans{Service: a.Autonomy}, tools.Autonomy{Service: a.Autonomy})
+	a.Builder.AttentionEnabled = a.Autonomy.Allows
 	var onClose func(context.Context, *store.Tx, string) error
 	internalTasks := review.New(review.Deps{DB: db, Config: cfg, Scheduler: a.Sched, Memory: a.Memory, Digest: a.Digest,
 		Brain: a.Engine, Gateway: a.Gateway, Ledger: a.Ledger, Runtime: a.Runtime, AttentionList: a.Autonomy.ListAttention})
-	if cfg.Reflect.Enabled || cfg.Autonomy.Enabled && cfg.Autonomy.FreeTimeEnabled {
-		a.Gateway.Register(tools.Reflection{Service: internalTasks})
-	}
-	if !cfg.Autonomy.Enabled || !cfg.Autonomy.FreeTimeEnabled {
-		a.Gateway.DisableKind(core.JobFreeTime)
-	}
+	a.Gateway.Register(tools.Reflection{Service: internalTasks})
 	if cfg.Reflect.Enabled {
 		a.Reflect = internalTasks
 		a.Sender.OnReplySentTx = a.Reflect.ScheduleTransientSummaryTx
@@ -379,6 +367,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		a.registerReflectJobs()
 	}
 	a.Wake = wake.New(wake.Deps{DB: db, Active: a.Autonomy, OnReturnToSchedule: a.Autonomy.Return, OnSessionClosed: onClose, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Memory: a.Memory, Media: a.Media, Identity: id, Config: wcfg, Log: log})
+	a.Gateway.KindEnabled = a.Wake.AllowsTools
 	a.Autonomy.Wake = a.Wake
 	a.Autonomy.Register()
 	internalTasks.Gate = a.Wake.ReflectionGate
@@ -389,7 +378,19 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	}
 	a.Digest.AllowProd = a.Runtime.AllowProd
 	a.Digest.State = a.Wake.BrainStates()
-	a.Runtime.SetHooks(func(_, to wake.RuntimeSnapshot) {
+	a.Runtime.SetHooks(func(from, to wake.RuntimeSnapshot) {
+		ctx := context.Background()
+		prev, next := from.Config(), to.Config()
+		a.Ledger.SetPriorityGuardEnabled(next.Autonomy.Enabled)
+		if err := a.Autonomy.ApplyHotConfig(ctx, next); err != nil {
+			log.Error("热更新自主任务失败", "err", err)
+		}
+		if prev.Autonomy.Enabled != next.Autonomy.Enabled || prev.Autonomy.FreeTimeEnabled != next.Autonomy.FreeTimeEnabled ||
+			!slices.Equal(prev.Schedule.FreeTimeSlots, next.Schedule.FreeTimeSlots) {
+			if err := internalTasks.SyncFreeTime(ctx); err != nil {
+				log.Error("热更新自由时间失败", "err", err)
+			}
+		}
 		if a.Runtime.AllowProd(to.Provider) {
 			a.Alerter.Resolve(context.Background(), "brain_prod_disabled")
 		}
@@ -399,7 +400,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		}
 	}, a.Digest.ClearDisabled)
 	rtcfg := router.DefaultConfig()
-	rtcfg.QuietUntil = func(at time.Time) time.Time { return wake.QuietUntil(cfg.Schedule, at) }
+	rtcfg.QuietUntil = func(at time.Time) time.Time { return wake.QuietUntil(a.Runtime.Config().Schedule, at) }
 	rtcfg.IgnoredSenders = cfg.Router.IgnoredSenders
 	if cfg.Router.GroupLimit10m > 0 {
 		rtcfg.GroupLimit10m = cfg.Router.GroupLimit10m

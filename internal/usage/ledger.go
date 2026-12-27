@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
@@ -72,6 +73,7 @@ func (e *ErrInsufficient) Error() string {
 
 // Ledger 是账本。预留、追加和计入都在单写连接的事务中完成（00 §6.5）。
 type Ledger struct {
+	priorityGuard atomic.Bool
 	db    *store.DB
 	cfg   Config
 	clock core.Clock
@@ -86,7 +88,13 @@ func New(db *store.DB, cfg Config, clock core.Clock, log *slog.Logger) *Ledger {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Ledger{db: db, cfg: cfg, clock: clock, log: log.With("module", "usage")}
+	l := &Ledger{db: db, cfg: cfg, clock: clock, log: log.With("module", "usage")}
+	l.SetPriorityGuardEnabled(cfg.PriorityGuardEnabled)
+	return l
+}
+
+func (l *Ledger) SetPriorityGuardEnabled(enabled bool) {
+	l.priorityGuard.Store(enabled)
 }
 
 func (l *Ledger) windowKey(t time.Time) string { return t.In(time.Local).Format("2006-01-02") }
@@ -122,7 +130,7 @@ func (l *Ledger) overrun(bound int64, newSession bool) int64 {
 
 // available 计算一个范围的可用额度：上限 − 已用 − 未结算预留（00 §6.5）。
 func (l *Ledger) available(ctx context.Context, tx *store.Tx, window string, scope Scope) (int64, error) {
-	if scope == ScopeReflection && l.cfg.PriorityGuardEnabled {
+	if scope == ScopeReflection && l.priorityGuard.Load() {
 		if limit, ok := l.cfg.Limits[scope]; ok {
 			charges, err := tx.WindowCharges(ctx, window)
 			return limit - charges[string(scope)] - charges[string(ScopeManualReflection)], err
@@ -227,7 +235,7 @@ func (l *Ledger) guarded(ctx context.Context, tx *store.Tx, window string, scope
 }
 
 func (l *Ledger) ensure(ctx context.Context, tx *store.Tx, window string, scope Scope, need int64) error {
-	if l.cfg.PriorityGuardEnabled {
+	if l.priorityGuard.Load() {
 		return l.guarded(ctx, tx, window, scope, need, false)
 	}
 	for _, s := range []Scope{scope, ScopeTotal} {
@@ -333,7 +341,7 @@ func (l *Ledger) beginTx(ctx context.Context, tx *store.Tx, provider, att string
 	bound := l.boundWith(firstInput, c)
 	total := bound + bound + l.overrun(bound, newSession)
 	var err error
-	if maintainer && l.cfg.PriorityGuardEnabled {
+	if maintainer && l.priorityGuard.Load() {
 		err = l.guarded(ctx, tx, window, scope, total, true)
 	} else {
 		err = l.ensure(ctx, tx, window, scope, total)

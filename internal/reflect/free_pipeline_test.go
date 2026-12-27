@@ -9,6 +9,7 @@ import (
 
 	"github.com/kissnab/claude_bridge/internal/autonomy"
 	"github.com/kissnab/claude_bridge/internal/brain"
+	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/memory"
 	"github.com/kissnab/claude_bridge/internal/store"
@@ -18,10 +19,9 @@ import (
 )
 
 func TestFreeTimePrivateMemoryPlan(t *testing.T) {
-	ctx, p := t.Context(), newPipeline(t)
-	p.Config.Autonomy.Enabled = true
-	p.Config.Autonomy.PlansEnabled = true
-	p.Config.Autonomy.FreeTimeEnabled = true
+	ctx, p := t.Context(), newPipeline(t, func(cfg *config.Config) {
+		cfg.Autonomy.Enabled, cfg.Autonomy.PlansEnabled, cfg.Autonomy.FreeTimeEnabled = true, true, true
+	})
 	a := &autonomy.Service{DB: p.DB, Clock: p, Config: p.Config, Sched: p.Scheduler}
 	p.g.Register(tools.Plans{Service: a})
 	p.Memory.PublishPlanTx = a.PublishPlanTx

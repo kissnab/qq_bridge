@@ -181,6 +181,9 @@ func TestFreeInputExposure(t *testing.T) {
 		return []store.AttentionState{{Chat: chat, VerID: "missing", Note: "注意力备注"}}, nil
 	}
 	s.Brain = freeBrain(func(c context.Context, spec brain.RunSpec) brain.Result {
+		if !strings.Contains(string(spec.SystemPrompt), "attention_set") || !slices.Contains(spec.Tools, "attention_set") {
+			t.Fatal("自由时间缺少注意力引导或工具")
+		}
 		for _, text := range []string{"近期摘要", "活跃便签", "注意力备注"} {
 			if !strings.Contains(string(spec.Prompt), text) {
 				t.Fatal(text)
@@ -193,4 +196,36 @@ func TestFreeInputExposure(t *testing.T) {
 	for _, kind := range []string{"episode", "note", "attention"} {
 		get[store.SessionExposure](t, s, "att_id=? AND ses_id=? AND source_type=?", f.open.Att, "att:"+f.open.Att, kind)
 	}
+}
+
+func TestSyncFreeTimeUsesFutureSlots(t *testing.T) {
+	s, f := setup(t)
+	ctx := t.Context()
+	s.Config.Autonomy.Enabled, s.Config.Autonomy.FreeTimeEnabled = true, true
+	s.Config.Schedule.FreeTimeSlots = []string{"04:00", "08:30", "07:00"}
+	checkNext := func(want time.Time) {
+		t.Helper()
+		check(t, s.SyncFreeTime(ctx))
+		jobs, err := store.List[store.Job](ctx, s.DB, "", 0, "dedupe_key=? AND state='pending'", freeKey)
+		check(t, err)
+		if want.IsZero() {
+			if len(jobs) != 0 {
+				t.Fatal(jobs)
+			}
+			return
+		}
+		if len(jobs) != 1 || !jobs[0].DueAt.Equal(want) || !freeCursor(jobs[0]).Equal(want) {
+			t.Fatal(want, jobs)
+		}
+	}
+	checkNext(f.now.Add(2 * time.Hour))
+	f.now = f.now.Add(4 * time.Hour)
+	s.Config.Schedule.FreeTimeSlots = []string{"08:00"}
+	checkNext(f.now.Add(23 * time.Hour))
+	s.Config.Autonomy.FreeTimeEnabled = false
+	checkNext(time.Time{})
+	s.Config.Autonomy.FreeTimeEnabled = true
+	checkNext(f.now.Add(23 * time.Hour))
+	s.Config.Schedule.FreeTimeSlots = nil
+	checkNext(time.Time{})
 }

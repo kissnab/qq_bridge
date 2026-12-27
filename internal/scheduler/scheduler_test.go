@@ -155,3 +155,80 @@ func TestFailExpireNoHandler(t *testing.T) {
 		t.Fatalf("%s %s %s", get(b), get(e), get(u))
 	}
 }
+
+func TestPeriodicReadsCurrentConfigAtFinish(t *testing.T) {
+	s, db, c, ctx := setup(t)
+	every := time.Duration(0)
+	const key = "periodic:dynamic"
+	h := Handler{Kind: "dynamic", Timeout: time.Minute, Periodic: func() (time.Duration, string) {
+		return every, ""
+	}, Run: func(context.Context, store.Job) error {
+		every /= 2
+		return nil
+	}}
+	s.Register(h)
+	if err := s.Recover(ctx); err != nil || len(pending(t, db, key)) != 0 {
+		t.Fatal("disabled on recovery", err)
+	}
+	every = 10 * time.Minute
+	if err := s.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RunInline(ctx, key, h); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := pending(t, db, key); len(jobs) != 1 || !jobs[0].DueAt.Equal(c.Now().Add(5*time.Minute)) {
+		t.Fatal(jobs)
+	}
+	c.add(5 * time.Minute)
+	h.Run = func(context.Context, store.Job) error {
+		every = 0
+		return nil
+	}
+	if err := s.RunInline(ctx, key, h); err != nil || len(pending(t, db, key)) != 0 {
+		t.Fatal("disabled during execution", err)
+	}
+}
+
+func TestHotChangeWhileDeferring(t *testing.T) {
+	s, db, c, ctx := setup(t)
+	const key = "periodic:free_time"
+	spec := JobSpec{Kind: "free_time", DedupeKey: key, OnExists: Replace, DueAt: c.Now()}
+	if _, err := s.ScheduleNow(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	j := pending(t, db, key)[0]
+	if !s.claim(ctx, j, time.Minute) {
+		t.Fatal("claim")
+	}
+	spec.DueAt = c.Now().Add(2 * time.Hour)
+	if _, err := s.ScheduleNow(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	deferOld := func() {
+		t.Helper()
+		if err := db.Write(ctx, func(tx *store.Tx) error {
+			return s.backToPending(ctx, tx, j, c.Now().Add(time.Minute), false)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deferOld()
+	if got := pending(t, db, key); len(got) != 1 || !got[0].DueAt.Equal(spec.DueAt) {
+		t.Fatal(got)
+	}
+	c.add(2 * time.Hour)
+	j = pending(t, db, key)[0]
+	if !s.claim(ctx, j, time.Minute) {
+		t.Fatal("claim again")
+	}
+	if err := db.Write(ctx, func(tx *store.Tx) error {
+		return s.CancelPeriodic(ctx, tx, spec.Kind)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deferOld()
+	if got := pending(t, db, key); len(got) != 0 {
+		t.Fatal(got)
+	}
+}

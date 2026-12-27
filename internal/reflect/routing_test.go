@@ -25,6 +25,8 @@ func auxiliaryFixture(t *testing.T, limit int64) (*Service, *fake, *wake.Orchest
 	t.Helper()
 	s, f := setup(t)
 	cfg := s.Config
+	cfg.Autonomy.Enabled, cfg.Autonomy.FreeTimeEnabled = true, true
+	cfg.Schedule.Enabled = false
 	allow := true
 	cfg.Brain.Antigravity.AllowProd = &allow
 	cfg.Brain.API = map[string]config.APIBrainConfig{
@@ -84,8 +86,6 @@ func TestReflectionRoutesByBudget(t *testing.T) {
 func TestFreeTimeBoundWindowScopeAndNoQQ(t *testing.T) {
 	ctx := t.Context()
 	s, f, o := auxiliaryFixture(t, 500000)
-	s.Config.Autonomy.Enabled, s.Config.Autonomy.FreeTimeEnabled = true, true
-	s.Config.Schedule.Enabled = false
 	s.FreeSlot = o.FreeTimeSlot
 	calls := 0
 	s.Brain = freeBrain(func(c context.Context, spec brain.RunSpec) brain.Result {

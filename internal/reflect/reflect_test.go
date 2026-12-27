@@ -532,3 +532,25 @@ func TestReflectionDefersOnBrainDownWithoutBurningRetries(t *testing.T) {
 		t.Fatalf("force retry payload lost: %+v", p)
 	}
 }
+
+func TestAttentionGuideOnlyInMainPhase(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		s, f := setup(t)
+		s.Config.Autonomy.Enabled, s.Config.Autonomy.AttentionEnabled = true, enabled
+		calls := 0
+		f.run = func(spec brain.RunSpec) bool {
+			calls++
+			want := enabled && f.open.Kind == "reflection_main"
+			if strings.Contains(string(spec.SystemPrompt), "attention_set") != want ||
+				slices.Contains(spec.Tools, "attention_set") != want {
+				t.Fatal(enabled, f.open.Kind, spec.Tools)
+			}
+			return true
+		}
+		check(t, s.Daily(t.Context(), store.Job{}))
+		check(t, s.Run(t.Context(), "2026-12-09"))
+		if calls != 2 {
+			t.Fatal(calls)
+		}
+	}
+}

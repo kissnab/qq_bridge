@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/scheduler"
 	"github.com/kissnab/claude_bridge/internal/store"
@@ -14,8 +15,8 @@ import (
 
 const freeKey = "periodic:free_time"
 
-func (s *Service) freeEnabled() bool {
-	return s.Config.Autonomy.Enabled && s.Config.Autonomy.FreeTimeEnabled && len(s.Config.Schedule.FreeTimeSlots) > 0
+func freeEnabled(c config.Config) bool {
+	return c.Autonomy.Enabled && c.Autonomy.FreeTimeEnabled && len(c.Schedule.FreeTimeSlots) > 0
 }
 
 // payload 保存原始时段，静默、槽位延期及重启改变 due_at 时仍能合并积压。
@@ -24,9 +25,9 @@ func freeJob(at time.Time) scheduler.JobSpec {
 		DueAt: at, Payload: store.Ms(at), CreatedBy: "14"}
 }
 
-func (s *Service) slots(day time.Time) []time.Time {
+func freeSlots(day time.Time, c config.Config) []time.Time {
 	var slots []time.Time
-	for _, hhmm := range s.Config.Schedule.FreeTimeSlots {
+	for _, hhmm := range c.Schedule.FreeTimeSlots {
 		at, err := time.ParseInLocation("2006-01-02 15:04", day.In(zone).Format(time.DateOnly)+" "+hhmm, zone)
 		if err == nil {
 			slots = append(slots, at)
@@ -45,47 +46,54 @@ func freeCursor(j store.Job) time.Time {
 }
 
 func (s *Service) RecoverFreeTime(ctx context.Context) error {
+	return s.syncFreeTime(ctx, true)
+}
+
+// SyncFreeTime 热更新只安排未来的槽位，不补跑旧配置的积压。
+func (s *Service) SyncFreeTime(ctx context.Context) error {
+	return s.syncFreeTime(ctx, false)
+}
+
+func (s *Service) syncFreeTime(ctx context.Context, recoverMissed bool) error {
 	ctx = core.WithoutQQ(ctx)
-	if !s.freeEnabled() {
-		return nil
-	}
 	return s.DB.Write(ctx, func(tx *store.Tx) error {
+		c := s.cfg()
 		now := s.Clock.Now().In(zone)
-		slots := s.slots(now)
-		if len(slots) == 0 {
-			return nil
+		slots := freeSlots(now, c)
+		if !freeEnabled(c) || len(slots) == 0 {
+			return s.Scheduler.CancelPeriodic(ctx, tx, core.JobFreeTime)
 		}
-		first := slots[0]
-		j, ok, err := store.Get[store.Job](ctx, tx, "dedupe_key=? AND state='pending'", freeKey)
-		if err != nil {
-			return err
+		next := slots[0].AddDate(0, 0, 1)
+		for _, at := range slots {
+			if at.After(now) {
+				next = at
+				break
+			}
 		}
-		if ok {
-			cursor := freeCursor(j)
-			if !cursor.After(now) {
+		if recoverMissed {
+			j, ok, err := store.Get[store.Job](ctx, tx, "dedupe_key=? AND state='pending'", freeKey)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				next = slots[0]
+			} else if !freeCursor(j).After(now) {
 				return nil
 			}
-			// 配置变更后以新时段为准，不回放已经执行过的检查。
-			first = s.slots(now.AddDate(0, 0, 1))[0]
-			for _, at := range slots {
-				if at.After(now) {
-					first = at
-					break
-				}
-			}
 		}
-		_, err = s.Scheduler.Schedule(ctx, tx, freeJob(first))
+		_, err := s.Scheduler.Schedule(ctx, tx, freeJob(next))
 		return err
 	})
 }
 
 func (s *Service) FreeTime(ctx context.Context, j store.Job) error {
 	ctx = core.WithoutQQ(ctx)
-	if !s.freeEnabled() {
+	c := s.cfg()
+	if !freeEnabled(c) {
 		return nil
 	}
 	now := s.Clock.Now().In(zone)
-	if end := wake.QuietUntil(s.Config.Schedule, now); !end.IsZero() {
+	if end := wake.QuietUntil(c.Schedule, now); !end.IsZero() {
 		return &scheduler.DeferError{Until: end}
 	}
 	if s.FreeSlot != nil {
@@ -108,7 +116,7 @@ func (s *Service) FreeTime(ctx context.Context, j store.Job) error {
 	// 每个时段独立折算已过的天数，停机数年也只需遍历一天的时段。
 	count := 0
 	var next time.Time
-	for _, at := range s.slots(now) {
+	for _, at := range freeSlots(now, c) {
 		if !at.After(now) {
 			at = at.AddDate(0, 0, 1)
 		}
@@ -123,7 +131,13 @@ func (s *Service) FreeTime(ctx context.Context, j store.Job) error {
 	if next.IsZero() {
 		return nil
 	}
+	var scheduled bool
 	if err := s.DB.Write(ctx, func(tx *store.Tx) error {
+		current := s.cfg()
+		if !freeEnabled(current) || !slices.Equal(current.Schedule.FreeTimeSlots, c.Schedule.FreeTimeSlots) {
+			return nil
+		}
+		scheduled = true
 		if count > 1 {
 			if err := tx.InsertDecision(ctx, store.Decision{At: now, Module: "14", SubjectType: "job",
 				SubjectID: j.ID, Outcome: "coalesced", Reason: "FREE_TIME_MISSED",
@@ -135,6 +149,9 @@ func (s *Service) FreeTime(ctx context.Context, j store.Job) error {
 		return err
 	}); err != nil {
 		return err
+	}
+	if !scheduled {
+		return nil
 	}
 	return s.runFree(ctx)
 }

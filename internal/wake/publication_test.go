@@ -298,3 +298,44 @@ func TestWakeRetainsDriverUntilSettlement(t *testing.T) {
 		t.Fatal("attempt did not start")
 	}
 }
+
+func TestHotAutonomyAdmission(t *testing.T) {
+	f := setup(t)
+	rt, pair := hotRuntime(t, f)
+	check := func(enabled bool) {
+		t.Helper()
+		for _, kind := range []string{KindPlan.Name, KindCheck.Name, KindFreeTime.Name} {
+			if f.o.enabled(kind, f.chat) != enabled {
+				t.Fatal(kind, enabled)
+			}
+		}
+	}
+	check(false)
+	const active = `[autonomy]
+enabled=true
+attention_enabled=true
+plans_enabled=true
+free_time_enabled=true
+active_send_enabled=true
+[schedule]
+enabled=true
+quiet_hours="21:30-06:30"
+quiet_allow_mentions=true
+`
+	saveHot(t, pair, "on", hotConfig+extraAPI+active, "first")
+	if res := rt.Apply(f.ctx, "on", false); !res.Applied || res.RestartNeeded {
+		t.Fatal(res)
+	}
+	check(true)
+	c := rt.Config()
+	if !c.Autonomy.ActiveSendEnabled || !c.Schedule.QuietAllowMentions || c.Schedule.QuietHours != "21:30-06:30" {
+		t.Fatal(c.Autonomy, c.Schedule)
+	}
+	saveHot(t, pair, "off", hotConfig+extraAPI+"[autonomy]\nenabled=false\napproval_enabled=true\n", "first")
+	res := rt.Apply(f.ctx, "off", false)
+	if !res.Applied || !res.RestartNeeded || len(res.ColdFields) != 1 || res.ColdFields[0] != "autonomy.approval_enabled" ||
+		rt.Config().Autonomy.ApprovalEnabled || rt.Config().Schedule.Enabled {
+		t.Fatal(res)
+	}
+	check(false)
+}

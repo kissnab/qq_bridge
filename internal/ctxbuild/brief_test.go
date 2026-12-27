@@ -148,3 +148,9 @@ func TestShareCardURL(t *testing.T) {
 		t.Fatal("missing web page guidance")
 	}
 }
+
+func TestPlanGuide(t *testing.T) {
+	if strings.Count(CtxGuideV3, "plan_create") != 1 || !strings.Contains(CtxGuideV3, "避免滥用或重复创建") {
+		t.Fatal("missing or repeated plan guidance")
+	}
+}

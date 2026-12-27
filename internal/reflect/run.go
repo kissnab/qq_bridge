@@ -372,6 +372,8 @@ func estimate(sys, prompt []byte) int64 {
 	return int64((len(sys)+len(prompt)+1)/2 + 500)
 }
 
+const attentionGuide = "\n可结合各群近期活跃度，按需用 attention_set 调整查看频率，无需每次都改。"
+
 func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, k wake.Kind, rt wake.RuntimeSnapshot, sys, prompt []byte, next int64, force bool) error {
 	if s.Runtime != nil && s.Runtime.Snapshot().Gen != rt.Gen {
 		return errBrainDown
@@ -397,11 +399,13 @@ func (s *Service) phase(ctx context.Context, r store.ReflectionRun, x Snapshot, 
 		}
 	}
 	att := core.NewID("att")
-	if k.Name == "reflection_main" && s.Config.Autonomy.Enabled && s.Config.Autonomy.AttentionEnabled {
+	a := s.cfg().Autonomy
+	if k.Name == "reflection_main" && a.Enabled && a.AttentionEnabled {
+		sys = append(sys, attentionGuide...)
 		k.Tools = append(append([]string{}, k.Tools...), "attention_set", "attention_list")
 	}
 	if !self {
-		if s.Config.Autonomy.Enabled && s.Config.Autonomy.PlansEnabled {
+		if a.Enabled && a.PlansEnabled {
 			k.Tools = append(append([]string{}, k.Tools...), "plan_create", "plan_update", "plan_cancel", "plan_list")
 		}
 		if err := s.DB.Write(ctx, func(tx *store.Tx) error {
@@ -542,7 +546,7 @@ func (s *Service) publish(ctx context.Context, r store.ReflectionRun, x Snapshot
 		if err := recordReflectOutcome(ctx, tx, r, x, now); err != nil {
 			return err
 		}
-		if r.TriggerKind == "daily" && s.Config.Autonomy.Enabled && s.Config.Reflect.DailyBriefToMaintainer {
+		if r.TriggerKind == "daily" && s.cfg().Autonomy.Enabled && s.Config.Reflect.DailyBriefToMaintainer {
 			if _, err := s.Scheduler.Schedule(ctx, tx, scheduler.JobSpec{
 				Kind: core.JobDailyBrief, DedupeKey: "daily_brief:" + r.BusinessDay, OnExists: scheduler.Keep,
 				Payload: r.BusinessDay, DueAt: now, CreatedBy: "08",
@@ -708,7 +712,7 @@ func (s *Service) reserve(ctx context.Context, r store.ReflectionRun, rt *wake.R
 				return errBrake
 			}
 		}
-		if r.TriggerKind == "manual" && s.Config.Autonomy.Enabled {
+		if r.TriggerKind == "manual" && s.cfg().Autonomy.Enabled {
 			scope = usage.ScopeManualReflection
 		}
 		if gateErr != nil {

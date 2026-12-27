@@ -259,6 +259,10 @@ func (r *RuntimeStore) change(ctx context.Context, target string, overrides Mode
 		result.SavedID = saved
 		result.ColdFields = config.ColdFields(r.cfg, cfg, r.bootSecrets, sec)
 		hot := r.cfg
+		hot.Autonomy = cfg.Autonomy
+		hot.Autonomy.ApprovalEnabled = r.cfg.Autonomy.ApprovalEnabled
+		hot.Autonomy.ApprovalExpireDays = r.cfg.Autonomy.ApprovalExpireDays
+		hot.Schedule = cfg.Schedule
 		hot.Brain = cfg.Brain
 		hot.Brain.Slots = r.cfg.Brain.Slots
 		if err := hot.Validate(); err != nil {

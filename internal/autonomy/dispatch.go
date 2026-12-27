@@ -74,7 +74,15 @@ func (s *Service) reconcilePlans(ctx context.Context, tx *store.Tx, chat core.Ch
 		if err != nil {
 			return err
 		}
-		if !ok || !s.planAllowed(p.TargetChat) {
+		if !ok {
+			continue
+		}
+		if !s.planAllowed(p.TargetChat) {
+			if p.JobKey != "" {
+				if err := s.Sched.CancelByKey(ctx, tx, p.JobKey); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		busy, err := bound(ctx, tx, p)
@@ -109,7 +117,7 @@ func (s *Service) reconcilePlans(ctx context.Context, tx *store.Tx, chat core.Ch
 func (s *Service) postpone(ctx context.Context, tx *store.Tx, p store.Plan) error {
 	now := s.Clock.Now()
 	due := now.Add(time.Minute)
-	if end := wake.QuietUntil(s.Config.Schedule, now); !end.IsZero() {
+	if end := wake.QuietUntil(s.cfg().Schedule, now); !end.IsZero() {
 		due = end.Add(rand.N(10*time.Minute))
 		if !due.Before(p.ExpiresAt) {
 			return s.terminal(ctx, tx, p, "expired", "PLAN_EXPIRED")
@@ -120,7 +128,7 @@ func (s *Service) postpone(ctx context.Context, tx *store.Tx, p store.Plan) erro
 
 func (s *Service) noReply(ctx context.Context, tx *store.Tx, chat core.ChatKey) (bool, error) {
 	typ, qq, _ := core.ParseChat(chat)
-	n := s.Config.Autonomy.PlanNoReplyLimit
+	n := s.cfg().Autonomy.PlanNoReplyLimit
 	if typ != core.ChatPrivate || n <= 0 {
 		return false, nil
 	}
@@ -129,7 +137,7 @@ func (s *Service) noReply(ctx context.Context, tx *store.Tx, chat core.ChatKey) 
 	if err != nil || len(rows) < n {
 		return false, err
 	}
-	for _, id := range s.Config.Router.IgnoredSenders {
+	for _, id := range s.cfg().Router.IgnoredSenders {
 		if id == qq {
 			return true, nil
 		}
@@ -140,7 +148,7 @@ func (s *Service) noReply(ctx context.Context, tx *store.Tx, chat core.ChatKey) 
 }
 
 func (s *Service) planReason(ctx context.Context, tx *store.Tx, chat core.ChatKey) (core.ReasonCode, error) {
-	a := s.Config.Autonomy
+	a := s.cfg().Autonomy
 	if !a.ActiveSendEnabled || !allowed(chat, a.ActiveSendAllowChats) {
 		return "ACTIVE_SEND_DISABLED", nil
 	}
@@ -177,7 +185,7 @@ func (s *Service) PlanDue(ctx context.Context, j store.Job) error {
 		if busy, err := bound(ctx, tx, p); err != nil || busy {
 			return err
 		}
-		if !wake.QuietUntil(s.Config.Schedule, now).IsZero() || s.HasPendingDebounce != nil && s.HasPendingDebounce(j.Chat) {
+		if !wake.QuietUntil(s.cfg().Schedule, now).IsZero() || s.HasPendingDebounce != nil && s.HasPendingDebounce(j.Chat) {
 			return s.postpone(ctx, tx, p)
 		}
 		_, merging, err := store.Get[store.Wake](ctx, tx, "chat=? AND kind='chat_plan' AND state IN ('queued','deferred')", j.Chat)
@@ -242,7 +250,7 @@ func (s *Service) PlanDue(ctx context.Context, j store.Job) error {
 }
 
 func (s *Service) filterNote(ctx context.Context, tx *store.Tx, p *store.Plan) error {
-	if p.Note != "" && !s.Config.IdentityInfo().IsMaintainerChat(p.TargetChat) &&
+	if p.Note != "" && !s.cfg().IdentityInfo().IsMaintainerChat(p.TargetChat) &&
 		!visibility.PlanVisible(ctx, tx, p.PlanID, p.VerID, p.ExposureComplete, p.TargetChat) {
 		p.Note = ""
 		return s.decision(ctx, tx, p.TargetChat, "PLAN_NOTE_WITHHELD")
@@ -284,10 +292,11 @@ func (s *Service) detachQueued(ctx context.Context, tx *store.Tx, p store.Plan, 
 
 func (s *Service) planGate(ctx context.Context, tx *store.Tx, w store.Wake) (string, error) {
 	c, ok, err := tx.GetChat(ctx, w.Chat)
-	if !s.Config.Autonomy.ActiveSendEnabled || !allowed(w.Chat, s.Config.Autonomy.ActiveSendAllowChats) {
+	a := s.cfg().Autonomy
+	if !a.ActiveSendEnabled || !allowed(w.Chat, a.ActiveSendAllowChats) {
 		return "ACTIVE_SEND_DISABLED", nil
 	}
-	if !wake.QuietUntil(s.Config.Schedule, s.Clock.Now()).IsZero() {
+	if !wake.QuietUntil(s.cfg().Schedule, s.Clock.Now()).IsZero() {
 		return "WAKE_QUIET_HOURS", nil
 	}
 	if err != nil || !ok || c.Status != store.ChatActive || !s.planAllowed(w.Chat) {

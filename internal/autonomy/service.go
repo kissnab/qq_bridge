@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/config"
@@ -20,6 +21,7 @@ import (
 var ErrDenied = errors.New("ATTENTION_NOT_ALLOWED")
 
 type Service struct {
+	hot atomic.Pointer[config.Config]
 	HasPendingDebounce func(core.ChatKey) bool
 	DB     *store.DB
 	Config config.Config
@@ -29,8 +31,26 @@ type Service struct {
 	Wake   *wake.Orchestrator
 }
 
+// 已发布的配置（包括切片和映射）只读，启动配置仍可供未发布的服务使用。
+func (s *Service) cfg() config.Config {
+	if cfg := s.hot.Load(); cfg != nil {
+		return *cfg
+	}
+	return s.Config
+}
+
+func (s *Service) UpdateConfig(cfg config.Config) {
+	// 调用方可以在下一次发布前复用白名单的底层数组。
+	cfg.Autonomy.AttentionAllowChats = slices.Clone(cfg.Autonomy.AttentionAllowChats)
+	cfg.Autonomy.PlanAllowChats = slices.Clone(cfg.Autonomy.PlanAllowChats)
+	cfg.Autonomy.ActiveSendAllowChats = slices.Clone(cfg.Autonomy.ActiveSendAllowChats)
+	cfg.Schedule.FreeTimeSlots = slices.Clone(cfg.Schedule.FreeTimeSlots)
+	s.hot.Store(&cfg)
+}
+
 func (s *Service) Enabled() bool {
-	return s.Config.Autonomy.Enabled && s.Config.Autonomy.AttentionEnabled
+	a := s.cfg().Autonomy
+	return a.Enabled && a.AttentionEnabled
 }
 
 func allowed(chat core.ChatKey, list []string) bool {
@@ -38,7 +58,8 @@ func allowed(chat core.ChatKey, list []string) bool {
 }
 
 func (s *Service) Allows(chat core.ChatKey) bool {
-	return s.Enabled() && allowed(chat, s.Config.Autonomy.AttentionAllowChats)
+	a := s.cfg().Autonomy
+	return a.Enabled && a.AttentionEnabled && allowed(chat, a.AttentionAllowChats)
 }
 
 func (s *Service) eligible(c store.Chat) bool {
@@ -114,7 +135,7 @@ func (s *Service) StageAttention(ctx context.Context, call gateway.Call, chat co
 				return err
 			}
 		}
-		a := s.Config.Autonomy
+		a := s.cfg().Autonomy
 		m := max(int64(a.CheckMinInterval.Duration/time.Minute), min(minutes, int64(a.CheckMaxInterval.Duration/time.Minute)))
 		if m != minutes {
 			if err := s.decision(ctx, tx, chat, "ATTENTION_CLAMPED"); err != nil {
@@ -175,7 +196,14 @@ func (s *Service) PublishAttentionTx(ctx context.Context, tx *store.Tx, be store
 		return memory.ErrWriteFenced
 	}
 	r.SettingVer = v.VerID
-	return s.schedule(ctx, tx, r, now.Add(time.Duration(v.IntervalMin)*time.Minute), "")
+	if r.PendingWak != "" {
+		return store.Put(ctx, tx, &r)
+	}
+	due := now.Add(time.Duration(v.IntervalMin) * time.Minute)
+	if r.CooldownUntil.After(due) {
+		due = r.CooldownUntil
+	}
+	return s.schedule(ctx, tx, r, due, "")
 }
 
 func (s *Service) ListForCall(ctx context.Context, call gateway.Call) ([]store.AttentionState, error) {
@@ -200,11 +228,12 @@ func (s *Service) List(ctx context.Context, kind string) ([]store.AttentionState
 }
 
 func (s *Service) ListAttention(ctx context.Context, qh store.Querier, kind string) ([]store.AttentionState, error) {
-	if !s.Enabled() || !Internal(kind) {
+	a := s.cfg().Autonomy
+	if !a.Enabled || !a.AttentionEnabled || !Internal(kind) {
 		return nil, ErrDenied
 	}
 	q := "EXISTS (SELECT 1 FROM chats c WHERE c.chat = attention_state.chat AND c.chat_epoch = attention_state.chat_epoch AND c.status = 'active' AND c.type = 'group')"
-	if list := s.Config.Autonomy.AttentionAllowChats; len(list) != 0 {
+	if list := a.AttentionAllowChats; len(list) != 0 {
 		return store.List[store.AttentionState](ctx, qh, "chat", 0, q+" AND chat IN ?", list)
 	}
 	return store.List[store.AttentionState](ctx, qh, "chat", 0, q)

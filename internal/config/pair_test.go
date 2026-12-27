@@ -112,3 +112,29 @@ func TestColdFieldsSinceBoot(t *testing.T) {
 		t.Fatal(fields)
 	}
 }
+
+func TestColdFieldsAutonomyAndSchedule(t *testing.T) {
+	boot := Defaults()
+	disk := boot
+	disk.Autonomy = AutonomyConfig{
+		Enabled: true, AttentionEnabled: true, PlansEnabled: true, ActiveSendEnabled: true, FreeTimeEnabled: true,
+		AttentionAllowChats: []string{"qq:g:12345"}, PlanAllowChats: []string{"qq:g:12345"},
+		ActiveSendAllowChats: []string{"qq:g:12345"}, ApprovalExpireDays: boot.Autonomy.ApprovalExpireDays,
+	}
+	disk.Schedule = ScheduleConfig{Enabled: true, QuietHours: "22:00-06:00", QuietAllowMentions: true, FreeTimeSlots: []string{"12:30"}}
+	check := func(want ...string) {
+		t.Helper()
+		if got := ColdFields(boot, disk, Secrets{}, Secrets{}); !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	check()
+	disk.Autonomy.ApprovalEnabled = true
+	check("autonomy.approval_enabled")
+	disk.Autonomy.ApprovalExpireDays++
+	check("autonomy.approval_enabled", "autonomy.approval_expire_days")
+	disk.Autonomy.ApprovalEnabled = false
+	check("autonomy.approval_expire_days")
+	disk.Autonomy.ApprovalExpireDays--
+	check()
+}

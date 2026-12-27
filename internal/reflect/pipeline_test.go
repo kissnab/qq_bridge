@@ -67,12 +67,15 @@ func read[T any](t *testing.T, p *pipeline, cond string, args ...any) T {
 	return v
 }
 
-func newPipeline(t *testing.T) *pipeline {
+func newPipeline(t *testing.T, configure ...func(*config.Config)) *pipeline {
 	ctx, dir := t.Context(), t.TempDir()
 	db, err := store.Open(ctx, filepath.Join(dir, "pipeline.db"))
 	must(t, err)
 	t.Cleanup(func() { db.Close() })
 	cfg := config.Defaults()
+	for _, apply := range configure {
+		apply(&cfg)
+	}
 	cfg.Paths.Data, cfg.Paths.Identity = dir, filepath.Join(dir, "identity.md")
 	cfg.Reflect.MinEpisodeMsgs = 1
 	must(t, os.WriteFile(cfg.Paths.Identity, []byte("身份"), 0600))
@@ -89,7 +92,9 @@ func newPipeline(t *testing.T) *pipeline {
 		a.Open(c, "digest_disabled", "digest_disabled", "normal", map[string]any{"reason": class})
 	}
 	p.Service = review.New(review.Deps{DB: db, Config: cfg, Clock: p, Brain: p, Ledger: l, Digest: d, Gateway: p.g})
-	p.o = wake.New(wake.Deps{DB: db, Clock: p, Ledger: l, OnSessionClosed: p.ScheduleSummary})
+	rt := wake.NewRuntimeStore(db, cfg, nil, l, p, nil)
+	must(t, rt.Init(ctx))
+	p.o = wake.New(wake.Deps{DB: db, Runtime: rt, Clock: p, Ledger: l, OnSessionClosed: p.ScheduleSummary})
 	p.Runtime, p.Gate, p.Slot = p.o.Runtime(), p.o.ReflectionGate, p.o.ReflectionSlot
 	d.State, d.AllowProd = p.o.BrainStates(), p.Runtime.AllowProd
 	p.g.Register(tools.All(tools.Deps{History: p.b, Memory: p.Memory, ChatKinds: wake.ChatKinds()})...)

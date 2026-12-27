@@ -54,6 +54,17 @@ type Handler struct {
 	Every       time.Duration // 周期任务：每隔多久
 	DailyAt     string        // 周期任务：每天本地时间几点，例如 "04:30"
 	AlertOnFail bool
+	// Periodic 在恢复和续排时读取当前周期，返回两个零值表示停排。
+	Periodic func() (every time.Duration, dailyAt string)
+}
+
+func (h *Handler) periodic() *Handler {
+	if h == nil || h.Periodic == nil {
+		return h
+	}
+	current := *h
+	current.Every, current.DailyAt = h.Periodic()
+	return &current
 }
 
 // Scheduler 是调度器。
@@ -186,6 +197,14 @@ func (s *Scheduler) CancelByKey(ctx context.Context, tx *store.Tx, key string) e
 	return err
 }
 
+// CancelPeriodic 停用周期任务。已领取的处理器可收尾，但不能因延期或重试重新入队。
+func (s *Scheduler) CancelPeriodic(ctx context.Context, tx *store.Tx, kind string) error {
+	_, err := store.Update[store.Job](ctx, tx, map[string]any{
+		"state": "cancelled", "ended_at": store.Ms(s.clock.Now()), "followup_spec": "",
+	}, "dedupe_key=? AND state IN ('pending','running')", "periodic:"+kind)
+	return err
+}
+
 // CancelByChat 取消一个会话的某种未结束任务（会话停用时，01 §5.2）。
 func (s *Scheduler) CancelByChat(ctx context.Context, tx *store.Tx, kind string, chat core.ChatKey) error {
 	_, err := store.Update[store.Job](ctx, tx, map[string]any{"state": "cancelled", "ended_at": store.Ms(s.clock.Now()), "followup_spec": ""},
@@ -238,7 +257,8 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		for _, h := range s.handlers {
+		for _, registered := range s.handlers {
+			h := registered.periodic()
 			if h.Every == 0 && h.DailyAt == "" {
 				continue
 			}
@@ -272,6 +292,12 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 
 // backToPending 把执行中的任务改回 pending，并把 followup_spec 合并到它自身（09 §3.2）。retry 时计次。
 func (s *Scheduler) backToPending(ctx context.Context, tx *store.Tx, j store.Job, due time.Time, retry bool) error {
+	// 执行器读到任务后，热发布可能已经取消它或替换了续排时段。
+	current, ok, err := store.Get[store.Job](ctx, tx, "job_id=? AND state='running'", j.ID)
+	if err != nil || !ok {
+		return err
+	}
+	j = current
 	set := map[string]any{"state": "pending", "due_at": store.Ms(due), "lease_until": int64(0), "followup_spec": ""}
 	if retry {
 		set["attempts"] = j.Attempts + 1
@@ -285,7 +311,7 @@ func (s *Scheduler) backToPending(ctx context.Context, tx *store.Tx, j store.Job
 			set["attempts"] = 0
 		}
 	}
-	_, err := store.Update[store.Job](ctx, tx, set, "job_id = ? AND state = ?", j.ID, "running")
+	_, err = store.Update[store.Job](ctx, tx, set, "job_id = ? AND state = ?", j.ID, "running")
 	return err
 }
 
@@ -487,6 +513,7 @@ func (s *Scheduler) finish(ctx context.Context, j store.Job, state string, reaso
 		s.mu.Lock()
 		h := s.handlers[cur.Kind]
 		s.mu.Unlock()
+		h = h.periodic()
 		if h != nil && (h.Every > 0 || h.DailyAt != "") && cur.DedupeKey == "periodic:"+cur.Kind {
 			if _, err := s.Schedule(ctx, tx, JobSpec{Kind: cur.Kind, DedupeKey: cur.DedupeKey, OnExists: Keep, DueAt: s.nextPeriodic(h, now), CreatedBy: "09:periodic"}); err != nil {
 				return err

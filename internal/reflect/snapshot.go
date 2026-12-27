@@ -86,7 +86,8 @@ func (s *Service) prepare(ctx context.Context, r *store.ReflectionRun) (Snapshot
 	err = s.DB.View(ctx, func(q store.Querier) error {
 		var err error
 		snap, err = freeze(ctx, q, *r)
-		if err == nil && s.Config.Autonomy.Enabled && s.Config.Autonomy.PlansEnabled {
+		a := s.cfg().Autonomy
+		if err == nil && a.Enabled && a.PlansEnabled {
 			pubs, e := store.LatestPublishes(ctx, q, "plan", r.CutoffAt)
 			if e != nil {
 				return e
@@ -101,8 +102,8 @@ func (s *Service) prepare(ctx context.Context, r *store.ReflectionRun) (Snapshot
 				}
 			}
 		}
-		if err == nil && s.Config.Autonomy.Enabled && s.Config.Autonomy.AttentionEnabled {
-			snap.Attention, err = freezeAttention(ctx, q, r.CutoffAt, int64(s.Config.Autonomy.CheckDefaultInterval.Duration/time.Minute), s.Config.Autonomy.AttentionAllowChats)
+		if err == nil && a.Enabled && a.AttentionEnabled {
+			snap.Attention, err = freezeAttention(ctx, q, r.CutoffAt, int64(a.CheckDefaultInterval.Duration/time.Minute), a.AttentionAllowChats)
 		}
 		return err
 	})

@@ -354,8 +354,8 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	}
 	readOnlyCheck := false
 	if w.Kind == KindCheck.Name {
-		cfg := snap.Config()
-		if !cfg.Autonomy.ActiveSendEnabled || !allowed(w.Chat, cfg.Autonomy.ActiveSendAllowChats) || !QuietUntil(cfg.Schedule, o.d.Clock.Now()).IsZero() {
+		cfg := o.rt.Config()
+		if !cfg.Autonomy.Enabled || !cfg.Autonomy.AttentionEnabled || !cfg.Autonomy.ActiveSendEnabled || !allowed(w.Chat, cfg.Autonomy.ActiveSendAllowChats) || !QuietUntil(cfg.Schedule, o.d.Clock.Now()).IsZero() {
 			readOnlyCheck = true
 		} else if ro, ok := o.d.Active.(interface {
 			IsCheckReadOnly(context.Context, core.ChatKey) bool
@@ -474,7 +474,8 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		if typ, _, _ := core.ParseChat(w.Chat); typ == core.ChatGroup && o.enabled(KindCheck.Name, w.Chat) {
 			allowed = append(allowed, "attention_set")
 		}
-		if o.enabled(KindPlan.Name, w.Chat) || o.d.Identity.IsMaintainerChat(w.Chat) && snap.Config().Autonomy.Enabled && snap.Config().Autonomy.PlansEnabled {
+		a := o.rt.Config().Autonomy
+		if o.enabled(KindPlan.Name, w.Chat) || o.d.Identity.IsMaintainerChat(w.Chat) && a.Enabled && a.PlansEnabled {
 			allowed = append(allowed, "plan_create", "plan_update", "plan_cancel", "plan_list")
 		}
 		aud := o.buildAudience(ctx, w, ses.ID)

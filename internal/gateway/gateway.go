@@ -27,6 +27,7 @@ import (
 
 // ToolDef 是一个工具的登记项（05 §7.3）。
 type ToolDef struct {
+	Enabled func() bool // 可选，在签发令牌时按当前配置过滤
 	ForKind func(*ToolDef, string)
 	Name            string          // 小写字母、数字、下划线；模型看到的是 mcp__bridge__<Name>
 	Description     string          // 给模型看的中文说明
@@ -152,6 +153,7 @@ type attempt struct {
 
 // Gateway 是工具网关。
 type Gateway struct {
+	KindEnabled func(string, core.ChatKey) bool // 启动时注入，签发令牌与调用时检查
 	db    *store.DB
 	clock core.Clock
 	log   *slog.Logger
@@ -229,9 +231,12 @@ func (g *Gateway) DisableKind(kind string) {
 func (g *Gateway) Open(spec OpenSpec) (string, []string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.KindEnabled != nil && !g.KindEnabled(spec.Kind, spec.Chat) {
+		return "", nil
+	}
 	var defs []ToolDef
 	for _, name := range spec.Allowed {
-		if t, ok := g.tools[name]; ok && slices.Contains(t.Kinds, spec.Kind) {
+		if t, ok := g.tools[name]; ok && slices.Contains(t.Kinds, spec.Kind) && (t.Enabled == nil || t.Enabled()) {
 			if t.ForKind != nil {
 				t.ForKind(&t, spec.Kind)
 			}
@@ -394,6 +399,10 @@ func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.Raw
 			g.log.Error("写入工具调用记录失败", "tc", tc.ID, "err", err)
 		}
 		return payload.text, payload.images, isErr
+	}
+	if g.KindEnabled != nil && !g.KindEnabled(s.Kind, s.Chat) {
+		tc.Status, tc.Reason, payload.text, isErr = "denied", "TOOL_WRITE_FENCED", "当前活动已停用。", true
+		return record()
 	}
 	if a.closing {
 		// 收尾之后又调用工具（00 §6.4）。P1 只拒绝并记录；进程由截止时间和轮数上限约束

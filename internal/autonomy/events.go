@@ -113,7 +113,7 @@ func (s *Service) finish(ctx context.Context, tx *store.Tx, w store.Wake, succes
 		case "CHECK_EPOCH_STALE":
 			reason = "CHECK_EPOCH_STALE"
 		case "WAKE_QUIET_HOURS":
-			due = wake.QuietUntil(s.Config.Schedule, now)
+			due = wake.QuietUntil(s.cfg().Schedule, now)
 			if due.IsZero() {
 				due = now
 			}
@@ -131,12 +131,12 @@ func (s *Service) finish(ctx context.Context, tx *store.Tx, w store.Wake, succes
 			if w.Priority != 5 && r.FloorDay != day(now) {
 				return s.schedule(ctx, tx, r, now, day(now))
 			}
-			fallthrough
-		case "WAKE_BRAIN_DOWN", "WAKE_PRO_BRAKE":
 			reason = "CHECK_BUDGET_LIMIT"
-			if w.Priority == 5 {
-				reason = "CHECK_GUARANTEE_DEFERRED"
-			}
+		case "WAKE_BRAIN_DOWN", "WAKE_PRO_BRAKE":
+			reason = "CHECK_BRAIN_DOWN"
+		}
+		if w.Priority == 5 && (reason == "CHECK_BUDGET_LIMIT" || reason == "CHECK_BRAIN_DOWN") {
+			reason = "CHECK_GUARANTEE_DEFERRED"
 		}
 		if reason != "" {
 			if err := s.decision(ctx, tx, w.Chat, reason); err != nil {
@@ -148,12 +148,12 @@ func (s *Service) finish(ctx context.Context, tx *store.Tx, w store.Wake, succes
 }
 
 func (s *Service) canSendReason(ctx context.Context, tx *store.Tx, w store.Wake) (core.ReasonCode, error) {
-	a := s.Config.Autonomy
+	a := s.cfg().Autonomy
 	now := s.Clock.Now()
 	if !a.Enabled || !a.ActiveSendEnabled || !allowed(w.Chat, a.ActiveSendAllowChats) || len(w.Triggers) == 0 {
 		return "ACTIVE_SEND_DISABLED", nil
 	}
-	if !wake.QuietUntil(s.Config.Schedule, now).IsZero() {
+	if !wake.QuietUntil(s.cfg().Schedule, now).IsZero() {
 		return "ACTIVE_SEND_QUIET_HOURS", nil
 	}
 	switch w.Kind {
@@ -212,7 +212,7 @@ func (s *Service) ActiveSendDenyReasonTx(ctx context.Context, tx *store.Tx, w st
 	if reason, err := s.canSendReason(ctx, tx, w); err != nil || reason != "" {
 		return reason, err
 	}
-	now, a := s.Clock.Now(), s.Config.Autonomy
+	now, a := s.Clock.Now(), s.cfg().Autonomy
 	runtime, _, err := store.Get[store.AttentionRuntime](ctx, tx, "chat = ?", w.Chat)
 	if err != nil {
 		return "", err
@@ -241,9 +241,9 @@ func (s *Service) ActiveSendDenyReasonTx(ctx context.Context, tx *store.Tx, w st
 
 // IsCheckReadOnly 判断当前巡群是否不可主动发言（供上下文组装提示模型直接沉默）。
 func (s *Service) IsCheckReadOnly(ctx context.Context, chat core.ChatKey) bool {
-	a := s.Config.Autonomy
+	a := s.cfg().Autonomy
 	now := s.Clock.Now()
-	if !a.Enabled || !a.ActiveSendEnabled || !allowed(chat, a.ActiveSendAllowChats) || !wake.QuietUntil(s.Config.Schedule, now).IsZero() {
+	if !a.Enabled || !a.ActiveSendEnabled || !allowed(chat, a.ActiveSendAllowChats) || !wake.QuietUntil(s.cfg().Schedule, now).IsZero() {
 		return true
 	}
 	if runtime, _, err := store.Get[store.AttentionRuntime](ctx, s.DB, "chat = ?", chat); err == nil && now.Before(runtime.CooldownUntil) {
@@ -288,8 +288,8 @@ func (s *Service) ReserveMessagesTx(ctx context.Context, tx *store.Tx, w store.W
 func (s *Service) BeforeSend(ctx context.Context, tx *store.Tx, o store.Outbox) (bool, error) {
 	if o.Source == "system" && strings.HasPrefix(o.ID, briefPrefix) {
 		e, ok, err := store.Get[store.AutonomyEvent](ctx, tx, "event_kind='brief' AND ref_id=? AND state='reserved'", o.ID)
-		return ok && e.Chat == o.Chat && s.briefEnabled() && o.Chat == s.Config.IdentityInfo().MaintainerChat() &&
-			wake.QuietUntil(s.Config.Schedule, s.Clock.Now()).IsZero(), err
+		return ok && e.Chat == o.Chat && s.briefEnabled() && o.Chat == s.cfg().IdentityInfo().MaintainerChat() &&
+			wake.QuietUntil(s.cfg().Schedule, s.Clock.Now()).IsZero(), err
 	}
 	if o.WakID == "" {
 		return true, nil
@@ -303,8 +303,8 @@ func (s *Service) BeforeSend(ctx context.Context, tx *store.Tx, o store.Outbox) 
 		return !active, err
 	}
 	if w.Kind == wake.KindBrief.Name {
-		return s.briefEnabled() && o.Chat == s.Config.IdentityInfo().MaintainerChat() &&
-			wake.QuietUntil(s.Config.Schedule, s.Clock.Now()).IsZero() && s.Clock.Now().Before(o.ExpiresAt), nil
+		return s.briefEnabled() && o.Chat == s.cfg().IdentityInfo().MaintainerChat() &&
+			wake.QuietUntil(s.cfg().Schedule, s.Clock.Now()).IsZero() && s.Clock.Now().Before(o.ExpiresAt), nil
 	}
 	if w.Kind != JobChatCheck && w.Kind != wake.KindPlan.Name {
 		return true, nil
@@ -350,7 +350,7 @@ func (s *Service) SettleSend(ctx context.Context, tx *store.Tx, o store.Outbox, 
 		}
 	} else {
 		_, err := store.Update[store.AttentionRuntime](ctx, tx, map[string]any{
-			"cooldown_until": store.Ms(now.Add(s.Config.Autonomy.CheckSpeakCooldown.Duration)),
+			"cooldown_until": store.Ms(now.Add(s.cfg().Autonomy.CheckSpeakCooldown.Duration)),
 			"updated_at":     store.Ms(now)}, "chat = ?", o.Chat)
 		if err != nil {
 			return err

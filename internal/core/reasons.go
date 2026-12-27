@@ -82,6 +82,8 @@ func init() {
 		"CHECK_MUTED", "会话静音",
 		"CHECK_EPOCH_STALE", "准入代次失效",
 		"CHECK_QUIET_HOURS", "睡眠期推迟查看",
+		"CHECK_COOLDOWN", "冷却或待发送期间推迟巡群",
+		"CHECK_BRAIN_DOWN", "大脑不可用或限流刹车推迟巡群",
 		"CHECK_DAILY_LIMIT", "查看次数达上限",
 		"CHECK_BUDGET_LIMIT", "查看额度不足",
 		"CHECK_GUARANTEE_USED", "已使用保底查看",

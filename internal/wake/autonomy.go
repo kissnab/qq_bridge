@@ -26,18 +26,24 @@ func allowed(chat core.ChatKey, list []string) bool {
 }
 
 func (o *Orchestrator) enabled(kind string, chat core.ChatKey) bool {
-	a := o.rt.Config().Autonomy
+	cfg := o.rt.Config()
+	a := cfg.Autonomy
 	switch kind {
 	case KindPlan.Name:
 		return a.Enabled && a.PlansEnabled && allowed(chat, a.PlanAllowChats)
 	case KindBrief.Name:
-		return a.Enabled && o.rt.Config().Reflect.DailyBriefToMaintainer && o.d.Identity.IsMaintainerChat(chat)
+		return a.Enabled && cfg.Reflect.DailyBriefToMaintainer && o.d.Identity.IsMaintainerChat(chat)
 	case KindCheck.Name:
 		return a.Enabled && a.AttentionEnabled && allowed(chat, a.AttentionAllowChats)
 	case KindFreeTime.Name:
-		return a.Enabled && a.FreeTimeEnabled
+		return a.Enabled && a.FreeTimeEnabled && len(cfg.Schedule.FreeTimeSlots) > 0
 	}
 	return true
+}
+
+// AllowsTools 让已签发的工具令牌也遵守活动开关和会话白名单。
+func (o *Orchestrator) AllowsTools(kind string, chat core.ChatKey) bool {
+	return !isActive(kind) || o.enabled(kind, chat)
 }
 
 func triggerKind(t store.Trigger) Kind {

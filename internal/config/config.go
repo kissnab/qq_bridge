@@ -534,7 +534,13 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Defaults(), fmt.Errorf("读取配置 %s：%w", path, err)
 	}
-	return decodeConfig(path, raw)
+	// 单文件读取保留旧的有效开关语义。热发布的 Pair 需要磁盘原值，
+	// 避免切换自主总开关时误报审批或简报配置发生了变化。
+	c, err := decodeConfig(path, raw)
+	if !c.Autonomy.Enabled {
+		c.Autonomy.ApprovalEnabled, c.Reflect.DailyBriefToMaintainer = false, false
+	}
+	return c, err
 }
 
 func decodeConfig(path string, raw []byte) (Config, error) {
@@ -549,7 +555,7 @@ func decodeConfig(path string, raw []byte) (Config, error) {
 	if !c.Autonomy.Enabled {
 		a := &c.Autonomy
 		a.AttentionEnabled, a.PlansEnabled, a.FreeTimeEnabled = false, false, false
-		a.ActiveSendEnabled, a.ApprovalEnabled, c.Reflect.DailyBriefToMaintainer = false, false, false
+		a.ActiveSendEnabled = false
 	}
 	c.Brain.ChatCheckIsolatedChats = c.IsolatedChats()
 	return c, c.Validate()

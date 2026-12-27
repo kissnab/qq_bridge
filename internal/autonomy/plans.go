@@ -28,11 +28,13 @@ type PlanArgs struct {
 }
 
 func (s *Service) PlansEnabled() bool {
-	return s.Config.Autonomy.Enabled && s.Config.Autonomy.PlansEnabled
+	a := s.cfg().Autonomy
+	return a.Enabled && a.PlansEnabled
 }
 
 func (s *Service) planAllowed(chat core.ChatKey) bool {
-	return s.PlansEnabled() && allowed(chat, s.Config.Autonomy.PlanAllowChats)
+	a := s.cfg().Autonomy
+	return a.Enabled && a.PlansEnabled && allowed(chat, a.PlanAllowChats)
 }
 
 func (s *Service) planRole(c gateway.Call, target core.ChatKey) (bool, error) {
@@ -44,7 +46,7 @@ func (s *Service) planRole(c gateway.Call, target core.ChatKey) (bool, error) {
 	}
 	switch c.Kind {
 	case "chat_private", "chat_mention", "chat_follow_up", "chat_check", "chat_plan":
-		if s.Config.IdentityInfo().IsMaintainerChat(c.Chat) {
+		if s.cfg().IdentityInfo().IsMaintainerChat(c.Chat) {
 			return true, nil
 		}
 		if c.Chat != "" && s.planAllowed(c.Chat) && (target == "" || target == c.Chat) {
@@ -250,7 +252,8 @@ func (s *Service) checkCapacity(ctx context.Context, tx *store.Tx, v store.PlanV
 			local++
 		}
 	}
-	if total > s.Config.Autonomy.PlanMaxActive || local > s.Config.Autonomy.PlanMaxPerChat {
+	limits := s.cfg().Autonomy
+	if total > limits.PlanMaxActive || local > limits.PlanMaxPerChat {
 		return ErrPlanLimit
 	}
 	return nil
