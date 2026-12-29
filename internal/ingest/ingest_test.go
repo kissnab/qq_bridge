@@ -711,3 +711,93 @@ func TestForwardMFace(t *testing.T) {
 		t.Fatal(refs, err)
 	}
 }
+
+type videoSink struct {
+	*media.Service
+	downloads int
+}
+
+func (s *videoSink) Ingest(context.Context, int64, int, string) { s.downloads++ }
+
+func TestAttachmentNormalization(t *testing.T) {
+	for _, tc := range []struct{ key, raw, name string }{
+		{"file", "llbot.svg", "llbot.svg"}, {"file_name", "abc.txt", "abc.txt"},
+		{"name", "file:///tmp/a  b\x00.svg", "a b.svg"}, {"file", `C:\tmp\a.svg`, "a.svg"},
+		{"file", "/etc/passwd", "passwd"}, {"file", "../..", ""}, {"file", ".", ""},
+	} {
+		d := map[string]any{tc.key: tc.raw, "url": "https://cdn.example.org/?sig=x", "file_id": "abc", "busid": 7, "file_size": 123}
+		n := normalize([]onebot.RawSegment{{Type: "file", Data: d}}, selfQQ, nil, limits{segMax: 1})
+		got := n.segs[0].Data
+		if onebot.Str(got["name"]) != tc.name || got["url"] != nil || got["file_id"] != "abc" || got["busid"] != "7" || got["file_size"] != "123" {
+			t.Fatal(tc, got)
+		}
+	}
+	n := normalize([]onebot.RawSegment{{Type: "file", Data: map[string]any{"file": "base64://abc", "name": "fallback.svg"}}}, selfQQ, nil, limits{segMax: 1})
+	if onebot.Str(n.segs[0].Data["name"]) != "fallback.svg" {
+		t.Fatalf("expected fallback name, got %+v", n.segs[0].Data)
+	}
+}
+
+func TestVideoRemoteAndHint(t *testing.T) {
+	e := newEnv(t, nil)
+	g := core.GroupChat(groupA)
+	e.allow(g)
+	sink := &videoSink{Service: media.New(e.db, media.DefaultConfig(t.TempDir()), nil, nil)}
+	e.p.d.Media = sink
+	ev, err := onebot.DecodeEvent([]byte(`{"post_type":"message","message_type":"group","group_id":30001,"user_id":20001,
+		"message_id":111,"raw_message":"signature","message":[{"type":"text","data":{"text":"a"}},
+		{"type":"video","data":{"file":"/tmp/v.mp4","file_size":42,"file_id":"id","url":"https://cdn.example.org/v?signature"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.p.handleMessage(e.ctx, ev, "realtime", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	m := e.waitMsgs(g, 1)[0]
+	d := m.Segments[1].Data
+	if len(d) != 3 || d["file"] != "v.mp4" || d["file_id"] != "id" || d["file_size"] != "42" {
+		t.Fatal(d)
+	}
+	id := fmt.Sprintf("m%d#1", m.Seq)
+	r, ok, err := store.Get[store.FileRef](e.ctx, e.db, "owner_type=? AND owner_id=?", "message_seg", id)
+	if err != nil || !ok || r.MsgSeq != m.Seq || r.Chat != g || r.Kind != "video" || r.State != "remote" || r.OrigName != "v.mp4" || sink.downloads != 0 {
+		t.Fatal(r, err, sink.downloads)
+	}
+	if u, ok := sink.HintURL(id); !ok || u != "https://cdn.example.org/v?signature" {
+		t.Fatal("missing hint")
+	}
+	raw, ok, err := store.Get[store.RawEvent](e.ctx, e.db, "raw_id=?", m.RawID)
+	if err != nil || !ok || strings.Contains(raw.Payload, "signature") || strings.Contains(raw.Payload, "/tmp/") {
+		t.Fatal("unsafe raw payload", err)
+	}
+}
+
+func TestForwardAttachmentMetadata(t *testing.T) {
+	e := newEnv(t, func(f *fk.Fake) {
+		f.SetForward("attachments", []map[string]any{{"message": []any{
+			map[string]any{"type": "file", "data": map[string]any{"file": `C:\tmp\a.svg`, "file_size": 11, "url": "secret"}},
+			map[string]any{"type": "video", "data": map[string]any{"file_name": "/tmp/a.mp4", "file_size": 22, "url": "secret"}},
+		}}})
+	})
+	e.start()
+	g := core.GroupChat(groupA)
+	e.allow(g)
+	e.fake.Push(e.fake.GroupMessage(groupA, friend, "A", map[string]any{"type": "forward", "data": map[string]any{"id": "attachments"}}))
+	seq := e.waitMsgs(g, 1)[0].Seq
+	for until := time.Now().Add(3 * time.Second); time.Now().Before(until); time.Sleep(10 * time.Millisecond) {
+		nodes, err := e.db.ForwardNodes(e.ctx, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(nodes) == 1 {
+			segs := nodes[0].Segments
+			if len(segs) != 2 || len(segs[0].Data) != 2 || len(segs[1].Data) != 2 ||
+				segs[0].Data["name"] != "a.svg" || segs[0].Data["file_size"] != "11" ||
+				segs[1].Data["name"] != "a.mp4" || segs[1].Data["file_size"] != "22" {
+				t.Fatal(segs)
+			}
+			return
+		}
+	}
+	t.Fatal("missing forward")
+}

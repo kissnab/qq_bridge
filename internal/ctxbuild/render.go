@@ -48,6 +48,7 @@ type nameSource interface {
 	forwardNodes(seq int64) []store.ForwardNode
 	mediaState(m store.Message, segIdx int) MediaState
 	forwardFile(m store.Message, ownerID string) (MediaState, string)
+	segFile(m store.Message, segIdx int) (store.FileRef, bool)
 }
 
 type renderer struct {
@@ -205,7 +206,7 @@ func (r *renderer) body(m store.Message) (string, bool) {
 		case "json":
 			b.WriteString(renderCard(str))
 		case "file":
-			b.WriteString("[文件：" + esc(str("name")) + "]")
+			b.WriteString(r.fileSeg(m, segIdx, str("name")))
 		case "poke":
 			b.WriteString("[戳了戳你]")
 		default:
@@ -213,6 +214,35 @@ func (r *renderer) body(m store.Message) (string, bool) {
 		}
 	}
 	return b.String(), partial
+}
+
+func (r *renderer) fileSeg(m store.Message, idx int, name string) string {
+	plain := "[文件：" + esc(name) + "]"
+	if !r.visionEnabled || r.src == nil || !strings.HasSuffix(strings.ToLower(name), ".svg") {
+		return plain
+	}
+	ref, ok := r.src.segFile(m, idx)
+	if !ok || ref.Kind != "svg" {
+		return plain
+	}
+	status := "无法预览"
+	switch ref.State {
+	case "saved":
+		if ref.MedID != "" {
+			status = esc(ref.MedID) + "，可用 view_image 查看"
+		}
+	case "remote":
+		status = fmt.Sprintf("m%d#%d，可用 view_image 查看", m.Seq, idx)
+	case "pending":
+		status = "保存中"
+	case "expired":
+		status = "已过期"
+	case "failed":
+		if ref.Reason == "too_large" {
+			status = "超过大小上限"
+		}
+	}
+	return "[SVG 文件 " + esc(name) + "，" + status + "]"
 }
 
 // replyRef 渲染引用（04 §4.2）。被引用的消息只在本会话中查找。

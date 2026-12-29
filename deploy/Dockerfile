@@ -19,11 +19,24 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends fonts-noto-cjk \
  && rm -rf /var/lib/apt/lists/*
 
+FROM debian:bookworm-slim AS resvg
+ARG RESVG_VERSION=0.51.0
+ARG RESVG_SHA256=e2a3e1fd663fe4d1bb9569b8080dd86115194a47cdf3462c98bdcb2f1c453bb8
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && curl -fsSL "https://github.com/linebender/resvg/releases/download/v${RESVG_VERSION}/resvg-linux-x86_64.tar.gz" -o /tmp/resvg.tar.gz \
+ && echo "${RESVG_SHA256}  /tmp/resvg.tar.gz" | sha256sum -c - \
+ && mkdir /out \
+ && tar -xzf /tmp/resvg.tar.gz -C /out \
+ && chmod 755 /out/resvg \
+ && test "$(/out/resvg --version | head -n1 | tr -d '\r')" = "${RESVG_VERSION}"
+
 FROM debian:bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tini tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -m -u 1000 agent
+COPY --from=resvg /out/resvg /usr/local/bin/resvg
 COPY --from=build /out/bridge /usr/local/bin/bridge
 COPY --from=fonts /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc /usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc /usr/share/fonts/opentype/noto/
 COPY --from=fonts /usr/share/doc/fonts-noto-cjk/copyright /usr/share/doc/fonts-noto-cjk/copyright

@@ -172,3 +172,57 @@ func TestCollectInlineMFace(t *testing.T) {
 		t.Fatal(imgs, tokens)
 	}
 }
+
+func TestDeliveryMessageAndMediaVisibility(t *testing.T) {
+	f := setup(t)
+	ctx, chat := f.ctx, core.GroupChat(909)
+	if err := f.db.Write(ctx, func(tx *store.Tx) error {
+		now := time.Now()
+		seq, _, err := tx.InsertMessage(ctx, store.Message{Chat: chat, PlatformID: "x", Kind: core.KindChat,
+			Sender: core.QQPerson(20), Origin: "realtime", PlatformTime: now, ReceivedAt: now})
+		if err != nil {
+			return err
+		}
+		ref := store.FileRef{OwnerType: "message_seg", OwnerID: fmt.Sprintf("m%d#0", seq), MsgSeq: seq, Chat: chat,
+			MedID: "med_a", State: "saved", Kind: "video", At: now}
+		if err := store.Insert(ctx, tx, &ref); err != nil {
+			return err
+		}
+		msg, med := fmt.Sprintf("msg:%d", seq), "med:med_a"
+		check := func(k core.ChatKey, want bool, src ...string) {
+			t.Helper()
+			if err := checkChatMessageSources(ctx, tx, k, src); (err == nil) != want {
+				t.Errorf("%s %v want %v: %v", k, src, want, err)
+			}
+		}
+		check(chat, true, msg, med) // 兼容无 chats 行
+		check(f.chat, false, med)
+		check(chat, false, "med:")
+		check(chat, false, "med:missing")
+		if _, err := tx.EnsureChat(ctx, chat, core.ChatGroup, "", now); err != nil {
+			return err
+		}
+		for _, status := range []store.ChatStatus{store.ChatDisabled, store.ChatLeft, store.ChatActive} {
+			if _, _, err := tx.SetChatStatus(ctx, chat, status, "test", now); err != nil {
+				return err
+			}
+			check(chat, status == store.ChatActive, msg)
+			check(chat, status == store.ChatActive, med)
+		}
+		for _, state := range []string{"pending", "expired", "failed", "remote", "saved"} {
+			ref.State = state
+			if err := store.Put(ctx, tx, &ref); err != nil {
+				return err
+			}
+			check(chat, state == "saved", msg, med)
+		}
+		if _, err := store.Update[store.Message](ctx, tx, map[string]any{"recalled_at": store.Ms(now)}, "msg_seq=?", seq); err != nil {
+			return err
+		}
+		check(chat, false, msg)
+		check(chat, false, med)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

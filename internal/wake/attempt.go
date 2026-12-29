@@ -233,9 +233,27 @@ func (o *Orchestrator) chooseSessionForWake(ctx context.Context, tx *store.Tx, c
 	return s, true, reason, o.decide(ctx, tx, "session", s.ID, "new", "SESSION_NEW", map[string]any{"reason": reason, "provider": provider, "transient": transient})
 }
 
-// checkChatMessageSources 在交付前的写事务内复查 msg:<seq> 是否仍属于当前会话且未撤回（V-C03）。
+// checkChatMessageSources 在交付前的写事务内复查会话状态、消息归属、撤回和有效媒体引用（V-C03）。
 func checkChatMessageSources(ctx context.Context, tx *store.Tx, chat core.ChatKey, sources []string) error {
+	if c, found, err := tx.GetChat(ctx, chat); err != nil {
+		return err
+	} else if found && c.Status != store.ChatActive {
+		return fmt.Errorf("inactive chat %s", chat)
+	}
 	for _, src := range sources {
+		if id, ok := strings.CutPrefix(src, "med:"); ok {
+			if id == "" {
+				return fmt.Errorf("empty media source")
+			}
+			ref, found, err := tx.VisibleFile(ctx, chat, id)
+			if err != nil {
+				return err
+			}
+			if !found || ref.State != "saved" {
+				return fmt.Errorf("media not visible in %s", chat)
+			}
+			continue
+		}
 		raw, ok := strings.CutPrefix(src, "msg:")
 		if !ok {
 			continue
@@ -368,7 +386,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		track = "transient_chat_check"
 	}
 	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{RouteTrack: track, ChatEpoch: epoch, Plans: plans, BriefDay: briefDay, ReadOnlyCheck: readOnlyCheck, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
-		DigestBinding: ctxbuild.DigestBinding{Driver: dt.Driver, AllowProd: dt.AllowProd, Identity: dt.Identity, Gen: snap.Gen, ProviderRev: dt.ProviderRev, WindowFence: snap.WindowFence(dt.Provider)},
+		DigestBinding:  ctxbuild.DigestBinding{Driver: dt.Driver, AllowProd: dt.AllowProd, Identity: dt.Identity, Gen: snap.Gen, ProviderRev: dt.ProviderRev, WindowFence: snap.WindowFence(dt.Provider)},
 		DigestProvider: dt.Provider, DigestModel: dt.Model, DigestIndependent: dt.Independent,
 		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers, VisionEnabled: visionEnabled})
 	if err != nil {
@@ -523,7 +541,9 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	res := o.d.Brain.Run(ctx, brain.RunSpec{NoPersist: ses.State == "transient", Driver: snap.Driver(snap.Provider), Wak: w.ID, Att: att.ID, Provider: snap.Provider, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
 		Prompt: promptBytes, InlineImages: inlineImgs, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: tools, Token: token,
 		Refs: o.d.Builder.NewResolver(ctx, att.ID, ses.ID, w.Chat, built.ManifestID), ChineseContext: built.Chinese, Usage: tracker,
-		BeforeFix: func(ctx context.Context) error { return o.fixGateBound(ctx, snap.target(), att.ID, snap.Capabilities(snap.Provider), w.Kind) },
+		BeforeFix: func(ctx context.Context) error {
+			return o.fixGateBound(ctx, snap.target(), att.ID, snap.Capabilities(snap.Provider), w.Kind)
+		},
 		BeforeDeliver: func(ctx context.Context, run int) error {
 			return o.d.DB.Write(ctx, func(tx *store.Tx) error {
 				if err := o.checkGate(ctx, tx, w); err != nil {

@@ -27,8 +27,8 @@ import (
 
 // ToolDef 是一个工具的登记项（05 §7.3）。
 type ToolDef struct {
-	Enabled func() bool // 可选，在签发令牌时按当前配置过滤
-	ForKind func(*ToolDef, string)
+	Enabled         func() bool // 可选，在签发令牌时按当前配置过滤
+	ForKind         func(*ToolDef, string)
 	Name            string          // 小写字母、数字、下划线；模型看到的是 mcp__bridge__<Name>
 	Description     string          // 给模型看的中文说明
 	InputSchema     json.RawMessage // JSON Schema，type 必须是 object
@@ -79,19 +79,20 @@ type DeliveredMemory struct {
 
 // BackfillMeta 记录历史工具的原始渲染内容和截断标志。
 type BackfillMeta struct {
-	MsgSeq int64
+	MsgSeq           int64
 	MsgRef, FullText string
-	Partial bool
+	Partial          bool
 }
 
 // Item 是返回内容的一项。内容项必须有来源，Control 项只能引用固定文字。
 type Item struct {
 	Backfill *BackfillMeta
-	Text    string
-	Image   *ImagePart
-	Sources []string
-	Control ControlID
-	Memory  *DeliveredMemory
+	Text     string
+	Image    *ImagePart
+	Media    bool // 纯文本媒体结果也须在交付事务内复查
+	Sources  []string
+	Control  ControlID
+	Memory   *DeliveredMemory
 }
 
 // VisibilityChecker 是可选的网关级来源可见性兜底检查（IMG-04）。
@@ -155,9 +156,9 @@ type attempt struct {
 // Gateway 是工具网关。
 type Gateway struct {
 	KindEnabled func(string, core.ChatKey) bool // 启动时注入，签发令牌与调用时检查
-	db    *store.DB
-	clock core.Clock
-	log   *slog.Logger
+	db          *store.DB
+	clock       core.Clock
+	log         *slog.Logger
 
 	mu     sync.Mutex
 	tools  map[string]ToolDef
@@ -339,13 +340,15 @@ func (g *Gateway) handler(a *attempt, t ToolDef) mcp.ToolHandler {
 const maxArgsBytes = 16 << 10
 
 type deliveredPayload struct {
-	sources []string
-	backfill []BackfillMeta
-	text       string
-	images     []ImagePart
-	imgSources []string          // 最终实际送出的图片项来源（用于写入 session_injections）
-	memories   []DeliveredMemory // 最终实际送出的记忆项（用于写入 session_injections，M-C03/M-C04）
-	imgTokens  int64
+	sources        []string
+	backfill       []BackfillMeta
+	text           string
+	images         []ImagePart
+	mediaSources   []string
+	mediaTextCount int
+	mediaItems     [][]string // 按交付顺序保存来源边界，前 mediaTextCount 项为纯文本
+	memories       []DeliveredMemory
+	imgTokens      int64
 }
 
 // call 是一次工具调用的公共流程（05 §7.2、10 §6.1 / IMG-04）。
@@ -501,7 +504,7 @@ func setSentImageMeta(meta map[string]any, imgs []ImagePart, imgTokens int64) {
 	}
 }
 
-// reserveAndCommit 在最终交付集上执行：全局预留 -> 预算收尾同步清空图片 -> 事务内撤回复查与会话级接触集持久化（IMG-04、V-C03、V-C04）。
+// reserveAndCommit 在最终交付集上执行：全局预留 -> 预算收尾同步清空交付内容 -> 事务内撤回复查与会话级接触集持久化（IMG-04、V-C03、V-C04）。
 func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.ToolCall, payload *deliveredPayload, isErr *bool, needRollback *bool, record func() (string, []ImagePart, bool)) (string, []ImagePart, bool) {
 	est := int64(tokens(payload.text)) + payload.imgTokens
 	tc.Meta["est_tokens"] = est
@@ -515,12 +518,7 @@ func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.To
 			a.closing = true
 			*needRollback = true
 			tc.Status, tc.Reason, *isErr = "budget_closing", "TOOL_BUDGET_CLOSING", true
-			payload.text = closingText
-			payload.images = nil
-			payload.imgSources = nil
-			payload.memories = nil
-			payload.backfill = nil
-			payload.imgTokens = 0
+			*payload = deliveredPayload{text: closingText}
 			setSentImageMeta(tc.Meta, nil, 0)
 			tc.Meta["est_tokens"] = int64(tokens(closingText))
 			_ = a.spec.Usage.ToolResult(ctx, int64(tokens(closingText))) // 收尾文字很短，在收尾余量中
@@ -530,25 +528,34 @@ func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.To
 	}
 
 	// IMG-04 复核 & V-C03 & M-C03/M-C04：在同一写事务内完成交付前撤回/归属复查与会话级接触集持久登记（session_injections）
-	needImgTx := len(payload.imgSources) > 0 && (a.spec.VisibilityTx != nil || a.spec.Ses != "" || a.spec.Kind == "free_time" || a.spec.Kind == "reflection_main")
+	needMediaTx := len(payload.mediaSources) > 0 && (a.spec.VisibilityTx != nil || a.spec.Ses != "" || a.spec.Kind == "free_time" || a.spec.Kind == "reflection_main")
 	needMemTx := len(payload.memories) > 0 && (a.spec.CommitMemoriesTx != nil || a.spec.Ses != "" || a.spec.Kind == "free_time" || a.spec.Kind == "reflection_main")
 	track := tc.Tool == "history_search" || tc.Tool == "plan_list" || tc.Tool == "attention_list"
-	if needImgTx || needMemTx || len(payload.backfill) > 0 || track && len(payload.sources) > 0 {
+	if needMediaTx || needMemTx || len(payload.backfill) > 0 || track && len(payload.sources) > 0 {
 		now := g.clock.Now()
 		err := g.db.Write(ctx, func(tx *store.Tx) error {
 			log := visibility.ExposureLog{Ctx: ctx, Tx: tx, Ses: visibility.ExposureKey(a.spec.Kind, a.spec.Ses, a.spec.Att), Att: a.spec.Att, At: now}
 			for _, dm := range payload.memories {
 				log.Add("memory", dm.MemID, dm.VerID)
 			}
-			imageSources := 0
-			for _, src := range payload.imgSources {
-				if ref, ok := strings.CutPrefix(src, "msg:"); ok {
-					log.Add("image", ref, "")
-					imageSources++
-				}
-			}
-			if imageSources < len(payload.images) {
+			if len(payload.mediaItems) != len(payload.images)+payload.mediaTextCount {
 				log.Incomplete = true
+			}
+			for i, sources := range payload.mediaItems {
+				kind := "image"
+				if i < payload.mediaTextCount {
+					kind = "media"
+				}
+				hasMessage := false
+				for _, src := range sources {
+					if ref, ok := strings.CutPrefix(src, "msg:"); ok {
+						log.Add(kind, ref, "")
+						hasMessage = true
+					}
+				}
+				if !hasMessage {
+					log.Incomplete = true
+				}
 			}
 			versions := make(map[string]string, len(payload.backfill))
 			for _, row := range payload.backfill {
@@ -593,15 +600,15 @@ func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.To
 					return err
 				}
 			}
-			if needImgTx {
+			if needMediaTx {
 				if a.spec.VisibilityTx != nil {
-					if err := a.spec.VisibilityTx(ctx, tx, a.spec.Chat, payload.imgSources); err != nil {
+					if err := a.spec.VisibilityTx(ctx, tx, a.spec.Chat, payload.mediaSources); err != nil {
 						return fmt.Errorf("%w: %v", errVisibilityDenied, err)
 					}
 				}
 				if a.spec.Ses != "" {
-					seen := make(map[string]bool, len(payload.imgSources))
-					for _, src := range payload.imgSources {
+					seen := make(map[string]bool, len(payload.mediaSources))
+					for _, src := range payload.mediaSources {
 						if src == "" || seen[src] {
 							continue
 						}
@@ -659,11 +666,7 @@ func (g *Gateway) reserveAndCommit(ctx context.Context, a *attempt, tc *store.To
 			return nil
 		})
 		if err != nil {
-			payload.images = nil
-			payload.imgSources = nil
-			payload.memories = nil
-			payload.backfill = nil
-			payload.imgTokens = 0
+			*payload = deliveredPayload{}
 			setSentImageMeta(tc.Meta, nil, 0)
 			switch {
 			case errors.Is(err, errVisibilityDenied):
@@ -721,22 +724,29 @@ func (g *Gateway) run(ctx context.Context, t ToolDef, c Call) (Result, error) {
 func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item, maxResultTokens int, tc *store.ToolCall) (deliveredPayload, int, int) {
 	var textBuf strings.Builder
 	var imgs []ImagePart
-	var imgSources []string
+	var mediaSources []string
+	var mediaItems [][]string
+	mediaTextCount := 0
+	addMedia := func(src []string) {
+		mediaSources = append(mediaSources, src...)
+		mediaItems = append(mediaItems, src)
+	}
 	var imgTokens int64
 	withheldNoSrc, withheldVis := 0, 0
 	imgDropped := false
 
 	type validItem struct {
-		text    string
-		image   *ImagePart
-		sources []string
+		text     string
+		image    *ImagePart
+		media    bool
+		sources  []string
 		backfill *BackfillMeta
-		memory  *DeliveredMemory
+		memory   *DeliveredMemory
 	}
 	valid := make([]validItem, 0, len(items))
 	for _, it := range items {
 		if it.Control != "" {
-			if it.Image != nil {
+			if it.Image != nil || it.Media {
 				withheldNoSrc++
 				continue
 			}
@@ -753,15 +763,19 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 				continue
 			}
 		}
-		valid = append(valid, validItem{text: it.Text, image: it.Image, sources: it.Sources, backfill: it.Backfill, memory: it.Memory})
+		valid = append(valid, validItem{text: it.Text, image: it.Image, media: it.Media, sources: it.Sources, backfill: it.Backfill, memory: it.Memory})
 	}
 
 	// 先逐条拼入纯文字项，精确跟踪未被 maxResultTokens 截断淘汰的记忆交付集（M-C03）
 	var sources []string
 	var backfill []BackfillMeta
-	addBackfill := func(it validItem, delivered string) {
+	addDeliveredText := func(it validItem, delivered string) {
 		if delivered != "" {
 			sources = append(sources, it.sources...)
+			if it.media {
+				addMedia(it.sources)
+				mediaTextCount++
+			}
 		}
 		if it.backfill == nil || delivered == "" {
 			return
@@ -785,7 +799,7 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 			truncated = true
 			if textBuf.Len() == 0 {
 				textBuf.WriteString(clip(it.text, maxResultTokens))
-				addBackfill(it, textBuf.String())
+				addDeliveredText(it, textBuf.String())
 				if it.memory != nil {
 					memories = append(memories, *it.memory)
 				}
@@ -793,7 +807,7 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 			break
 		}
 		textBuf.WriteString(candidate)
-		addBackfill(it, it.text)
+		addDeliveredText(it, it.text)
 		if it.memory != nil {
 			memories = append(memories, *it.memory)
 		}
@@ -832,7 +846,7 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 		cp := *it.image
 		cp.EstTokens = est
 		imgs = append(imgs, cp)
-		imgSources = append(imgSources, it.sources...)
+		addMedia(it.sources)
 		imgTokens += est
 		curTokens += captionTokens + est
 	}
@@ -846,7 +860,8 @@ func (g *Gateway) buildPayload(ctx context.Context, spec OpenSpec, items []Item,
 	if text == "" && len(imgs) == 0 {
 		text = controlText[CtlNotFound]
 	}
-	return deliveredPayload{sources: sources, backfill: backfill, text: text, images: imgs, imgSources: imgSources, memories: memories, imgTokens: imgTokens}, withheldNoSrc, withheldVis
+	return deliveredPayload{sources: sources, backfill: backfill, text: text, images: imgs, mediaSources: mediaSources,
+		mediaItems: mediaItems, mediaTextCount: mediaTextCount, memories: memories, imgTokens: imgTokens}, withheldNoSrc, withheldVis
 }
 
 // tokens 和 04 的估算一致：按字节数的一半（00 §6.4）。

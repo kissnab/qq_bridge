@@ -117,6 +117,8 @@ services:
       context: .
       dockerfile: deploy/Dockerfile
       args:
+        RESVG_VERSION: ${RESVG_VERSION:-0.51.0}
+        RESVG_SHA256: ${RESVG_SHA256:-e2a3e1fd663fe4d1bb9569b8080dd86115194a47cdf3462c98bdcb2f1c453bb8}
         GO_VERSION: ${GO_VERSION:?}
         CLAUDE_VERSION: ${CLAUDE_VERSION:?}
         AGY_VERSION: ${AGY_VERSION:-}

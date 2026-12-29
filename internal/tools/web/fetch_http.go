@@ -5,90 +5,21 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/kissnab/claude_bridge/internal/netutil"
 )
 
-var errBlocked = errors.New("blocked web address")
+var errBlocked = netutil.ErrBlocked
 
-var reserved = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("2001::/23"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("3fff::/20"),
-}
+func hostKey(u *url.URL) string { return netutil.HostKey(u) }
 
-func isPublicIP(ip net.IP) bool {
-	a, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return false
-	}
-	a = a.Unmap()
-	if !a.IsGlobalUnicast() || a.IsPrivate() || (a.Is6() && a.As16()[0]&0xe0 != 0x20) {
-		return false
-	}
-	for _, p := range reserved {
-		if p.Contains(a) {
-			return false
-		}
-	}
-	return true
-}
-
-var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-var numericHost = regexp.MustCompile(`^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+))*$`)
-
-func hostKey(u *url.URL) string {
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.String()
-	}
-	return host
-}
-
-func validTarget(u *url.URL) bool {
-	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Opaque != "" || strings.HasSuffix(u.Host, ":") {
-		return false
-	}
-	if port := u.Port(); port != "" && port != "80" && port != "443" {
-		return false
-	}
-	if strings.Contains(u.Host, "[") && !strings.Contains(u.Hostname(), ":") {
-		return false
-	}
-	h := hostKey(u)
-	if ip := net.ParseIP(h); ip != nil {
-		return isPublicIP(ip)
-	}
-	if !strings.Contains(h, ".") || len(h) > 253 || strings.ContainsAny(u.Host, "[]") || numericHost.MatchString(h) {
-		return false
-	}
-	for _, suffix := range []string{".localhost", ".local", ".internal", ".lan", ".home.arpa"} {
-		if strings.HasSuffix("."+h, suffix) {
-			return false
-		}
-	}
-	for _, label := range strings.Split(h, ".") {
-		if !dnsLabel.MatchString(label) {
-			return false
-		}
-	}
-	return true
-}
+// web 按原始输入计数，避免 URL 转义改变 1024 字符边界。
+func validTarget(u *url.URL) bool { return netutil.ValidPublicURL(u, 0) }
 
 // 在 DNS 和缓存之前检查原文及解码后的数字，包含片段和跟踪参数。
 func (f *Fetcher) check(ctx context.Context, u *url.URL, raw string) error {
@@ -116,42 +47,11 @@ func (f *Fetcher) check(ctx context.Context, u *url.URL, raw string) error {
 }
 
 func (f *Fetcher) resolve(ctx context.Context, host string) ([]net.IPAddr, error) {
-	if ip := net.ParseIP(host); ip != nil {
-		if !isPublicIP(ip) {
-			return nil, errBlocked
-		}
-		return []net.IPAddr{{IP: ip}}, nil
-	}
-	ips, err := f.lookup(ctx, host)
-	for _, ip := range ips {
-		if !isPublicIP(ip.IP) {
-			return nil, errBlocked
-		}
-	}
-	return ips, err
+	return netutil.ResolvePublic(ctx, f.lookup, host)
 }
 
-// 直连只拨已经检查过的数字地址，HTTP Host 和 TLS SNI 仍使用原域名。
 func (f *Fetcher) dialPublic(ctx context.Context, network, addr string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, f.cfg.Timeout)
-	defer cancel()
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || (port != "80" && port != "443") {
-		return nil, errBlocked
-	}
-	ips, err := f.resolve(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	err = errors.New("no addresses")
-	for _, ip := range ips {
-		var conn net.Conn
-		conn, err = f.dial(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-	}
-	return nil, err
+	return netutil.DialPublic(ctx, f.lookup, f.dial, f.cfg.Timeout, network, addr)
 }
 
 func bypassProxy(host, list string) bool {

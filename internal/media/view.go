@@ -58,13 +58,15 @@ type PreparedImage struct {
 
 // ViewResult 是 Viewer.View 的返回。Image 为 nil 时表示受控不可查看（Reason + Note 标明原因）。
 type ViewResult struct {
-	MsgSeq int64
-	SegIdx int
-	MedID  string
-	Image  *PreparedImage
-	Reason core.ReasonCode
-	Note   string
-	ArgErr string // 非空表示参数不合法（由 tools/media 转为 gateway.ArgError）
+	IsSVG     bool
+	ExtraText string
+	MsgSeq    int64
+	SegIdx    int
+	MedID     string
+	Image     *PreparedImage
+	Reason    core.ReasonCode
+	Note      string
+	ArgErr    string // 非空表示参数不合法（由 tools/media 转为 gateway.ArgError）
 }
 
 // Viewer 抽象生产空间与回放空间的看图实现（10 §5.2、§8.2）。
@@ -212,6 +214,7 @@ func encodeJPEG(img image.Image, quality int) ([]byte, error) {
 }
 
 type ResolvedFile struct {
+	SHA256   string
 	MedID    string
 	Kind     string
 	MIME     string
@@ -253,7 +256,7 @@ func (s *Service) ResolveFileForChat(ctx context.Context, chat core.ChatKey, med
 	if !found {
 		return file, "MEDIA_FILE_MISSING", nil
 	}
-	file.Kind, file.MIME, file.Path = m.Kind, m.MIME, s.Path(m)
+	file.Kind, file.MIME, file.Path, file.SHA256 = m.Kind, m.MIME, s.Path(m), m.SHA256
 	if info, err := os.Stat(file.Path); os.IsNotExist(err) {
 		return file, "MEDIA_FILE_MISSING", nil
 	} else if err != nil || !info.Mode().IsRegular() {
@@ -275,6 +278,10 @@ func (s *Service) View(ctx context.Context, spec ViewSpec) (ViewResult, error) {
 		if err != nil || reason != "" {
 			return res, err
 		}
+		if file.Kind == "svg" {
+			file.SegIdx = -1
+			return s.prepareSVG(ctx, file)
+		}
 		if file.Kind != "image" {
 			res.Reason = "MEDIA_UNAVAILABLE"
 			res.Note = "暂不支持用 view_image 查看该文件类型。"
@@ -295,13 +302,13 @@ func (s *Service) View(ctx context.Context, spec ViewSpec) (ViewResult, error) {
 		return ViewResult{MsgSeq: seq, Reason: "MEDIA_NOT_VISIBLE"}, nil
 	}
 	if hasIdx {
-		if segIdx < 0 || segIdx >= len(m.Segments) || (m.Segments[segIdx].Type != "image" && m.Segments[segIdx].Type != "mface") {
+		if segIdx < 0 || segIdx >= len(m.Segments) || (m.Segments[segIdx].Type != "image" && m.Segments[segIdx].Type != "mface" && !isSVG(m.Segments[segIdx])) {
 			return ViewResult{MsgSeq: seq, SegIdx: segIdx, ArgErr: fmt.Sprintf("m%d#%d 不是图片段", seq, segIdx)}, nil
 		}
 	} else {
 		var idxs []int
 		for i, seg := range m.Segments {
-			if IsImageCandidate(seg) {
+			if IsImageCandidate(seg) || isSVG(seg) {
 				idxs = append(idxs, i)
 			}
 		}
@@ -315,6 +322,9 @@ func (s *Service) View(ctx context.Context, spec ViewSpec) (ViewResult, error) {
 		}
 	}
 
+	if isSVG(m.Segments[segIdx]) {
+		return s.viewSVG(ctx, m, segIdx)
+	}
 	ref, found, err := store.Get[store.MediaRef](ctx, s.db, "msg_seq = ? AND seg_idx = ?", seq, segIdx)
 	if err != nil {
 		return ViewResult{}, err

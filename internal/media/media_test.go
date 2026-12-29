@@ -66,6 +66,7 @@ func setup(t *testing.T) *fx {
 	cfg := DefaultConfig(f.dir)
 	cfg.MaxBytes = 1024
 	f.s = New(db, cfg, nil, nil)
+	f.s.SetHTTPClient(srv.Client())
 	go f.s.Run(ctx)
 	_ = db.Write(ctx, func(tx *store.Tx) error {
 		if _, err := tx.EnsureChat(ctx, f.g, core.ChatGroup, "", time.Now()); err != nil {
@@ -178,6 +179,7 @@ func TestDeactivatedWhileDownloading(t *testing.T) {
 			<-release
 			w.Write(pngBytes(5, 5)) // 另一张图
 		}))
+		f.s.SetHTTPClient(srv.Client())
 		seq := f.msg(f.g)
 		f.s.Ingest(f.ctx, seq, 1, srv.URL+"/b.png")
 		<-started

@@ -238,6 +238,7 @@ type source struct {
 	mediaLoaded  map[int64]bool
 	mediaStates  map[MediaRefKey]MediaState
 	forwardFiles map[string]store.FileRef
+	segFiles     map[string]store.FileRef
 }
 
 func newSource(ctx context.Context, db *store.DB, media MediaStatusSource, now time.Time) *source {
@@ -251,6 +252,7 @@ func newSource(ctx context.Context, db *store.DB, media MediaStatusSource, now t
 		mediaLoaded:  map[int64]bool{},
 		mediaStates:  map[MediaRefKey]MediaState{},
 		forwardFiles: map[string]store.FileRef{},
+		segFiles:     map[string]store.FileRef{},
 	}
 }
 
@@ -268,7 +270,7 @@ func (s *source) preloadMedia(seqs []int64) {
 	if len(todo) == 0 {
 		return
 	}
-	s.preloadForwardFiles(todo)
+	s.preloadFiles(todo)
 	if states, err := s.media.BatchStatus(s.ctx, todo, s.now); err == nil {
 		for k, v := range states {
 			s.mediaStates[k] = v

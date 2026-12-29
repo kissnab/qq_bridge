@@ -244,6 +244,7 @@ func TestCleanupConcurrentResaveAndOrphanRepublish(t *testing.T) {
 		_, _ = w.Write(imgBytes)
 	}))
 	t.Cleanup(srv.Close)
+	svc.SetHTTPClient(srv.Client())
 
 	g := core.GroupChat(1)
 	var seqOld, seqNew int64
@@ -292,6 +293,7 @@ func TestCleanupConcurrentResaveAndOrphanRepublish(t *testing.T) {
 		_, _ = w.Write(orphanBytes)
 	}))
 	t.Cleanup(orphanSrv.Close)
+	svc.SetHTTPClient(orphanSrv.Client())
 
 	var seqOrphan int64
 	_ = db.Write(ctx, func(tx *store.Tx) error {

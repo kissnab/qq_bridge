@@ -23,14 +23,14 @@ const schema = `{
   "properties": {
     "ref": {
       "type": "string",
-      "description": "文件编号 med_xxx（如合并转发中的图片）或消息图片编号 m1234#0（顶层段下标从 0 开始），消息只有一张图时可简写为 m1234"
+      "description": "图片或 SVG 文件编号 med_xxx，或消息段编号 m1234#0（顶层段下标从 0 开始），消息只有一个可查看段时可简写为 m1234"
     }
   },
   "required": ["ref"],
   "additionalProperties": false
 }`
 
-const desc = `查看当前这个聊天里的一张图片。只能查看当前会话出现过的图片，查不到别的群或私聊。
+const desc = `查看当前会话中的图片或 SVG 文件的静态预览。查不到别的群或私聊。
 每次调用看一张图。别人直接发图给你时优先查看与问题最相关的图；没调用这个工具看过的图不要假装看到。`
 
 type args struct {
@@ -76,7 +76,7 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 		meta["med_id"] = res.MedID
 	}
 	if res.Image == nil {
-		if res.Note != "" && res.SegIdx < 0 {
+		if res.Note != "" && (res.SegIdx < 0 || res.Note == img.UnsafeSVGNote) {
 			meta["note"] = res.Note
 		}
 		ctl := gateway.CtlNotFound
@@ -87,6 +87,9 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 			ctl = gateway.CtlMediaExpired
 		case "MEDIA_UNAVAILABLE", "MEDIA_FILE_MISSING":
 			ctl = gateway.CtlMediaUnavailable
+			if res.Note == img.UnsafeSVGNote {
+				ctl = gateway.CtlMediaUnsafeSVG
+			}
 		case "MEDIA_DECODE_LIMIT", "MEDIA_ENCODE_TOO_LARGE":
 			ctl = gateway.CtlMediaTooLarge
 		}
@@ -112,7 +115,13 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 		ref = fmt.Sprintf("m%d#%d", res.MsgSeq, res.SegIdx)
 	}
 	note := fmt.Sprintf("图片 %s（%dx%d）", ref, im.Width, im.Height)
-	if im.IsGIF {
+	if res.IsSVG {
+		meta["is_svg"] = true
+		note = fmt.Sprintf("SVG 文件 %s（%dx%d）", ref, im.Width, im.Height)
+		if res.ExtraText != "" {
+			note += "\nSVG 可见文字：" + res.ExtraText
+		}
+	} else if im.IsGIF {
 		note += "（这是动图，当前展示第一帧）"
 	}
 	var sources []string

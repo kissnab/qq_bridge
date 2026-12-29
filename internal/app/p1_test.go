@@ -409,6 +409,7 @@ func TestP1SaveImage(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(img) }))
 	defer srv.Close()
 	e := startP1(t, reply("[沉默]"))
+	e.a.Media.SetHTTPClient(srv.Client())
 	e.fake.Push(e.fake.PrivateMessage(maintQQ, "维护者", fk.Text("看这个"),
 		map[string]any{"type": "image", "data": map[string]any{"file": "a.png", "url": srv.URL + "/a.png", "summary": "[图片]"}}))
 	e.waitLong(func() bool {

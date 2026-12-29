@@ -13,12 +13,12 @@ import (
 
 // ExposureLog 在交付事务内登记。任一来源缺失后，同一会话不能重新变为完整。
 type ExposureLog struct {
-	Ctx context.Context
-	Tx *store.Tx
-	Ses, Att string
-	At time.Time
+	Ctx        context.Context
+	Tx         *store.Tx
+	Ses, Att   string
+	At         time.Time
 	Incomplete bool
-	seen map[int64]bool
+	seen       map[int64]bool
 }
 
 func ExposureKey(kind, ses, att string) string {
@@ -38,7 +38,7 @@ func (l *ExposureLog) Finish() error {
 	if !l.Incomplete {
 		return nil
 	}
-	if l.Ses == "att:" + l.Att {
+	if l.Ses == "att:"+l.Att {
 		_, err := store.Update[store.AttemptExposure](l.Ctx, l.Tx, map[string]any{"exposure_complete": false, "updated_at": store.Ms(l.At)}, "att_id=?", l.Att)
 		return err
 	}
@@ -57,7 +57,7 @@ func (l *ExposureLog) Add(kind, ref, ver string) {
 	ctx, tx := l.Ctx, l.Tx
 	e := store.SessionExposure{SourceType: kind, SourceRef: ref, SourceVer: ver}
 	switch kind {
-	case "message", "image":
+	case "message", "image", "media":
 		m, ok, err := store.Get[store.Message](ctx, tx, "msg_seq=?", strings.TrimPrefix(ref, "m"))
 		if !ok || err != nil {
 			l.Incomplete = true
@@ -77,7 +77,7 @@ func (l *ExposureLog) Add(kind, ref, ver string) {
 		}
 		e.SourceRef = strconv.FormatInt(m.Seq, 10)
 		e.SourceVer = strconv.Itoa(m.ContentVer)
-		if ver != "" && ver != e.SourceVer && ver != "m" + e.SourceRef + "@" + e.SourceVer {
+		if ver != "" && ver != e.SourceVer && ver != "m"+e.SourceRef+"@"+e.SourceVer {
 			l.Incomplete = true
 		}
 		typ, _, err := core.ParseChat(m.Chat)
@@ -172,7 +172,7 @@ func PlanVisible(ctx context.Context, q store.Querier, id, ver string, complete 
 	c := NewChecker(DefaultConfig(), nil)
 	for _, i := range items {
 		switch i.SourceType {
-		case "message", "image":
+		case "message", "image", "media":
 			if !c.visibleMessage(ctx, q, a, i.SourceRef, i.SourceVer) {
 				return false
 			}

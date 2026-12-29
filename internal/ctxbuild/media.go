@@ -2,6 +2,7 @@ package ctxbuild
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/store"
@@ -56,19 +57,37 @@ func (d dbMediaStatus) BatchStatus(ctx context.Context, seqs []int64, now time.T
 	return out, nil
 }
 
-// preloadForwardFiles 只读当前生产库的引用。回放使用独立的 MediaStatusSource。
-func (s *source) preloadForwardFiles(seqs []int64) {
+// preloadFiles 只读当前生产库的引用。回放使用独立的 MediaStatusSource。
+func (s *source) preloadFiles(seqs []int64) {
 	d, ok := s.media.(dbMediaStatus)
 	if !ok || d.db == nil {
 		return
 	}
-	refs, err := store.List[store.FileRef](s.ctx, d.db, "", 0, "msg_seq IN ? AND owner_type = ?", seqs, "forward_node")
+	refs, err := store.List[store.FileRef](s.ctx, d.db, "", 0, "msg_seq IN ? AND owner_type IN ?", seqs, []string{"forward_node", "message_seg"})
 	if err != nil {
 		return
 	}
 	for _, ref := range refs {
-		s.forwardFiles[ref.OwnerID] = ref
+		if ref.OwnerType == "message_seg" {
+			s.segFiles[ref.OwnerID] = ref
+		} else {
+			s.forwardFiles[ref.OwnerID] = ref
+		}
 	}
+}
+
+func (s *source) segFile(m store.Message, segIdx int) (store.FileRef, bool) {
+	if !s.mediaLoaded[m.Seq] {
+		s.preloadMedia([]int64{m.Seq})
+	}
+	ref, ok := s.segFiles[fmt.Sprintf("m%d#%d", m.Seq, segIdx)]
+	if !ok || ref.MsgSeq != m.Seq || ref.Chat != m.Chat || !m.RecalledAt.IsZero() {
+		return store.FileRef{}, false
+	}
+	if ref.State == "pending" && s.now.Sub(ref.At) >= mediaPendingWindow {
+		ref.State, ref.Reason = "failed", "timeout"
+	}
+	return ref, true
 }
 
 func (s *source) forwardFile(m store.Message, ownerID string) (MediaState, string) {

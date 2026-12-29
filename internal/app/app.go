@@ -166,6 +166,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		mcfg.JPEGQuality = cfg.Media.JPEGQuality
 	}
 	a.Media = media.New(db, mcfg, nil, log)
+	a.Media.SetAttachmentResolver(onebot.AttachmentResolver{Doer: a.Client})
 	a.Sched = scheduler.New(db, nil, log)
 	a.Autonomy = &autonomy.Service{DB: db, Config: cfg, Clock: core.SystemClock{}, Sched: a.Sched}
 	a.Ingest = ingest.New(ingest.Deps{DB: db, OnEpochChanged: a.Autonomy.OnEpochChanged, Channel: a.Client, Identity: id, Config: cfg, Media: a.Media, Log: log})

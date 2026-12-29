@@ -4,16 +4,12 @@ package media
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"image"
 	_ "image/gif" // DecodeConfig 用
 	_ "image/jpeg"
 	_ "image/png"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -25,11 +21,15 @@ import (
 	_ "golang.org/x/image/webp"
 
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/media/svg"
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
 // Config 是下载、清理与看图的参数 [初始值，10 §3.1]。
 type Config struct {
+	CacheDir    string
+	ResvgBin    string
+	FontsDir    string
 	Dir         string        // data/media
 	Workers     int           // 同时下载几张
 	Queue       int           // 排队上限；满了的记为失败
@@ -44,6 +44,8 @@ type Config struct {
 // DefaultConfig 返回初始值。
 func DefaultConfig(dir string) Config {
 	return Config{
+		CacheDir: filepath.Join(filepath.Dir(dir), "media_cache"),
+		ResvgBin: "resvg", FontsDir: "/usr/share/fonts/opentype/noto",
 		Dir: dir, Workers: 2, Queue: 200, MaxBytes: 20 << 20, Timeout: 30 * time.Second,
 		Keep: 720 * time.Hour, MaxDiskMB: 1024, MaxEdge: 1024, JPEGQuality: 82,
 	}
@@ -74,10 +76,11 @@ func (f FileIngestSpec) PendingRef(at time.Time) store.FileRef {
 }
 
 type job struct {
-	seq  int64
-	idx  int
-	url  string
-	file *FileIngestSpec
+	attachment *AttachmentIngestSpec
+	seq        int64
+	idx        int
+	url        string
+	file       *FileIngestSpec
 }
 
 func (j job) record(ctx context.Context, tx *store.Tx, state, reason, id string, at time.Time) error {
@@ -93,7 +96,13 @@ func (j job) record(ctx context.Context, tx *store.Tx, state, reason, id string,
 type Service struct {
 	db        *store.DB
 	cfg       Config
+	clientMu  sync.RWMutex
 	client    *http.Client
+	resolver  AttachmentURLResolver
+	renderer  *svg.Renderer
+	hintMu    sync.Mutex
+	hints     map[string]urlHint
+	hintOrder []string
 	clock     core.Clock
 	log       *slog.Logger
 	jobs      chan job
@@ -112,8 +121,14 @@ func New(db *store.DB, cfg Config, clock core.Clock, log *slog.Logger) *Service 
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Service{db: db, cfg: cfg, clock: clock, log: log.With("module", "10"), jobs: make(chan job, cfg.Queue),
-		client: &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: cfg.Timeout}}
+	if cfg.CacheDir == "" {
+		cfg.CacheDir = filepath.Join(filepath.Dir(cfg.Dir), "media_cache")
+	}
+	s := &Service{db: db, cfg: cfg, clock: clock, log: log.With("module", "10"), jobs: make(chan job, cfg.Queue)}
+	s.renderer = svg.NewRenderer(svg.Options{CacheDir: s.svgCacheDir(), ResvgBin: cfg.ResvgBin,
+		FontsDir: cfg.FontsDir, MaxEdge: cfg.MaxEdge})
+	s.SetHTTPClient(nil)
+	return s
 }
 
 // Ingest 实现 ingest.MediaSink：排队，不阻塞消息处理。队列满时记为失败（链接很快失效，晚了也取不到）。
@@ -196,80 +211,105 @@ func (s *Service) save(ctx context.Context, j job) {
 		s.fail(ctx, j, errNotAdmitted.Error())
 		return
 	}
-	if len(b) == 0 {
-		if j.url == "" {
-			s.fail(ctx, j, "no_url")
-			return
-		}
-		var reason string
-		b, reason = s.download(ctx, j.url)
-		if reason != "" {
-			s.fail(ctx, j, reason)
-			return
-		}
+	var d downloadedFile
+	var reason string
+	limit := s.cfg.MaxBytes
+	if kind == "svg" {
+		limit = min(limit, svg.MaxBytes)
 	}
-	mime := http.DetectContentType(b)
-	ext := exts[mime]
-	switch kind {
-	case "image":
-		if ext == "" {
-			s.fail(ctx, j, "not_image")
-			return
-		}
-	case "svg", "text", "audio", "binary":
-		if ext == "" {
-			ext = ".bin"
-		}
+	switch {
+	case j.attachment != nil:
+		d, reason = s.downloadAttachment(ctx, *j.attachment, limit)
+	case len(b) > 0:
+		d, reason = s.writeTempStream(bytes.NewReader(b), limit)
+	case j.url != "":
+		d, reason = s.downloadToTemp(ctx, j.url, limit)
 	default:
-		s.fail(ctx, j, "unsupported_kind")
+		reason = "no_url"
+	}
+	if reason != "" {
+		s.fail(ctx, j, reason)
 		return
 	}
-	h := sha256.Sum256(b)
-	sum := hex.EncodeToString(h[:])
+	tmp, sum := d.tmpPath, d.sha256Hex
+	defer os.Remove(tmp)
+	mime, ext, reason := d.format(kind, name)
+	if reason != "" {
+		os.Remove(tmp)
+		s.fail(ctx, j, reason)
+		return
+	}
 	var w, hgt int
-	if cfg, _, err := image.DecodeConfig(bytes.NewReader(b)); err == nil {
-		w, hgt = cfg.Width, cfg.Height
+	if kind == "image" {
+		if f, err := os.Open(tmp); err == nil {
+			if cfg, _, err := image.DecodeConfig(f); err == nil {
+				w, hgt = cfg.Width, cfg.Height
+			}
+			f.Close()
+		}
 	}
-	// 先写临时文件；正式文件和记录只在写事务中、重新确认会话仍准入之后才发布（01 §5.2 的异步写入复查，评审 IMG-01）
-	tmp, err := s.writeTemp(b)
-	if err != nil {
-		s.log.Error("保存图片失败", "msg", j.seq, "err", err)
-		s.fail(ctx, j, "write_failed")
-		return
-	}
-	defer os.Remove(tmp) // 发布后改了名，这里删不到；没发布时清掉临时文件
-	final := filepath.Join(s.cfg.Dir, sum+ext)
 	s.publishMu.Lock()
 	now := s.clock.Now()
+	var final, restore string
 	created, refused := false, false
-	err = s.db.Write(ctx, func(tx *store.Tx) error {
+	err := s.db.Write(ctx, func(tx *store.Tx) error {
 		// 下载期间会话可能被停用或退出：只记失败，不发布文件、不写 saved、不写 med_id
 		if c, ok, err := tx.GetChat(ctx, chat); err != nil {
 			return err
 		} else if !ok || c.Status != store.ChatActive {
 			refused = true
+			os.Remove(tmp)
 			return j.record(ctx, tx, "failed", errNotAdmitted.Error(), "", now)
-		}
-		if info, err := os.Stat(final); os.IsNotExist(err) {
-			if err := os.Rename(tmp, final); err != nil {
-				return err
-			}
-			created = true
-		} else if err != nil {
-			return err
-		} else if !info.Mode().IsRegular() {
-			return errors.New("文件路径不是普通文件")
 		}
 		med, found, err := store.Get[store.Media](ctx, tx, "sha256 = ?", sum)
 		if err != nil {
 			return err
 		}
+		upgrade := found && med.Kind == "binary" && kind != "binary"
+		if found && !upgrade {
+			ext = med.Ext // 已归一的资产不能降级，也不另存副本。
+		}
+		final = filepath.Join(s.cfg.Dir, sum+ext)
+		src := tmp
+		if upgrade && med.Ext != ext {
+			old := s.Path(med)
+			if info, err := os.Lstat(old); err == nil {
+				if !info.Mode().IsRegular() {
+					return errors.New("旧文件路径不是普通文件")
+				}
+				src = old
+				restore = old
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+		info, statErr := os.Lstat(final)
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return statErr
+		}
+		if statErr == nil && !info.Mode().IsRegular() {
+			return errors.New("文件路径不是普通文件")
+		}
+		if statErr != nil || restore != "" || !found {
+			if err := os.Rename(src, final); err != nil {
+				return err
+			}
+			created = true
+		}
+		os.Remove(tmp)
 		if found {
-			if _, err := store.Update[store.Media](ctx, tx, map[string]any{"last_seen_at": store.Ms(now)}, "med_id = ?", med.ID); err != nil {
+			updates := map[string]any{"last_seen_at": store.Ms(now)}
+			if upgrade {
+				updates["kind"], updates["mime"], updates["ext"] = kind, mime, ext
+				if w > 0 && hgt > 0 {
+					updates["width"], updates["height"] = w, hgt
+				}
+			}
+			if _, err := store.Update[store.Media](ctx, tx, updates, "med_id = ?", med.ID); err != nil {
 				return err
 			}
 		} else {
-			med = store.Media{ID: core.NewID("med"), Kind: kind, OrigName: name, SHA256: sum, MIME: mime, Ext: ext, Size: int64(len(b)), Width: w, Height: hgt, CreatedAt: now, LastSeenAt: now}
+			med = store.Media{ID: core.NewID("med"), Kind: kind, SHA256: sum, MIME: mime, Ext: ext, Size: d.size, Width: w, Height: hgt, CreatedAt: now, LastSeenAt: now}
 			if err := store.Insert(ctx, tx, &med); err != nil {
 				return err
 			}
@@ -283,14 +323,20 @@ func (s *Service) save(ctx context.Context, j job) {
 		return nil
 	})
 	if err != nil {
-		if created { // 这次新发布的文件没有记录：删掉。已有记录（别的消息共用同一张图）的不动
-			if _, found, lookupErr := store.Get[store.Media](context.WithoutCancel(ctx), s.db, "sha256 = ?", sum); lookupErr == nil && !found {
+		if created {
+			cur, found, lookupErr := store.Get[store.Media](context.WithoutCancel(ctx), s.db, "sha256 = ?", sum)
+			switch {
+			case restore != "" && (lookupErr != nil || found && s.Path(cur) == restore):
+				if rollbackErr := os.Rename(final, restore); rollbackErr != nil {
+					s.log.Error("回滚媒体路径失败", "err", rollbackErr)
+				}
+			case lookupErr == nil && (!found || s.Path(cur) != final):
 				os.Remove(final)
 			}
 		}
 		s.publishMu.Unlock()
 		s.log.Error("记录文件失败", "msg", j.seq, "err", err)
-		if j.file != nil {
+		if j.file != nil && (j.attachment == nil || ctx.Err() == nil) {
 			s.fail(context.WithoutCancel(ctx), j, "write_failed")
 		}
 		return
@@ -303,55 +349,10 @@ func (s *Service) save(ctx context.Context, j job) {
 
 var exts = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp"}
 
-// download 下载一张图。失败时返回原因（不含链接：链接中有临时凭证）。
-func (s *Service) download(ctx context.Context, url string) ([]byte, string) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, "bad_url"
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "Timeout") {
-			return nil, "timeout"
-		}
-		return nil, "network"
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return nil, fmt.Sprintf("http_%d", resp.StatusCode) // E08：失效的链接返回 400
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBytes+1))
-	if err != nil {
-		return nil, "network"
-	}
-	if int64(len(b)) > s.cfg.MaxBytes {
-		return nil, "too_large"
-	}
-	return b, ""
-}
-
-// writeTemp 把下载的内容写到 data/media/ 中的临时文件，返回路径。和正式文件在同一个目录，发布时改名即可。
-func (s *Service) writeTemp(b []byte) (string, error) {
-	if err := os.MkdirAll(s.cfg.Dir, 0o700); err != nil {
-		return "", err
-	}
-	tmp, err := os.CreateTemp(s.cfg.Dir, ".tmp-*")
-	if err != nil {
-		return "", err
-	}
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
-		return "", err
-	}
-	return tmp.Name(), nil
-}
-
 func (s *Service) fail(ctx context.Context, j job, reason string) {
+	if j.attachment != nil && ctx.Err() != nil {
+		return
+	}
 	err := s.db.Write(ctx, func(tx *store.Tx) error {
 		return j.record(ctx, tx, "failed", reason, "", s.clock.Now())
 	})
@@ -478,6 +479,7 @@ func (s *Service) Cleanup(ctx context.Context, now time.Time) (int, error) {
 
 	// 3. 孤儿原图扫描（IMG-01 复核：目录枚举在锁外，年龄复查 + DB 确认 + 删除在 publishMu 锁内）
 	s.cleanupOrphanFiles(ctx, now)
+	s.cleanupSVGCache(ctx, now)
 	return evicted, nil
 }
 
@@ -486,7 +488,7 @@ func (s *Service) evictOne(ctx context.Context, medID string, stillEligible func
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 
-	var path string
+	var path, sum string
 	removed := false
 	err := s.db.Write(ctx, func(tx *store.Tx) error {
 		cur, found, err := store.Get[store.Media](ctx, tx, "med_id = ?", medID)
@@ -506,6 +508,9 @@ func (s *Service) evictOne(ctx context.Context, medID string, stillEligible func
 			return err
 		}
 		path = s.Path(cur)
+		if cur.Kind == "svg" {
+			sum = cur.SHA256
+		}
 		removed = true
 		return nil
 	})
@@ -515,6 +520,9 @@ func (s *Service) evictOne(ctx context.Context, medID string, stillEligible func
 	// 事务已提交：再删文件；若删文件失败只记日志，后续由孤儿原图扫描回收，不留悬挂 saved 引用
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		s.log.Error("删除已淘汰图片文件失败", "med", medID, "path", filepath.Base(path), "err", err)
+	}
+	if sum != "" {
+		s.removeSVGCache(sum)
 	}
 	return true, nil
 }

@@ -19,12 +19,106 @@ type normalized struct {
 	replyPID    string
 	forwardID   string
 	images      []imageRef
+	videos      []videoRef
+	svgFiles    []svgFileRef
 	flags       []string
 }
 
 type imageRef struct {
 	idx int
 	url string
+}
+
+type svgFileRef struct {
+	idx      int
+	origName string
+	file     string
+	fileID   string
+	busID    string
+	fileSize string
+	url      string
+}
+
+type videoRef struct {
+	idx      int
+	origName string
+	file     string
+	fileID   string
+	fileSize string
+	url      string
+}
+
+func safeFileName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(raw), "base64://") {
+		return ""
+	}
+	if strings.Contains(raw, "://") {
+		raw, _, _ = strings.Cut(raw, "?")
+		raw, _, _ = strings.Cut(raw, "#")
+	}
+	raw = raw[strings.LastIndexAny(raw, "/\\")+1:]
+	raw = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, raw)
+	name := strings.Join(strings.Fields(raw), " ")
+	if name == "." || name == ".." || strings.Contains(name, ":") {
+		return ""
+	}
+	return name
+}
+
+func extractFileName(d map[string]any) string {
+	for _, key := range []string{"file", "name", "file_name"} {
+		if name := safeFileName(onebot.Str(d[key])); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+func attachmentData(nameKey, name string, d map[string]any, keys ...string) map[string]any {
+	out := map[string]any{}
+	if name != "" {
+		out[nameKey] = name
+	}
+	for _, key := range keys {
+		if v := strings.TrimSpace(onebot.Str(d[key])); v != "" {
+			out[key] = v
+		}
+	}
+	return out
+}
+
+// 附件的签名链接还可能出现在原始事件的 CQ 文本副本中。
+func rawPayload(e onebot.Event) string {
+	var segments []onebot.RawSegment
+	for i, seg := range e.Message {
+		if seg.Type != "video" && seg.Type != "file" {
+			continue
+		}
+		if segments == nil {
+			segments = append([]onebot.RawSegment(nil), e.Message...)
+		}
+		segments[i].Data = attachmentData("file", extractFileName(seg.Data), seg.Data, "file_id", "file_size", "busid")
+	}
+	if segments == nil {
+		return string(e.Raw)
+	}
+	var event map[string]json.RawMessage
+	if json.Unmarshal(e.Raw, &event) != nil || event == nil {
+		return "{}"
+	}
+	delete(event, "raw_message")
+	event["message"], _ = json.Marshal(segments)
+	b, _ := json.Marshal(event)
+	return string(b)
 }
 
 type limits struct {
@@ -160,7 +254,19 @@ func normalize(raw []onebot.RawSegment, selfQQ int64, names []string, l limits) 
 		case "record":
 			seg.Data["file_size"] = onebot.Str(d["file_size"])
 		case "video":
-			seg.Data["file_size"] = onebot.Str(d["file_size"])
+			v := videoRef{idx: len(n.segs), origName: extractFileName(d), file: safeFileName(onebot.Str(d["file"])),
+				fileID: strings.TrimSpace(onebot.Str(d["file_id"])), fileSize: strings.TrimSpace(onebot.Str(d["file_size"])),
+				url: onebot.Str(d["url"])}
+			n.videos = append(n.videos, v)
+			if v.file != "" {
+				seg.Data["file"] = v.file
+			}
+			if v.fileID != "" {
+				seg.Data["file_id"] = v.fileID
+			}
+			if v.fileSize != "" {
+				seg.Data["file_size"] = v.fileSize
+			}
 		case "forward":
 			n.forwardID = onebot.Str(d["id"])
 			seg.Data["forward_id"] = n.forwardID
@@ -169,8 +275,15 @@ func normalize(raw []onebot.RawSegment, selfQQ int64, names []string, l limits) 
 				seg.Data[k] = v
 			}
 		case "file":
-			seg.Data["name"] = onebot.Str(d["name"])
-			seg.Data["file_size"] = onebot.Str(d["file_size"])
+			name := extractFileName(d)
+			seg.Data = attachmentData("name", name, d, "file_size", "file_id", "busid")
+			if strings.HasSuffix(strings.ToLower(name), ".svg") {
+				n.svgFiles = append(n.svgFiles, svgFileRef{
+					idx: len(n.segs), origName: name, file: safeFileName(onebot.Str(d["file"])),
+					fileID: onebot.Str(seg.Data["file_id"]), busID: onebot.Str(seg.Data["busid"]),
+					fileSize: onebot.Str(seg.Data["file_size"]), url: onebot.Str(d["url"]),
+				})
+			}
 		case "poke":
 			seg.Data["type"] = onebot.Str(d["type"])
 		}

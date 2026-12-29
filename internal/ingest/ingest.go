@@ -15,6 +15,8 @@ import (
 	"github.com/kissnab/claude_bridge/internal/channel/onebot"
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/media"
+	"github.com/kissnab/claude_bridge/internal/media/svg"
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
@@ -32,6 +34,20 @@ type Router interface {
 // MediaSink 接收需要下载的图片（10，01 §5.5）。
 type MediaSink interface {
 	Ingest(ctx context.Context, msgSeq int64, segIdx int, url string)
+}
+
+type AttachmentSink interface {
+	IngestAttachment(context.Context, media.AttachmentIngestSpec)
+}
+
+func (f svgFileRef) tooLarge() bool {
+	n, err := strconv.ParseInt(f.fileSize, 10, 64)
+	return err == nil && n > svg.MaxBytes
+}
+
+// HintURLRecorder 仅在事务提交后短期保留附件临时链接。
+type HintURLRecorder interface {
+	RememberHintURL(ownerID, rawURL string)
 }
 
 // SampleSink 是 11 的样例导入（01 §7）：导入模式中维护者转发的合并转发交给它。
@@ -80,19 +96,19 @@ func (nopAlerts) Resolve(context.Context, string)                              {
 // Deps 是 Processor 的依赖。没有提供的使用空实现。
 type Deps struct {
 	OnEpochChanged func(context.Context, *store.Tx, core.ChatKey, int64) error
-	DB       *store.DB
-	Channel  Channel
-	Identity core.Identity
-	Config   config.Config
-	Router   Router
-	Media    MediaSink
-	Commands CommandSink
-	Samples  SampleSink
-	Self     SelfHooks
-	Chats    []ChatHooks
-	Alerts   AlertSink
-	Clock    core.Clock
-	Log      *slog.Logger
+	DB             *store.DB
+	Channel        Channel
+	Identity       core.Identity
+	Config         config.Config
+	Router         Router
+	Media          MediaSink
+	Commands       CommandSink
+	Samples        SampleSink
+	Self           SelfHooks
+	Chats          []ChatHooks
+	Alerts         AlertSink
+	Clock          core.Clock
+	Log            *slog.Logger
 }
 
 // Processor 处理事件。实时事件由一个循环逐条处理（01 §4）；补齐和转发展开在后台进行，写入时按唯一约束合并。
@@ -226,6 +242,8 @@ type afterCommit struct {
 	command   string
 	forwardID string
 	images    []imageRef
+	videos    []videoRef
+	svgFiles  []svgFileRef
 	enriched  []int64
 }
 
@@ -285,7 +303,7 @@ func (p *Processor) handleMessage(ctx context.Context, e onebot.Event, origin st
 		}
 		rawID := core.NewID("raw")
 		inserted, err := tx.InsertRaw(ctx, store.RawEvent{ID: rawID, PostType: e.PostType, DetailType: e.MessageType, Chat: k,
-			DedupeKey: dedupe, Payload: string(e.Raw), ReceivedAt: now})
+			DedupeKey: dedupe, Payload: rawPayload(e), ReceivedAt: now})
 		if err != nil {
 			return err
 		}
@@ -395,6 +413,25 @@ func (p *Processor) handleMessage(ctx context.Context, e onebot.Event, origin st
 		ac.command = cmd
 		ac.forwardID = n.forwardID
 		ac.images = n.images
+		for _, v := range n.videos {
+			ref := store.FileRef{OwnerType: "message_seg", OwnerID: fmt.Sprintf("m%d#%d", seq, v.idx),
+				Chat: k, MsgSeq: seq, Kind: "video", OrigName: v.origName, State: "remote", At: now}
+			if err := store.Insert(ctx, tx, &ref); err != nil {
+				return err
+			}
+		}
+		ac.videos = n.videos
+		for _, f := range n.svgFiles {
+			ref := store.FileRef{OwnerType: "message_seg", OwnerID: fmt.Sprintf("m%d#%d", seq, f.idx),
+				Chat: k, MsgSeq: seq, Kind: "svg", OrigName: f.origName, State: "remote", At: now}
+			if f.tooLarge() {
+				ref.State, ref.Reason = "failed", "too_large"
+			}
+			if err := store.Insert(ctx, tx, &ref); err != nil {
+				return err
+			}
+		}
+		ac.svgFiles = n.svgFiles
 		return nil
 	})
 	if errors.Is(err, errStale) {
@@ -410,6 +447,25 @@ func (p *Processor) handleMessage(ctx context.Context, e onebot.Event, origin st
 	}
 	if rejected || ac.seq == 0 {
 		return nil
+	}
+	if hints, ok := p.d.Media.(HintURLRecorder); ok {
+		for _, v := range ac.videos {
+			if v.url != "" {
+				hints.RememberHintURL(fmt.Sprintf("m%d#%d", ac.seq, v.idx), v.url)
+			}
+		}
+	}
+	for _, f := range ac.svgFiles {
+		id := fmt.Sprintf("m%d#%d", ac.seq, f.idx)
+		if hints, ok := p.d.Media.(HintURLRecorder); ok && f.url != "" {
+			hints.RememberHintURL(id, f.url)
+		}
+		if sink, ok := p.d.Media.(AttachmentSink); ok && !f.tooLarge() {
+			sink.IngestAttachment(ctx, media.AttachmentIngestSpec{
+				OwnerType: "message_seg", OwnerID: id, Chat: k, MsgSeq: ac.seq, ExpectedKind: "svg",
+				OrigName: f.origName, File: f.file, FileID: f.fileID, BusID: f.busID,
+			})
+		}
 	}
 	for _, img := range ac.images {
 		p.d.Media.Ingest(ctx, ac.seq, img.idx, img.url)

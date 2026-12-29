@@ -115,10 +115,8 @@ func (p *Processor) expandForward(ctx context.Context, seq int64, k core.ChatKey
 						if card := parseCard(onebot.Str(s.Data["data"])); len(card) > 0 {
 							seg.Data = card
 						}
-					case "file":
-						if name := onebot.Str(s.Data["name"]); name != "" {
-							seg.Data = map[string]any{"name": name}
-						}
+					case "file", "video":
+						seg.Data = attachmentData("name", extractFileName(s.Data), s.Data, "file_size")
 					}
 					segs = append(segs, seg)
 				}

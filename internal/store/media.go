@@ -62,8 +62,16 @@ type VisibleFileRef struct {
 
 // VisibleFile 在同一快照中筛掉跨会话、宿主缺失及已撤回的引用，再优先选可用的消息来源。
 func (db *DB) VisibleFile(ctx context.Context, chat core.ChatKey, medID string) (VisibleFileRef, bool, error) {
+	return visibleFile(ctx, db, chat, medID)
+}
+
+func (t *Tx) VisibleFile(ctx context.Context, chat core.ChatKey, medID string) (VisibleFileRef, bool, error) {
+	return visibleFile(ctx, t, chat, medID)
+}
+
+func visibleFile(ctx context.Context, q Querier, chat core.ChatKey, medID string) (VisibleFileRef, bool, error) {
 	var ref VisibleFileRef
-	result := db.read(ctx).Raw(`
+	result := q.gormDB(ctx).Raw(`
 SELECT * FROM (
     SELECT f.msg_seq, -1 AS seg_idx, f.orig_name, f.state, f.at
     FROM file_refs f

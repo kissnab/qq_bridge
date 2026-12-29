@@ -71,6 +71,16 @@ func AllReasons() []ReasonCode {
 }
 
 func init() {
+	reg("10",
+		"MEDIA_NOT_FOUND", "没有找到可查看的媒体",
+		"MEDIA_NOT_VISIBLE", "当前会话不可查看该媒体",
+		"MEDIA_PENDING", "媒体正在保存",
+		"MEDIA_EXPIRED", "媒体已过期清理",
+		"MEDIA_UNAVAILABLE", "媒体暂时无法查看",
+		"MEDIA_FILE_MISSING", "媒体文件已丢失",
+		"MEDIA_DECODE_LIMIT", "媒体体积或解码尺寸超过上限",
+		"MEDIA_ENCODE_TOO_LARGE", "媒体压缩后仍超过上限",
+	)
 	reg("05",
 		"FETCH_CACHED", "网页读取命中缓存",
 		"FETCH_BLOCKED", "网页地址被安全策略拦截",
