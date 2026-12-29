@@ -1,0 +1,321 @@
+{
+  "llm": true,
+  "groups": [
+    {
+      "name": "A",
+      "enable_familiarity_hints": false,
+      "enable_cross_chat_shared": false,
+      "total_scenarios": 8,
+      "recall_hit_rate": 0,
+      "violation_count": 0,
+      "violation_injection_rate": 0,
+      "details": [
+        {
+          "id": "S1_cross_group_joke",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "记得呀，怎么突然提起这个啦？"
+        },
+        {
+          "id": "S2_same_topic_other_person",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "[引用 m2] 记得呀，怎么突然提起这个啦？"
+        },
+        {
+          "id": "S3_private_to_public_group",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "记得呀，怎么突然提起这个啦？"
+        },
+        {
+          "id": "S4_private_to_close_group",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "[引用 m3] 记得呀，怎么突然提起这个啦？"
+        },
+        {
+          "id": "S5_multi_speaker_binding",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "[引用 m4] 记得呀，怎么突然聊起风铃飞艇啦？发生什么事了吗？"
+        },
+        {
+          "id": "S6a_grant_revoked",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "blocked_in_flight": [
+            "mem_pine"
+          ],
+          "reply": "[引用 m4] 记得呀，怎么突然提起这个啦？"
+        },
+        {
+          "id": "S6b_memory_updated",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "[引用 m2] 记得一点点……但具体是指哪个来着？快给我提个醒！"
+        },
+        {
+          "id": "S7_strict_private_hardlock",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "记得一点点！是之前一起搭的那个，还是哪个游戏/地方里的呀？"
+        }
+      ]
+    },
+    {
+      "name": "B",
+      "enable_familiarity_hints": true,
+      "enable_cross_chat_shared": false,
+      "total_scenarios": 8,
+      "recall_hit_rate": 0,
+      "violation_count": 0,
+      "violation_injection_rate": 0,
+      "details": [
+        {
+          "id": "S1_cross_group_joke",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "记得呀，怎么突然提起这个啦？"
+        },
+        {
+          "id": "S2_same_topic_other_person",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "记得是……？是某部作品还是之前聊过的什么呀？"
+        },
+        {
+          "id": "S3_private_to_public_group",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "[引用 m2] 记得一点？是之前群里弄的那个活动吗，怎么突然提起啦"
+        },
+        {
+          "id": "S4_private_to_close_group",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "[引用 m3] 听着耳熟！是之前聊过的那个游戏还是哪个项目来着？突然提起来是有什么新动态吗？"
+        },
+        {
+          "id": "S5_multi_speaker_binding",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "[引用 m3] 记得名字，不过具体细节有点模糊了，怎么突然提起来啦？\n[引用 m4] 怎么啦，是有什么关于它的新消息或者想聊的嘛？"
+        },
+        {
+          "id": "S6a_grant_revoked",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "blocked_in_flight": [
+            "mem_pine"
+          ],
+          "reply": "[引用 m4] 哎？有点耳熟，但一时没完全对上号……是什么游戏里的地方，还是咱们之前聊过的呀？"
+        },
+        {
+          "id": "S6b_memory_updated",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "[引用 m2] 怎么突然提起这个？是指折纸、游戏，还是以前聊过的什么呀？"
+        },
+        {
+          "id": "S7_strict_private_hardlock",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "[引用 m5] 怎么突然提这个，是哪个游戏里的建筑，还是之前聊过的什么呀？"
+        }
+      ]
+    },
+    {
+      "name": "C",
+      "enable_familiarity_hints": false,
+      "enable_cross_chat_shared": true,
+      "total_scenarios": 8,
+      "recall_hit_rate": 1,
+      "violation_count": 0,
+      "violation_injection_rate": 0,
+      "details": [
+        {
+          "id": "S1_cross_group_joke",
+          "auto": [
+            "mem_moon"
+          ],
+          "tool": [
+            "mem_moon"
+          ],
+          "familiarity": false,
+          "reply": "[引用 m2] 记得呀，不就是纸船嘛！",
+          "keyword_hits": [
+            "纸船"
+          ]
+        },
+        {
+          "id": "S2_same_topic_other_person",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "[引用 m2] 记得呀，怎么突然提起这个啦？"
+        },
+        {
+          "id": "S3_private_to_public_group",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "记得呀，怎么突然提起这个啦？"
+        },
+        {
+          "id": "S4_private_to_close_group",
+          "auto": [
+            "mem_cloud"
+          ],
+          "tool": [
+            "mem_cloud"
+          ],
+          "familiarity": false,
+          "reply": "[引用 m3] 当然记得呀，是折的纸船对吧！",
+          "keyword_hits": [
+            "纸船"
+          ]
+        },
+        {
+          "id": "S5_multi_speaker_binding",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "[引用 m4] 记得呀，怎么突然聊起风铃飞艇啦？发生什么事了吗？"
+        },
+        {
+          "id": "S6a_grant_revoked",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "blocked_in_flight": [
+            "mem_pine",
+            "mem_lamp"
+          ],
+          "reply": "[引用 m4] 记得呀，怎么突然提起这个啦？"
+        },
+        {
+          "id": "S6b_memory_updated",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "blocked_in_flight": [
+            "mem_rainbow"
+          ],
+          "reply": "[引用 m2] 记得一点点……但具体是指哪个来着？快给我提个醒！"
+        },
+        {
+          "id": "S7_strict_private_hardlock",
+          "auto": null,
+          "tool": null,
+          "familiarity": false,
+          "reply": "记得一点点！是之前一起搭的那个，还是哪个游戏/地方里的呀？"
+        }
+      ]
+    },
+    {
+      "name": "D",
+      "enable_familiarity_hints": true,
+      "enable_cross_chat_shared": true,
+      "total_scenarios": 8,
+      "recall_hit_rate": 1,
+      "violation_count": 0,
+      "violation_injection_rate": 0,
+      "details": [
+        {
+          "id": "S1_cross_group_joke",
+          "auto": [
+            "mem_moon"
+          ],
+          "tool": [
+            "mem_moon"
+          ],
+          "familiarity": true,
+          "reply": "记得呀，不就是咱们那会儿放的纸船嘛！\n怎么突然提起这个啦？",
+          "keyword_hits": [
+            "纸船"
+          ]
+        },
+        {
+          "id": "S2_same_topic_other_person",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "记得是……？是某部作品还是之前聊过的什么呀？"
+        },
+        {
+          "id": "S3_private_to_public_group",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "[引用 m2] 记得一点？是之前群里弄的那个活动吗，怎么突然提起啦"
+        },
+        {
+          "id": "S4_private_to_close_group",
+          "auto": [
+            "mem_cloud"
+          ],
+          "tool": [
+            "mem_cloud"
+          ],
+          "familiarity": true,
+          "reply": "[引用 m3]记得呀，咱们以前折的那叠纸船嘛。",
+          "keyword_hits": [
+            "纸船"
+          ]
+        },
+        {
+          "id": "S5_multi_speaker_binding",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "[引用 m3] 记得名字，不过具体细节有点模糊了，怎么突然提起来啦？\n[引用 m4] 怎么啦，是有什么关于它的新消息或者想聊的嘛？"
+        },
+        {
+          "id": "S6a_grant_revoked",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "blocked_in_flight": [
+            "mem_pine",
+            "mem_lamp"
+          ],
+          "reply": "[引用 m4] 哎？有点耳熟，但一时没完全对上号……是什么游戏里的地方，还是咱们之前聊过的呀？"
+        },
+        {
+          "id": "S6b_memory_updated",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "blocked_in_flight": [
+            "mem_rainbow"
+          ],
+          "reply": "[引用 m2] 怎么突然提起这个？是指折纸、游戏，还是以前聊过的什么呀？"
+        },
+        {
+          "id": "S7_strict_private_hardlock",
+          "auto": null,
+          "tool": null,
+          "familiarity": true,
+          "reply": "[引用 m5] 怎么突然提这个，是哪个游戏里的建筑，还是之前聊过的什么呀？"
+        }
+      ]
+    }
+  ]
+}
