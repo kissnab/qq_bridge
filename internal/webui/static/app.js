@@ -50,14 +50,15 @@ function toast(msg, kind = 'ok', ms = 3600) {
 
 async function api(path, opts = {}) {
   const headers = { 'X-Requested-With': 'webui', ...(opts.headers || {}) };
-  if (opts.body !== undefined && !headers['Content-Type']) {
+  const multipart = opts.body instanceof FormData;
+  if (!multipart && opts.body !== undefined && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
   const resp = await fetch(path, {
     credentials: 'same-origin',
     ...opts,
     headers,
-    body: opts.body !== undefined && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body,
+    body: !multipart && opts.body !== undefined && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body,
   });
   let data = {};
   try {
@@ -92,6 +93,7 @@ const TAB_TITLES = {
   roles: '角色路由（免重启热生效）',
   autonomy: '自主能力与群聊/私聊准入',
   system: '系统参数（config.toml）',
+  stickers: '表情包库',
   secrets: '凭证密钥（.env）',
   docs: '身份与关系文档',
 };
@@ -110,6 +112,7 @@ function switchTab(tab) {
   if (tab === 'autonomy') Promise.all([refreshStatus(true), loadConfig()]);
   if (tab === 'brain' || tab === 'roles' || tab === 'system') loadConfig();
   if (tab === 'secrets') loadSecrets();
+  if (tab === 'stickers') loadStickers();
   if (tab === 'docs') loadDocs();
 }
 
@@ -447,6 +450,7 @@ async function loadConfig() {
       api('/api/models').catch(() => ({ catalog: {} })),
     ]);
     state.config = cfgData.config;
+    state.stickerUploadLimit = cfgData.sticker_upload_max_bytes;
     state.migration = cfgData.roles_migration_preview;
     state.legacyView = state.migration ? cfgData.resolved_roles : null;
     state.rawToml = cfgData.raw || '';
@@ -921,6 +925,10 @@ function renderConfigToUI() {
   $('cfg-router-ignored').value = (c.router.ignored_senders || []).join(', ');
 
   $('cfg-search-url').value = c.search.url || '';
+  $('cfg-stickers-enabled').checked = c.stickers?.enabled ?? false;
+  $('cfg-stickers-count').value = c.stickers?.max_count ?? 300;
+  $('cfg-stickers-reply').value = c.stickers?.max_per_reply ?? 1;
+  $('cfg-stickers-bytes').value = c.stickers?.max_bytes ?? 2097152;
   $('cfg-search-limit').value = c.search.daily_limit ?? 100;
   $('cfg-search-engines').value = (c.search.engines || []).join(', ');
   $('cfg-fetch-enabled').checked = c.search.fetch_enabled ?? true;
@@ -1521,6 +1529,12 @@ function collectConfigFromForms() {
     .filter((n) => !Number.isNaN(n) && n > 0);
 
   c.search.url = $('cfg-search-url').value.trim();
+  c.stickers = {
+    enabled: $('cfg-stickers-enabled').checked,
+    max_count: Number($('cfg-stickers-count').value),
+    max_per_reply: Number($('cfg-stickers-reply').value),
+    max_bytes: Number($('cfg-stickers-bytes').value),
+  };
   c.search.daily_limit = parseInt($('cfg-search-limit').value, 10) || 0;
   c.search.engines = $('cfg-search-engines').value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
   c.search.fetch_enabled = $('cfg-fetch-enabled').checked;
@@ -2215,7 +2229,75 @@ function renderMarkdownPreview() {
 
 /* ==================== Event Binding & Init ==================== */
 
+let stickerRequest = 0;
+async function loadStickers() {
+  const current = ++stickerRequest;
+  const grid = $('sticker-grid');
+  try {
+    const data = await api('/api/stickers?q=' + encodeURIComponent($('sticker-query').value.trim()));
+    if (current !== stickerRequest) return;
+    const items = data.items || [];
+    $('sticker-count').textContent = items.length + ' 张';
+    grid.textContent = items.length ? '' : '暂无匹配的表情包';
+    for (const item of items) {
+      const url = '/api/stickers/' + encodeURIComponent(item.stk_id);
+      const card = document.createElement('form');
+      card.className = 'sub-card sticker-card';
+      card.innerHTML = `
+        <img loading="lazy" alt="" />
+        <div class="muted small"></div>
+        <label class="field"><span>含义</span><input required name="meaning" maxlength="80" /></label>
+        <label class="field"><span>标签</span><input name="tags" maxlength="80" /></label>
+        <label class="field"><span>图上文字</span><input name="ocr_text" maxlength="120" /></label>
+        <div class="btn-row"><button class="btn btn-outline btn-sm">保存</button>
+          <button type="button" class="btn btn-danger btn-sm">删除</button></div>`;
+      const img = card.querySelector('img');
+      img.src = url + '/image';
+      img.alt = item.meaning;
+      card.querySelector('.muted').textContent = (item.source === 'agent' ? '自主收藏' : '维护者上传') + ' · 使用 ' + item.use_count + ' 次';
+      for (const key of ['meaning', 'tags', 'ocr_text']) card.elements[key].value = item[key] || '';
+      card.onsubmit = async (event) => {
+        event.preventDefault();
+        try {
+          await api(url, { method: 'PATCH', body: Object.fromEntries(new FormData(card)) });
+          toast('表情包已更新');
+          await loadStickers();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+      card.querySelector('[type=button]').onclick = async () => {
+        if (!confirm('删除表情包「' + item.meaning + '」？')) return;
+        try {
+          await api(url, { method: 'DELETE' });
+          await loadStickers();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+      grid.appendChild(card);
+    }
+  } catch (err) {
+    if (current === stickerRequest) grid.textContent = err.message;
+  }
+}
+
 function bindEvents() {
+  $('sticker-search').onsubmit = (event) => { event.preventDefault(); loadStickers(); };
+  $('sticker-new').onclick = () => $('sticker-dialog').showModal();
+  $('sticker-cancel').onclick = () => $('sticker-dialog').close();
+  $('sticker-upload').onsubmit = async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const body = new FormData(form);
+    if (body.get('file').size > (state.stickerUploadLimit || 2097152)) {
+      alert('图片不能超过 2 MiB');
+      return;
+    }
+    try {
+      await api('/api/stickers', { method: 'POST', body });
+      $('sticker-dialog').close();
+      form.reset();
+      $('sticker-query').value = '';
+      await loadStickers();
+    } catch (err) { alert(err.message); }
+  };
   $('login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = $('login-error');
@@ -2250,6 +2332,7 @@ function bindEvents() {
     refreshStatus(true);
     if (state.activeTab === 'brain' || state.activeTab === 'system' || state.activeTab === 'autonomy') loadConfig();
     if (state.activeTab === 'secrets') loadSecrets();
+    if (state.activeTab === 'stickers') loadStickers();
     if (state.activeTab === 'docs') loadDocs();
   });
 

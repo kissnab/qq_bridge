@@ -2,6 +2,7 @@ package ctxbuild
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -204,5 +205,57 @@ func TestFaceRenderFallback(t *testing.T) {
 	}
 	if got := plainBody(&r, m); got != "[表情：斜眼笑][表情：汪汪][表情]" {
 		t.Fatalf("plainBody=%q", got)
+	}
+}
+
+func TestStickerCacheAndGuide(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := DefaultConfig()
+	cfg.IdentityPath = filepath.Join(dir, "identity")
+	if err := os.WriteFile(cfg.IdentityPath, []byte("你好"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b := New(db, cfg, core.Identity{}, nil)
+	off, h1, _, err := b.SystemFor(false)
+	if err != nil || strings.Contains(string(off), "sticker_") {
+		t.Fatal(err, string(off))
+	}
+	on, h2, _, err := b.SystemForChat(true, 1)
+	if err != nil || !strings.Contains(string(on), "sticker_save") || h1 == h2 {
+		t.Fatal(err, string(on))
+	}
+	err = db.Write(ctx, func(tx *store.Tx) error {
+		if err := store.Insert(ctx, tx, &store.Media{ID: "med_1", Kind: "image", SHA256: "abc"}); err != nil {
+			return err
+		}
+		if err := store.Insert(ctx, tx, &store.MediaRef{MsgSeq: 1, MedID: "med_1", State: "saved"}); err != nil {
+			return err
+		}
+		return store.Insert(ctx, tx, &store.Sticker{ID: "stk_1", SHA256: "abc", Meaning: "开心", SourceChat: "qq:g:999"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newSource(ctx, db, b.mediaSource(), time.Now())
+	src.stickers = map[MediaRefKey]store.StickerMatch{}
+	src.preloadMedia([]int64{1})
+	for _, typ := range []string{"image", "mface", "sticker"} {
+		m := store.Message{Seq: 1, Segments: []core.Segment{{Type: typ, Data: map[string]any{"meaning": "开心"}}}}
+		for _, vision := range []bool{true, false} {
+			r := renderer{b: b, src: src, visionEnabled: vision}
+			want := "[表情包：开心]"
+			if vision && typ != "sticker" {
+				want = "[已收藏表情包 stk_1：开心，m1#0]"
+			}
+			if got, _ := r.body(m); got != want {
+				t.Fatal(typ, got)
+			}
+		}
 	}
 }

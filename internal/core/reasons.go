@@ -209,6 +209,10 @@ func init() {
 		"SEND_SUSPECT_RELEASED", "可靠证据后解除隔离",
 		"SEND_DEP_CANCELLED", "依赖的消息没有送达，取消",
 		"SEND_BLOCKED_LEAK", "最后的泄漏检查命中",
+		"STICKER_SAVED", "表情包已收藏",
+		"STICKER_DELETED", "表情包已删除",
+		"STICKER_NOT_FOUND", "表情包不存在或不可用",
+		"STICKER_LIMITED", "表情包未启用或超限",
 		"SEND_STAGED", "回复写入待发消息",
 		"SEND_LONG_IMAGE_FAILED", "文转图失败或放不下两张，改用合并转发",
 	)

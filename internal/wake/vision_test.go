@@ -15,6 +15,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/ctxbuild"
 	"github.com/kissnab/claude_bridge/internal/gateway"
 	"github.com/kissnab/claude_bridge/internal/media"
 	"github.com/kissnab/claude_bridge/internal/store"
@@ -41,7 +42,7 @@ func TestWakeTextOnlyModelDegradesImageAndExcludesViewImageTool(t *testing.T) {
 	// 2) 网关开放并传给驱动的工具列表包含 history_search 且不包含 view_image。
 	f := setup(t, ok("我看不到图呀"))
 	gw := gateway.New(f.db, nil, nil)
-	gw.Register(stubToolProvider{names: []string{"history_search", "view_image"}})
+	gw.Register(stubToolProvider{names: []string{"history_search", "view_image", "sticker_search", "sticker_save", "sticker_delete"}})
 	f.o.d.Gateway = gw
 
 	// 配置纯文本 DeepSeek 端点并设为活动大脑
@@ -105,6 +106,9 @@ func TestWakeTextOnlyModelDegradesImageAndExcludesViewImageTool(t *testing.T) {
 	f.brain.mu.Unlock()
 
 	prompt := string(spec.Prompt)
+	if spec.MaxStickers != 0 || strings.Contains(string(spec.SystemPrompt), "sticker_") || strings.Contains(strings.Join(spec.Tools, " "), "sticker_") {
+		t.Fatal("disabled stickers exposed", spec.Tools)
+	}
 	if !strings.Contains(prompt, "[图片（当前模式暂不能看图）]") {
 		t.Fatalf("expected degraded image notice in prompt, got:\n%s", prompt)
 	}
@@ -152,7 +156,7 @@ func TestCollectInlineMFace(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := store.Wake{Chat: f.chat, RangeToSeq: seq}
-	if imgs, tokens := f.o.collectInlineImages(f.ctx, w, nil, "api:test", true); len(imgs) != 0 || tokens != 0 {
+	if imgs, tokens := f.o.collectInlineImages(f.ctx, w, nil, "api:test", true, nil); len(imgs) != 0 || tokens != 0 {
 		t.Fatal("inlined missing file", imgs, tokens)
 	}
 	file, err := os.Create(svc.Path(med))
@@ -166,7 +170,11 @@ func TestCollectInlineMFace(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	imgs, tokens := f.o.collectInlineImages(f.ctx, w, nil, "api:test", true)
+	imgs, tokens := f.o.collectInlineImages(f.ctx, w, nil, "api:test", true, nil)
+	known := map[ctxbuild.MediaRefKey]store.StickerMatch{{Seq: seq, SegIdx: idx}: {ID: "stk_1"}}
+	if cached, n := f.o.collectInlineImages(f.ctx, w, nil, "api:test", true, known); len(cached) != 0 || n != 0 {
+		t.Fatal("already explained sticker was inlined")
+	}
 	if len(imgs) != 1 || imgs[0].Ref != fmt.Sprintf("m%d#%d", seq, idx) || imgs[0].MedID != med.ID ||
 		len(imgs[0].Data) == 0 || tokens <= 0 || tokens != imgs[0].EstTokens {
 		t.Fatal(imgs, tokens)

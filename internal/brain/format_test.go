@@ -132,3 +132,25 @@ func TestParseQuoteWithExcerptAndLeakGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestStickerReply(t *testing.T) {
+	r := DefaultRules()
+	opt := ParseOptions{Refs: refs{"m3": 3}}
+	for _, line := range []string{"[表情包 stk_a-B_1]", "【表情包 stk_a-B_1】"} {
+		if got, err := Parse(line, opt, r); err == nil || len(got.Messages) != 0 || len(got.Notes) != 1 {
+			t.Fatal(got, err)
+		}
+		on := r
+		on.MaxStickers = 1
+		got, err := Parse("[引用 m3] "+line+"\n好呀\n"+line, opt, on)
+		if err != nil || len(got.Messages) != 2 || got.Messages[0] != (ReplyMessage{StickerID: "stk_a-B_1", QuoteOf: 3}) ||
+			got.Messages[1].Text != "好呀" || len(got.Notes) != 1 || got.Notes[0] != "STICKER_LIMITED" {
+			t.Fatal(got, err)
+		}
+		for _, bad := range []string{line+"正文", "正文"+line, "1\n2\n3\n4\n5\n"+line, "[长文]\n"+line+"\n[/长文]"} {
+			if got, err := Parse(bad, opt, on); err == nil {
+				t.Fatal(bad, got)
+			}
+		}
+	}
+}

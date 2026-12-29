@@ -19,6 +19,13 @@ import (
 	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
+type StickerSender interface {
+	LoadForSend(context.Context, string) (store.Sticker, []byte, error)
+	MarkUsed(context.Context, string)
+}
+
+func (s *Sender) SetStickers(lib StickerSender) { s.stickers = lib }
+
 // SentNotifier 是 02 的回调：她的一条回复发出时调用一次（06 §5.4、02 §2）。
 type SentNotifier interface {
 	OnSent(ctx context.Context, chat core.ChatKey, outID, wakeKind string, sentAt time.Time)
@@ -75,7 +82,30 @@ func (s *Sender) Stage(ctx context.Context, tx *store.Tx, in wake.StageInput) (i
 	if in.Reply.Silent {
 		return 0, nil
 	}
+	for _, note := range in.Reply.Notes {
+		if note == "STICKER_LIMITED" {
+			if err := tx.InsertDecision(ctx, store.Decision{At: now, Module: "06", SubjectType: "attempt", SubjectID: in.Att, Outcome: "skipped", Reason: "STICKER_LIMITED"}); err != nil {
+				return 0, err
+			}
+		}
+	}
 	for _, m := range in.Reply.Messages {
+		if m.StickerID != "" {
+			_, ok, err := store.Get[store.Sticker](ctx, tx, "stk_id = ?", m.StickerID)
+			if err != nil {
+				return 0, err
+			}
+			if !ok || s.stickers == nil {
+				if err := tx.InsertDecision(ctx, store.Decision{At: now, Module: "06", SubjectType: "attempt", SubjectID: in.Att, Outcome: "skipped", Reason: "STICKER_NOT_FOUND"}); err != nil {
+					return 0, err
+				}
+				continue
+			}
+			if err := add("sticker", m.StickerID, "", m.QuoteOf); err != nil {
+				return 0, err
+			}
+			continue
+		}
 		if err := add("text", m.Text, "", m.QuoteOf); err != nil {
 			return 0, err
 		}
@@ -246,13 +276,27 @@ func (s *Sender) replyPayload(ctx context.Context, o store.Outbox, text string, 
 	var msg []map[string]any
 	var segs []core.Segment
 	if o.QuoteSeq != 0 {
-		if q, ok, _ := store.Get[store.Message](ctx, s.db, "msg_seq = ?", o.QuoteSeq); ok && q.Chat == o.Chat && q.PlatformID != "" {
+		if q, ok, _ := store.Get[store.Message](ctx, s.db, "msg_seq = ?", o.QuoteSeq); ok && q.Chat == o.Chat && q.PlatformID != "" && q.RecalledAt.IsZero() {
 			msg = append(msg, map[string]any{"type": "reply", "data": map[string]any{"id": q.PlatformID}})
 			segs = append(segs, core.Segment{Type: "reply", Data: map[string]any{"platform_id": q.PlatformID}})
 		}
 	}
-	msg = append(msg, map[string]any{"type": "text", "data": map[string]any{"text": text}})
-	segs = append(segs, core.Segment{Type: "text", Data: map[string]any{"text": text}})
+	if o.Kind == "sticker" {
+		if s.stickers == nil {
+			return "", nil, nil
+		}
+		stk, b, err := s.stickers.LoadForSend(ctx, o.Text)
+		if err != nil || len(b) == 0 {
+			return "", nil, nil
+		}
+		msg = append(msg, map[string]any{"type": "image", "data": map[string]any{
+			"file": "base64://" + base64.StdEncoding.EncodeToString(b), "sub_type": 1,
+		}})
+		segs = append(segs, core.Segment{Type: "sticker", Data: map[string]any{"stk_id": stk.ID, "meaning": stk.Meaning}})
+	} else {
+		msg = append(msg, map[string]any{"type": "text", "data": map[string]any{"text": text}})
+		segs = append(segs, core.Segment{Type: "text", Data: map[string]any{"text": text}})
+	}
 	action, params := "send_private_msg", map[string]any{"user_id": target, "message": msg}
 	if typ == core.ChatGroup {
 		action, params = "send_group_msg", map[string]any{"group_id": target, "message": msg}

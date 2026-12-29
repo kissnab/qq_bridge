@@ -36,9 +36,11 @@ import (
 	"github.com/kissnab/claude_bridge/internal/replay"
 	"github.com/kissnab/claude_bridge/internal/router"
 	"github.com/kissnab/claude_bridge/internal/scheduler"
+	"github.com/kissnab/claude_bridge/internal/sticker"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/tools"
 	toolsmedia "github.com/kissnab/claude_bridge/internal/tools/media"
+	toolssticker "github.com/kissnab/claude_bridge/internal/tools/sticker"
 	"github.com/kissnab/claude_bridge/internal/usage"
 	"github.com/kissnab/claude_bridge/internal/visibility"
 	"github.com/kissnab/claude_bridge/internal/wake"
@@ -82,6 +84,7 @@ type App struct {
 	Digest *digest.Service
 	// Media 保存收到的图片（10）
 	Media *media.Service
+	Stickers *sticker.Service
 	// Memory 是长期记忆与公开授权（07）
 	Memory *memory.Service
 	Reflect *review.Service
@@ -173,6 +176,8 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Ingest = ingest.New(ingest.Deps{DB: db, OnEpochChanged: a.Autonomy.OnEpochChanged, Channel: a.Client, Identity: id, Config: cfg, Media: a.Media, Log: log})
 	a.Sender = output.New(db, a.Client, a.Ingest, id, cfg, nil, log)
 	a.Sender.Active = a.Autonomy
+	a.Stickers = sticker.New(db, filepath.Join(cfg.Paths.Data, "stickers"), a.Media, cfg.Stickers, nil, log)
+	a.Sender.SetStickers(a.Stickers)
 	// 06 §4.2：文转图。字体缺失时只记日志，长内容改用合并转发（AC-06-09）
 	if ti, err := output.NewTextImage(cfg.Send.FontRegular, cfg.Send.FontBold); err != nil {
 		log.Warn("文转图的字体不可用，长内容将用合并转发", "err", err)
@@ -184,6 +189,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Ingest.SetAlerts(a.Alerter)
 	a.Status = ops.NewStatusWriter(db, p.Status, nil, log)
 	a.Ops = ops.New(db, a.Ingest, a.Alerter, a.Sender, a.Status, id, cfg, nil, log)
+	a.Ops.RegisterStickers(a.Stickers)
 	approvals := &ingest.Approvals{Processor: a.Ingest, Client: a.Client, Sched: a.Sched}
 	approvals.Register()
 	if cfg.Autonomy.Enabled && cfg.Autonomy.ApprovalEnabled {
@@ -276,6 +282,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	chatKinds := append(wake.ChatKinds(), wake.KindCheck.Name, wake.KindPlan.Name, wake.KindBrief.Name)
 	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: chatKinds, Web: searcher(cfg, db, a.Alerter),
 		WebFetch: fetcher(cfg, db, httpsProxy, noProxy), Media: a.Media, Memory: a.Memory})...)
+	a.Gateway.Register(toolssticker.Provider{Library: a.Stickers, Kinds: wake.ChatKinds()})
 	a.Gateway.Register(toolsmedia.VideoProvider{V: a.Media, Kinds: wake.ChatKinds()})
 	var gwURL string
 	if a.gwLn, gwURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
@@ -408,6 +415,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Runtime.SetHooks(func(from, to wake.RuntimeSnapshot) {
 		ctx := context.Background()
 		prev, next := from.Config(), to.Config()
+		a.Stickers.SetConfig(next.Stickers)
 		refreshDisclosurePolicy(ctx, next.MemoryDisclosure)
 		a.Ledger.SetPriorityGuardEnabled(next.Autonomy.Enabled)
 		if err := a.Autonomy.ApplyHotConfig(ctx, next); err != nil {

@@ -56,6 +56,9 @@
         <button class="nav-item" data-tab="autonomy">
           <span class="nav-icon">◎</span><span>自主与准入</span>
         </button>
+        <button class="nav-item" data-tab="stickers">
+          <span class="nav-icon">☺</span><span>表情包库</span>
+        </button>
         <button class="nav-item" data-tab="system">
           <span class="nav-icon">⚙</span><span>系统参数</span>
         </button>
@@ -658,6 +661,32 @@
         </section>
 
         <!-- Tab 4: 系统参数 -->
+        <section id="tab-stickers" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div><h3>表情包库 <span id="sticker-count" class="muted small"></span></h3>
+                <p class="muted small">收藏可跨群和私聊使用。只上传通用表情包，请勿上传真人照片、聊天截图或隐私图片。</p>
+              </div>
+              <button class="btn btn-primary" id="sticker-new">上传表情包</button>
+            </div>
+            <form id="sticker-search" class="btn-row">
+              <input type="search" id="sticker-query" placeholder="搜索含义、标签或图上文字" maxlength="120" aria-label="搜索表情包" />
+              <button class="btn btn-outline">搜索</button>
+            </form>
+            <div id="sticker-grid" class="sticker-grid"></div>
+          </div>
+          <dialog id="sticker-dialog">
+            <form id="sticker-upload" class="stack-lg">
+              <h3>上传通用表情包</h3>
+              <label class="field"><span>PNG、JPEG、GIF 或 WebP，最大 2 MiB</span><input type="file" name="file" required accept="image/png,image/jpeg,image/gif,image/webp" /></label>
+              <label class="field"><span>含义</span><input name="meaning" maxlength="80" required /></label>
+              <label class="field"><span>标签（逗号分隔）</span><input name="tags" maxlength="80" /></label>
+              <label class="field"><span>图上文字</span><input name="ocr_text" maxlength="120" /></label>
+              <div class="btn-row"><button type="button" id="sticker-cancel" class="btn btn-outline">取消</button><button class="btn btn-primary">上传</button></div>
+            </form>
+          </dialog>
+        </section>
+
         <section id="tab-system" class="tab-panel">
           <div class="card">
             <div class="card-header">
@@ -676,6 +705,16 @@
             </div>
 
             <div id="sys-form-wrap" class="stack-lg">
+              <div class="sub-card">
+                <h4>表情包收藏夹（[stickers]）</h4>
+                <p class="muted small">保存后免重启生效。开启后可识别收藏的表情包，并在互动聊天中收藏和发送。</p>
+                <div class="form-grid-3">
+                  <label class="checkbox-row"><input type="checkbox" id="cfg-stickers-enabled" /> 启用表情包</label>
+                  <label class="field"><span>收藏上限（张）</span><input id="cfg-stickers-count" type="number" min="1" max="2000" /></label>
+                  <label class="field"><span>单次回复上限（张）</span><input id="cfg-stickers-reply" type="number" min="1" max="3" /></label>
+                  <label class="field"><span>单图大小上限（字节）</span><input id="cfg-stickers-bytes" type="number" min="65536" max="4194304" /></label>
+                </div>
+              </div>
               <div class="sub-card">
                 <h4>身份与点名（[identity]）</h4>
                 <div class="form-grid-3">

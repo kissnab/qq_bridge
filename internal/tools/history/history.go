@@ -69,7 +69,7 @@ func (p Provider) run(ctx context.Context, c gateway.Call) (gateway.Result, erro
 			return gateway.Result{}, gateway.ArgError{Msg: "参数不是有效的 JSON"}
 		}
 	}
-	spec := ctxbuild.HistorySpec{Att: c.Att, Manifest: c.Manifest, TcID: c.ID, Chat: c.Chat, Query: strings.TrimSpace(a.Query), Limit: a.Limit, VisionEnabled: c.VisionEnabled}
+	spec := ctxbuild.HistorySpec{StickersEnabled: c.StickersEnabled, Att: c.Att, Manifest: c.Manifest, TcID: c.ID, Chat: c.Chat, Query: strings.TrimSpace(a.Query), Limit: a.Limit, VisionEnabled: c.VisionEnabled}
 	if c.Kind == "reflection_main" && c.Audience.Kind == "reflection" {
 		if a.Chat == "" && a.Ref == "" {
 			return gateway.Result{}, gateway.ArgError{Msg: "复盘查证必须提供 chat（原样复制摘要中的 qq:g:... 或 qq:p:...）或 ref（单条消息编号如 m1234）"}

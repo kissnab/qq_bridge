@@ -262,6 +262,7 @@ func (r *RuntimeStore) change(ctx context.Context, target string, overrides Mode
 		hot.Autonomy = cfg.Autonomy
 		hot.Autonomy.ApprovalEnabled = r.cfg.Autonomy.ApprovalEnabled
 		hot.Autonomy.ApprovalExpireDays = r.cfg.Autonomy.ApprovalExpireDays
+		hot.Stickers = cfg.Stickers
 		hot.Schedule = cfg.Schedule
 		hot.MemoryDisclosure = cfg.MemoryDisclosure
 		hot.Reflect.SummaryExtractMemories = cfg.Reflect.SummaryExtractMemories

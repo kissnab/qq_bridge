@@ -25,7 +25,7 @@ var chatTools = []string{
 	"memory_search", "memory_save", "memory_grant_request", "memory_grant_confirm", "memory_grant_revoke", "note_save",
 }
 
-var interactiveTools = append(chatTools, "view_video")
+var interactiveTools = append(chatTools, "view_video", "sticker_search", "sticker_save", "sticker_delete")
 
 // ChatKinds 是聊天唤醒的类型名，工具登记时用。
 func ChatKinds() []string { return []string{KindPrivate.Name, KindMention.Name, KindFollowUp.Name} }

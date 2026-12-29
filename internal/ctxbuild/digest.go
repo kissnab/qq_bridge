@@ -92,6 +92,7 @@ func (b *Builder) SetDigester(d Digester) { b.dig = d }
 
 // Plan 是取舍的结果，交给 Digest 和 Compose。
 type Plan struct {
+	StickerMatches map[MediaRefKey]store.StickerMatch // 已有释义的图无需首轮自动内联
 	EstTokens  int64 // 估算的正文大小；需要概要时概要区段按上限计入
 	NeedDigest bool  // 需要生成或复用积压概要：调用方在主运行预留之后调用 Digest
 
@@ -137,8 +138,16 @@ type digestPlan struct {
 // plainBody 把消息段写成一行文字，给整理模型看（04 §4.7.4）。不带标签和消息编号。
 func plainBody(r *renderer, m store.Message) string {
 	var b strings.Builder
-	for _, s := range m.Segments {
+	for idx, s := range m.Segments {
+		if s.Type == "image" || s.Type == "mface" {
+			if match, ok := r.src.sticker(m, idx); ok {
+				b.WriteString("[表情包：" + match.Meaning + "]")
+				continue
+			}
+		}
 		switch s.Type {
+		case "sticker":
+			b.WriteString("[表情包：" + fmt.Sprint(s.Data["meaning"]) + "]")
 		case "text":
 			b.WriteString(fmt.Sprint(s.Data["text"]))
 		case "at":

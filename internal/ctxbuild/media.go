@@ -103,3 +103,14 @@ func (s *source) forwardFile(m store.Message, ownerID string) (MediaState, strin
 	}
 	return MediaState(ref.State), ref.MedID
 }
+
+func (s *source) sticker(m store.Message, idx int) (store.StickerMatch, bool) {
+	if s == nil || s.stickers == nil || !m.RecalledAt.IsZero() {
+		return store.StickerMatch{}, false
+	}
+	if !s.mediaLoaded[m.Seq] {
+		s.preloadMedia([]int64{m.Seq})
+	}
+	match, ok := s.stickers[MediaRefKey{Seq: m.Seq, SegIdx: idx}]
+	return match, ok
+}

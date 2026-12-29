@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +20,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/ops"
+	"github.com/kissnab/claude_bridge/internal/sticker"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/wake"
 )
@@ -975,5 +979,91 @@ func TestMemoryDisclosureConfigRoundTrip(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatal(string(body))
 		}
+	}
+}
+
+func TestStickerAPI(t *testing.T) {
+	srv, ts, root := setupTestWebUI(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db, err := store.Open(ctx, filepath.Join(root, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := config.Defaults()
+	o := ops.New(db, nil, nil, nil, fakeStatusSource{}, core.Identity{}, cfg, nil, nil)
+	dir := filepath.Join(root, "data", "stickers")
+	o.RegisterStickers(sticker.New(db, dir, nil, cfg.Stickers, nil, nil))
+	done := make(chan error, 1)
+	go func() { done <- o.ServeCtl(ctx, srv.sockPath(), fakeStatusSource{}) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(srv.sockPath()); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ctl.sock timeout")
+		}
+		time.Sleep(10*time.Millisecond)
+	}
+	url := ts.URL+"/api/stickers"
+	auth := map[string]string{"Authorization": "Bearer "+srv.Token()}
+	var img, body bytes.Buffer
+	if err := png.Encode(&img, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("file", "../test.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Write(img.Bytes())
+	form.WriteField("meaning", "开心")
+	form.WriteField("tags", "笑")
+	form.Close()
+	req, err := http.NewRequest("POST", url, &body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	req.Header.Set("Authorization", auth["Authorization"])
+	res, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var result ops.StickerCtlResponse
+	if err := json.NewDecoder(res.Body).Decode(&result); err != nil || !result.OK || result.Item == nil || result.Item.Source != "maintainer" {
+		t.Fatal(result, err)
+	}
+	if files, _ := filepath.Glob(filepath.Join(dir, ".upload-*")); len(files) != 0 {
+		t.Fatal(files)
+	}
+	path := url+"/"+result.Item.ID
+	if resp, _ := doReq(t, "GET", path+"/image", nil, nil, nil); resp.StatusCode != 401 {
+		t.Fatal(resp.StatusCode)
+	}
+	if resp, data := doReq(t, "GET", path+"/image", nil, auth, nil); resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "image/png" || !bytes.Equal(data, img.Bytes()) {
+		t.Fatal(resp.StatusCode, string(data))
+	}
+	if resp, data := doReq(t, "PATCH", path, map[string]string{"meaning":"新含义", "tags":"test", "ocr_text":"hi"}, auth, nil); resp.StatusCode != 200 {
+		t.Fatal(string(data))
+	}
+	if resp, data := doReq(t, "PATCH", path, map[string]string{"ocr_text": "hello"}, auth, nil); resp.StatusCode != 200 || !strings.Contains(string(data), "新含义") {
+		t.Fatal(string(data))
+	}
+	if resp, data := doReq(t, "GET", url+"?q=test", nil, auth, nil); resp.StatusCode != 200 || !strings.Contains(string(data), "新含义") || strings.Contains(string(data), "source_chat") {
+		t.Fatal(string(data))
+	}
+	if resp, data := doReq(t, "DELETE", path, nil, auth, nil); resp.StatusCode != 200 {
+		t.Fatal(string(data))
+	}
+	if resp, _ := doReq(t, "GET", path+"/image", nil, auth, nil); resp.StatusCode != 404 {
+		t.Fatal(resp.StatusCode)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

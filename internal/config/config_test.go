@@ -349,3 +349,23 @@ func TestFetchConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestStickersConfig(t *testing.T) {
+	cfg := baseValidConfig()
+	if cfg.Stickers != (StickersConfig{MaxCount: 300, MaxBytes: 2<<20, MaxPerReply: 1}) {
+		t.Fatal(cfg.Stickers)
+	}
+	for _, c := range []StickersConfig{
+		{true, 0, 65536, 1}, {true, 2001, 65536, 1}, {true, 1, 65535, 1},
+		{true, 1, (4<<20)+1, 1}, {true, 1, 65536, 0}, {true, 1, 65536, 4},
+	} {
+		cfg.Stickers = c
+		if cfg.Validate() == nil {
+			t.Fatal(c)
+		}
+	}
+	cfg.Stickers = StickersConfig{true, 2000, 4<<20, 3}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

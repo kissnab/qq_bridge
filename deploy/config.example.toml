@@ -75,6 +75,13 @@ url = "ws://llbot:3001"    # 默认对接 llbot；若用 napcat 改为 ws://napc
 # max_messages = 300
 # max_age = "24h"
 
+# 表情包收藏夹支持热更新。开启后可在群聊与私聊间共用通用表情包。
+[stickers]
+enabled = false
+max_count = 300
+max_bytes = 2097152
+max_per_reply = 1
+
 [reflect]
 daily_brief_to_maintainer = false
 # enabled = true

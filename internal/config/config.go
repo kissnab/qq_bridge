@@ -305,8 +305,17 @@ type ScheduleConfig struct {
 	FreeTimeSlots      []string `toml:"free_time_slots" json:"free_time_slots"`
 }
 
+// StickersConfig 控制表情包收藏与发送，整段支持热更新。
+type StickersConfig struct {
+	Enabled     bool  `toml:"enabled" json:"enabled"`
+	MaxCount    int   `toml:"max_count" json:"max_count"`
+	MaxBytes    int64 `toml:"max_bytes" json:"max_bytes"`
+	MaxPerReply int   `toml:"max_per_reply" json:"max_per_reply"`
+}
+
 // Config 是 config.toml 的全部内容。
 type Config struct {
+	Stickers StickersConfig `toml:"stickers" json:"stickers"`
 	MemoryDisclosure MemoryDisclosureConfig `toml:"memory_disclosure" json:"memory_disclosure"`
 	Autonomy AutonomyConfig `toml:"autonomy" json:"autonomy"`
 	Schedule ScheduleConfig `toml:"schedule" json:"schedule"`
@@ -527,6 +536,7 @@ func Defaults() Config {
 	c.Ops.StatusInterval = dur(30 * time.Second)
 	c.Ops.ReplyMax = 500
 	c.Ops.ConfirmTTL = dur(2 * time.Minute)
+	c.Stickers = StickersConfig{MaxCount: 300, MaxBytes: 2 << 20, MaxPerReply: 1}
 	c.Media.Keep = dur(720 * time.Hour)
 	c.Media.MaxDiskMB = 1024
 	c.Media.MaxEdge = 1024
@@ -750,6 +760,15 @@ func (c Config) Validate() error {
 	if c.OneBot.ActionTimeout.Duration <= 0 {
 		bad("onebot.action_timeout 必须大于 0")
 	}
+	if c.Stickers.MaxCount < 1 || c.Stickers.MaxCount > 2000 {
+		bad("stickers.max_count 必须在 1..2000 之间")
+	}
+	if c.Stickers.MaxBytes < 64<<10 || c.Stickers.MaxBytes > 4<<20 {
+		bad("stickers.max_bytes 必须在 65536..4194304 之间")
+	}
+	if c.Stickers.MaxPerReply < 1 || c.Stickers.MaxPerReply > 3 {
+		bad("stickers.max_per_reply 必须在 1..3 之间")
+	}
 	if c.Media.Keep.Duration <= 0 {
 		bad("media.keep 必须大于 0")
 	}
@@ -860,7 +879,7 @@ func (c Config) Validate() error {
 		bad("reflect.export_dir 必须是 data 下的相对目录")
 	}
 	switch strings.Split(r.ExportDir, string(filepath.Separator))[0] {
-	case "run", "agent.db", "wakes", "ws", "claude", "agy", "media", "replay", "status.json":
+	case "run", "agent.db", "wakes", "ws", "claude", "agy", "media", "stickers", "replay", "status.json":
 		bad("reflect.export_dir 与程序数据目录冲突")
 	}
 	if c.Embedding.Timeout.Duration <= 0 {

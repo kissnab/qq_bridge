@@ -3,6 +3,7 @@ package wake
 import (
 	"context"
 	"os"
+	"slices"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -338,4 +339,27 @@ quiet_allow_mentions=true
 		t.Fatal(res)
 	}
 	check(false)
+}
+
+func TestStickerPublicationAndKinds(t *testing.T) {
+	f := setup(t)
+	rt, pair := hotRuntime(t, f)
+	for _, step := range []struct {
+		id, extra string
+		on bool
+	}{{"enable", "[stickers]\nenabled=true\nmax_per_reply=2\n", true}, {"disable", "", false}} {
+		saveHot(t, pair, step.id, hotConfig+extraAPI+step.extra, "first")
+		result := rt.Apply(f.ctx, step.id, false)
+		cfg := rt.Snapshot().Config().Stickers
+		if !result.Applied || result.RestartNeeded || cfg.Enabled != step.on || step.on && cfg.MaxPerReply != 2 {
+			t.Fatal(cfg, result)
+		}
+	}
+	for name, k := range Kinds {
+		for _, tool := range []string{"sticker_search", "sticker_save", "sticker_delete"} {
+			if slices.Contains(k.Tools, tool) != slices.Contains(ChatKinds(), name) {
+				t.Fatal(name, tool)
+			}
+		}
+	}
 }

@@ -16,6 +16,7 @@ var ErrAfterCutoff = errors.New("HIST_AFTER_CUTOFF")
 // HistorySpec 是一次历史查询（04 §7.2）。聊天唤醒中只查当前会话。
 
 type HistorySpec struct {
+	StickersEnabled bool
 	Reflection bool
 	Cutoff, Ref, CutoffAt int64
 	Att, Manifest, TcID string
@@ -145,6 +146,9 @@ func (b *Builder) History(ctx context.Context, spec HistorySpec) (HistoryResult,
 		sort.Slice(ms, func(i, j int) bool { return ms[i].Seq > ms[j].Seq })
 	}
 	src := newSource(ctx, b.db, b.mediaSource(), b.clock.Now())
+	if spec.StickersEnabled {
+		src.stickers = make(map[MediaRefKey]store.StickerMatch)
+	}
 	seqs := make([]int64, 0, len(ms))
 	for _, m := range ms {
 		seqs = append(seqs, m.Seq)

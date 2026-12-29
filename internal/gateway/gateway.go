@@ -46,6 +46,7 @@ type Provider interface {
 
 // Call 是一次调用的上下文。工具只能拿到本次尝试的信息。
 type Call struct {
+	StickersEnabled bool
 	ID            string // tc_id
 	Att, Wak      string
 	Ses           string
@@ -127,6 +128,7 @@ type Reserver interface {
 
 // OpenSpec 是一次尝试的工具范围。
 type OpenSpec struct {
+	StickersEnabled bool
 	Att, Wak, Ses, Manifest string
 	BatID                   string
 	Chat                    core.ChatKey
@@ -440,7 +442,7 @@ func (g *Gateway) call(ctx context.Context, a *attempt, t ToolDef, args json.Raw
 	}
 	res, err := g.run(ctx, t, Call{
 		ID: tc.ID, Att: s.Att, Wak: s.Wak, Ses: s.Ses, BatID: s.BatID, Manifest: s.Manifest,
-		Chat: s.Chat, Kind: s.Kind, Args: args, VisionEnabled: s.VisionEnabled,
+		Chat: s.Chat, Kind: s.Kind, Args: args, VisionEnabled: s.VisionEnabled, StickersEnabled: s.StickersEnabled,
 		Audience: s.Audience, CanWriteBatch: s.CanWriteBatch, WriteFence: s.WriteFence,
 	})
 	if err == nil && ctx.Err() != nil {

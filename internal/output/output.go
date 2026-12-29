@@ -34,6 +34,7 @@ type ActivePolicy interface {
 
 // Sender 按会话顺序发送待发消息，确认送达，并维护系统回声的隔离（06 §2.1、§5）。
 type Sender struct {
+	stickers StickerSender
 	OnReplySentTx func(context.Context, *store.Tx, store.Outbox) error
 	Active ActivePolicy
 	db    *store.DB
@@ -331,6 +332,10 @@ func (s *Sender) sendOne(ctx context.Context, o store.Outbox) {
 	var segs []core.Segment
 	if o.Source == "reply" {
 		action, params, segs = s.replyPayload(ctx, o, text, typ, target)
+		if action == "" {
+			s.finish(ctx, o, store.OutSending, store.OutFailed, "STICKER_NOT_FOUND")
+			return
+		}
 	} else {
 		action, params = "send_private_msg", map[string]any{"user_id": target}
 		if typ == core.ChatGroup {
@@ -386,6 +391,7 @@ func (s *Sender) late(ctx context.Context, o store.Outbox, segs []core.Segment, 
 
 // succeeded：按平台消息 ID 确认（06 §5.6）。消息已由回声写入时只关联；没有时由响应写入。
 func (s *Sender) succeeded(ctx context.Context, o store.Outbox, segs []core.Segment, pid string, late bool) {
+	confirmed := false
 	now := s.clock.Now()
 	err := s.db.Write(ctx, func(tx *store.Tx) error {
 		cur, err := tx.GetOutbox(ctx, o.ID)
@@ -407,9 +413,14 @@ func (s *Sender) succeeded(ctx context.Context, o store.Outbox, segs []core.Segm
 		if err != nil {
 			return err
 		}
-		if o.Kind == "long" { // 回声先到时记录的是图片或转发：改成全文，她以后看到的是自己写的内容（04 §4.2）
+		confirmed = true
+		if o.Kind == "long" || o.Kind == "sticker" { // 回声先到时记录的是图片或转发：改成全文，她以后看到的是自己写的内容（04 §4.2）
 			b, _ := json.Marshal(segs)
-			if _, err := store.Update[store.Message](ctx, tx, map[string]any{"segments_json": string(b), "text": o.Text}, "msg_seq = ?", seq); err != nil {
+			body := o.Text
+			if o.Kind == "sticker" {
+				body = ""
+			}
+			if _, err := store.Update[store.Message](ctx, tx, map[string]any{"segments_json": string(b), "text": body}, "msg_seq = ?", seq); err != nil {
 				return err
 			}
 		}
@@ -430,6 +441,9 @@ func (s *Sender) succeeded(ctx context.Context, o store.Outbox, segs []core.Segm
 	if err != nil {
 		s.log.Error("记录发送成功失败", "out", o.ID, "err", err)
 		return
+	}
+	if confirmed && o.Kind == "sticker" && s.stickers != nil {
+		s.stickers.MarkUsed(ctx, o.Text)
 	}
 	s.noteSent(o.Chat, now)
 	if o.Source == "reply" && s.notifier != nil {

@@ -16,7 +16,7 @@ var allModels = []any{
 	&Message{}, &ForwardNode{}, &PendingRecall{}, &Outbox{}, &Alert{},
 	&UsageRequest{}, &Reservation{}, &Settlement{}, &ProWindow{},
 	&Wake{}, &Attempt{}, &Session{}, &ChatState{}, &Pause{}, &BrainState{}, &BrainRuntime{}, &BrainProviderState{}, &AttemptRun{}, &ReservationRun{}, &Batch{}, &OutboxDep{},
-	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &MediaProbe{}, &MediaSummary{}, &Media{}, &MediaRef{}, &FileRef{}, &ChatDigest{},
+	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &MediaProbe{}, &MediaSummary{}, &Sticker{}, &Media{}, &MediaRef{}, &FileRef{}, &ChatDigest{},
 	&EntityHead{}, &BatchEntity{}, &BatchEntityOp{}, &EntityPublish{}, &MemoryVersion{}, &Memory{}, &SourceLink{}, &GrantRequest{}, &Grant{}, &MemoryVector{}, &MemoryAccess{}, &SelfNoteVersion{}, &SelfNote{},
 	&EpisodeVersion{}, &Episode{}, &MindDocVersion{}, &MindDoc{}, &MindExportState{}, &PersonFamiliarityState{}, &PersonFamiliarityEvent{},
 	&ReflectionRun{}, &DailyStat{},
@@ -26,11 +26,16 @@ var allModels = []any{
 func TestModelsMatchSchema(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
-	if LatestVersion() != 22 {
+	if LatestVersion() != 23 {
 		t.Fatalf("schema %d", LatestVersion())
 	}
 	if !db.w.Migrator().HasIndex(&MediaSummary{}, "media_summaries_last_used") {
 		t.Fatal("missing media_summaries_last_used")
+	}
+	for _, idx := range []string{"stickers_updated", "stickers_last_used"} {
+		if !db.w.Migrator().HasIndex(&Sticker{}, idx) {
+			t.Fatal("missing", idx)
+		}
 	}
 	for _, m := range allModels {
 		want, err := columnsOf(m)
@@ -290,6 +295,43 @@ func TestUpgradeFamiliarityEvolution21(t *testing.T) {
 		}
 		if n, err := Count[PersonFamiliarityEvent](ctx, db, "state='published'"); err != nil || n != 1 {
 			t.Fatal(n, err)
+		}
+		db.Close()
+	}
+}
+
+func TestUpgradeStickers23(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "v22.db")
+	conn, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (&DB{wsql: conn}).migrateTo(ctx, 22); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	conn.Close()
+	for i := range 2 {
+		db, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version, err := db.SchemaVersion(ctx); err != nil || version != 23 {
+			t.Fatal(version, err)
+		}
+		if i == 0 {
+			err = db.Write(ctx, func(tx *Tx) error {
+				return Insert(ctx, tx, &Sticker{ID: "stk_1", SHA256: "hash", Meaning: "笑",
+					CreatedAt: time.UnixMilli(1001), UpdatedAt: time.UnixMilli(1002), LastUsedAt: time.UnixMilli(1003)})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		row, ok, err := Get[Sticker](ctx, db, "stk_id=?", "stk_1")
+		if err != nil || !ok || Ms(row.CreatedAt) != 1001 || Ms(row.UpdatedAt) != 1002 || Ms(row.LastUsedAt) != 1003 {
+			t.Fatal(row, err)
 		}
 		db.Close()
 	}

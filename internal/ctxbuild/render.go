@@ -50,6 +50,7 @@ type nameSource interface {
 	mediaState(m store.Message, segIdx int) MediaState
 	forwardFile(m store.Message, ownerID string) (MediaState, string)
 	segFile(m store.Message, segIdx int) (store.FileRef, bool)
+	sticker(m store.Message, segIdx int) (store.StickerMatch, bool)
 }
 
 type renderer struct {
@@ -143,7 +144,19 @@ func (r *renderer) body(m store.Message) (string, bool) {
 			}
 			return ""
 		}
+		if s.Type == "image" || s.Type == "mface" {
+			if stk, ok := r.src.sticker(m, segIdx); ok {
+				if r.visionEnabled {
+					fmt.Fprintf(&b, "[已收藏表情包 %s：%s，m%d#%d]", esc(stk.ID), esc(stk.Meaning), m.Seq, segIdx)
+				} else {
+					b.WriteString("[表情包：" + esc(stk.Meaning) + "]")
+				}
+				continue
+			}
+		}
 		switch s.Type {
+		case "sticker":
+			b.WriteString("[表情包：" + esc(str("meaning")) + "]")
 		case "text":
 			b.WriteString(esc(str("text")))
 		case "at":

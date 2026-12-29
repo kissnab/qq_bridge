@@ -192,6 +192,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"dialects":         dialectPresets(),
 		"mtime":            mtime,
 		"restart_needed":   s.isRestartNeeded(),
+		"sticker_upload_max_bytes": stickerUploadLimit,
 		"max_output_cap":   config.MaxOutputTokensCap,
 	})
 }

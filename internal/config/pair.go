@@ -266,7 +266,7 @@ func ColdFields(boot, disk Config, before, after Secrets) []string {
 	for i := 0; i < a.NumField(); i++ {
 		name := a.Type().Field(i).Tag.Get("toml")
 		switch name {
-		case "brain", "autonomy", "schedule", "memory_disclosure":
+		case "stickers", "brain", "autonomy", "schedule", "memory_disclosure":
 			continue
 		}
 		if !reflect.DeepEqual(a.Field(i).Interface(), b.Field(i).Interface()) {

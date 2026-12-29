@@ -212,6 +212,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 
 	// 受保护的 API 路由
+	for _, route := range []string{"GET /api/stickers", "POST /api/stickers", "GET /api/stickers/{id}/image", "PATCH /api/stickers/{id}", "DELETE /api/stickers/{id}"} {
+		s.mux.Handle(route, s.requireAuth(http.HandlerFunc(s.handleStickers)))
+	}
 	s.mux.Handle("GET /api/status", s.requireAuth(http.HandlerFunc(s.handleGetStatus)))
 	s.mux.Handle("POST /api/ctl", s.requireAuth(http.HandlerFunc(s.handleCtl)))
 	s.mux.Handle("POST /api/bridge/restart", s.requireAuth(http.HandlerFunc(s.handleRestartBridge)))

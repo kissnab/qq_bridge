@@ -203,6 +203,7 @@ type CtlRequest struct {
 }
 
 type CtlResponse struct {
+	Stickers *StickerCtlResponse `json:"stickers,omitempty"`
 	Publication *wake.PublishResult `json:"publication,omitempty"`
 	Discovery *DiscoveryResult `json:"discovery,omitempty"`
 	Text   string  `json:"text"`
@@ -246,6 +247,12 @@ func (o *Ops) ServeCtl(ctx context.Context, path string, status StatusSource) er
 			} else if len(req.Args) == 2 && (req.Args[0] == "__apply" || req.Args[0] == "__publication") && o.Publication != nil {
 				result := o.Publication(ctx, req.Args[1], req.Args[0] == "__publication")
 				resp.Publication = &result
+			} else if len(req.Args) == 2 && req.Args[0] == "__stickers" && o.stickerCtl != nil {
+				var a StickerCtlRequest
+				if json.Unmarshal([]byte(req.Args[1]), &a) == nil {
+					result := o.stickerCtl(ctx, a)
+					resp.Stickers = &result
+				}
 			} else if len(req.Args) == 2 && req.Args[0] == "__discover_models" && o.Discover != nil {
 				result := o.Discover(ctx, req.Args[1])
 				resp.Discovery = &result

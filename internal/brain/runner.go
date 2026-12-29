@@ -23,6 +23,7 @@ type EngineConfig struct {
 
 // RunSpec 是一次尝试的输入（05 §2.1）。
 type RunSpec struct {
+	MaxStickers int
 	Driver Driver `json:"-"`
 	Provider       string // 显式指定驱动名（"claude" | "antigravity"）
 	Wak, Att       string
@@ -184,7 +185,9 @@ func (e *Engine) Run(ctx context.Context, spec RunSpec) Result {
 		res.Text = text0
 		return res
 	}
-	reply, err := Parse(text0, ParseOptions{Refs: spec.Refs, AllowAttention: spec.AllowAttention, ChineseContext: spec.ChineseContext}, e.cfg.Rules)
+	rules := e.cfg.Rules
+	rules.MaxStickers = spec.MaxStickers
+	reply, err := Parse(text0, ParseOptions{Refs: spec.Refs, AllowAttention: spec.AllowAttention, ChineseContext: spec.ChineseContext}, rules)
 	if err == nil {
 		res.OK, res.Reply = true, reply
 		return res
@@ -230,7 +233,7 @@ func (e *Engine) Run(ctx context.Context, spec RunSpec) Result {
 		res.ErrorClass, res.RetryAt, res.FailedRun = rec1.ErrorClass, rec1.RetryAt, 1
 		return res
 	}
-	reply, err = Parse(text1, ParseOptions{Refs: spec.Refs, AllowAttention: spec.AllowAttention, ChineseContext: spec.ChineseContext}, e.cfg.Rules)
+	reply, err = Parse(text1, ParseOptions{Refs: spec.Refs, AllowAttention: spec.AllowAttention, ChineseContext: spec.ChineseContext}, rules)
 	if err != nil {
 		errors.As(err, &inv)
 		res.Runs[1].InvalidRule = inv.Rule

@@ -302,7 +302,12 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	}
 	model := snap.ModelChat
 	visionEnabled := SupportsVision(snap.Config(), snap.Provider, model)
-	sys, sysHash, parts, err := o.d.Builder.SystemFor(visionEnabled)
+	stickers := snap.Config().Stickers
+	maxStickers := 0
+	if stickers.Enabled && slices.Contains(ChatKinds(), w.Kind) {
+		maxStickers = stickers.MaxPerReply
+	}
+	sys, sysHash, parts, err := o.d.Builder.SystemForChat(visionEnabled, maxStickers)
 	if err != nil {
 		reason := "CTX_NO_IDENTITY"
 		if !errors.Is(err, ctxbuild.ErrNoIdentity) {
@@ -387,7 +392,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		track = "transient_chat_check"
 	}
 	videoEnabled := slices.Contains(k.Tools, "view_video") && o.VideoAnalysisEnabled()
-	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{VideoEnabled: videoEnabled, RouteTrack: track, ChatEpoch: epoch, Plans: plans, BriefDay: briefDay, ReadOnlyCheck: readOnlyCheck, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
+	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{StickersEnabled: stickers.Enabled, VideoEnabled: videoEnabled, RouteTrack: track, ChatEpoch: epoch, Plans: plans, BriefDay: briefDay, ReadOnlyCheck: readOnlyCheck, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
 		DigestBinding:  ctxbuild.DigestBinding{Driver: dt.Driver, AllowProd: dt.AllowProd, Identity: dt.Identity, Gen: snap.Gen, ProviderRev: dt.ProviderRev, WindowFence: snap.WindowFence(dt.Provider)},
 		DigestProvider: dt.Provider, DigestModel: dt.Model, DigestIndependent: dt.Independent,
 		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers, VisionEnabled: visionEnabled})
@@ -396,7 +401,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		return outDefer, string(brain.ErrConfig), 0
 	}
 	// 原生视觉 API 驱动首轮自动内联直接发给她的图片（私聊新消息图 / 群聊触发消息及所引用消息图，最多 2 张），省去 1 次 view_image 往返
-	inlineImgs, inlineImgTokens := o.collectInlineImages(ctx, w, triggers, snap.Provider, visionEnabled)
+	inlineImgs, inlineImgTokens := o.collectInlineImages(ctx, w, triggers, snap.Provider, visionEnabled, plan.StickerMatches)
 	// 第 5 步：主运行预留。在积压概要之前，所以概要不会挤掉主回复的额度
 	est := plan.EstTokens + inlineImgTokens + int64(len(sys)/2) + 500
 	if !newSes {
@@ -486,6 +491,9 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if o.d.Gateway != nil && len(k.Tools) > 0 {
 		allowed := make([]string, 0, len(k.Tools))
 		for _, t := range k.Tools {
+			if strings.HasPrefix(t, "sticker_") && maxStickers == 0 {
+				continue
+			}
 			if t == "view_video" && !videoEnabled || t == "view_image" && !visionEnabled {
 				continue
 			}
@@ -520,7 +528,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		}
 		token, tools = o.d.Gateway.Open(gateway.OpenSpec{
 			Att: att.ID, Wak: w.ID, Ses: ses.ID, BatID: bat.ID, Manifest: built.ManifestID, Chat: w.Chat, Kind: w.Kind,
-			Allowed: allowed, MaxCalls: o.d.Config.MaxToolCalls, Usage: tracker, VisionEnabled: visionEnabled,
+			StickersEnabled: stickers.Enabled, Allowed: allowed, MaxCalls: o.d.Config.MaxToolCalls, Usage: tracker, VisionEnabled: visionEnabled,
 			VisibilityTx:     checkChatMessageSources,
 			CommitMemoriesTx: commitMemoriesTx,
 			Audience:         aud,
@@ -540,7 +548,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		promptBytes = append(append([]byte(nil), promptBytes...), []byte(note)...)
 	}
 	var blocked error
-	res := o.d.Brain.Run(ctx, brain.RunSpec{NoPersist: ses.State == "transient", Driver: snap.Driver(snap.Provider), Wak: w.ID, Att: att.ID, Provider: snap.Provider, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
+	res := o.d.Brain.Run(ctx, brain.RunSpec{MaxStickers: maxStickers, NoPersist: ses.State == "transient", Driver: snap.Driver(snap.Provider), Wak: w.ID, Att: att.ID, Provider: snap.Provider, Model: ses.Model, ResumeID: resume, Baseline: baseline, SystemPrompt: sys,
 		Prompt: promptBytes, InlineImages: inlineImgs, Deadline: o.d.Clock.Now().Add(o.d.Config.AttemptTimeout), MaxTurns: o.d.Config.MaxTurns, Tools: tools, Token: token,
 		Refs: o.d.Builder.NewResolver(ctx, att.ID, ses.ID, w.Chat, built.ManifestID), ChineseContext: built.Chinese, Usage: tracker,
 		BeforeFix: func(ctx context.Context) error {
@@ -579,6 +587,12 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 						}
 						if err := store.Insert(ctx, tx, &inj); err != nil {
 							return err
+						}
+						if stickers.Enabled && im.MedID != "" {
+							inj.ID, inj.Key = 0, "med:"+im.MedID
+							if err := store.Insert(ctx, tx, &inj); err != nil {
+								return err
+							}
 						}
 					}
 					return nil
@@ -1121,7 +1135,7 @@ const maxAutoInlineImages = 6
 // collectInlineImages 为原生视觉 API 驱动挑选最多 6 张应首轮直出附带的压缩图片：
 // - 私聊：对方在本轮新消息中发出的图片（取最新最多 6 张）；
 // - 群聊：仅触发消息（@她/引用她/点名她）及其所引用的消息中的图片（群里普通闲聊图仍按需走 view_image）。
-func (o *Orchestrator) collectInlineImages(ctx context.Context, w store.Wake, triggers []int64, provider string, visionEnabled bool) ([]brain.InlineImage, int64) {
+func (o *Orchestrator) collectInlineImages(ctx context.Context, w store.Wake, triggers []int64, provider string, visionEnabled bool, known map[ctxbuild.MediaRefKey]store.StickerMatch) ([]brain.InlineImage, int64) {
 	p := strings.ToLower(strings.TrimSpace(provider))
 	if !visionEnabled || o.d.Media == nil || (!strings.HasPrefix(p, "api:") && p != "antigravity" && p != "agy") {
 		return nil, 0
@@ -1172,7 +1186,7 @@ func (o *Orchestrator) collectInlineImages(ctx context.Context, w store.Wake, tr
 	var refs []string
 	for _, m := range candMsgs {
 		for idx, seg := range m.Segments {
-			if !media.IsImageCandidate(seg) {
+			if _, cached := known[ctxbuild.MediaRefKey{Seq: m.Seq, SegIdx: idx}]; cached || !media.IsImageCandidate(seg) {
 				continue
 			}
 			refs = append(refs, fmt.Sprintf("m%d#%d", m.Seq, idx))

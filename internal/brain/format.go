@@ -44,8 +44,9 @@ type ChatReply struct {
 
 // ReplyMessage 是一条消息。
 type ReplyMessage struct {
-	Text    string
-	QuoteOf int64 // msg_seq；0 表示不引用
+	StickerID string
+	Text      string
+	QuoteOf   int64 // msg_seq；0 表示不引用
 }
 
 // LongForm 是 [长文] 段（P-26）。
@@ -69,6 +70,7 @@ type RefResolver interface {
 type Rules struct {
 	Markers        []string // 工具调用一类的标记
 	MetaPhrases    []string // 自言自语式的元话语
+	MaxStickers    int
 	MaxMessages    int
 	MaxMessageLen  int
 	MaxLongFormLen int
@@ -98,6 +100,8 @@ type Invalid struct {
 func (i *Invalid) Error() string { return "输出无效：" + i.Rule }
 
 var (
+	stickerRe   = regexp.MustCompile(`^\[表情包\s+(stk_[A-Za-z0-9_-]+)\]$`)
+	stickerLeak = regexp.MustCompile(`[\[【]表情包\s+stk_`)
 	quoteHeadRe = regexp.MustCompile(`^(?:\[|【)引用\s*(m\d+)`)
 	quoteLeakRe = regexp.MustCompile(`(?:\[|【)引用\s*m\d+`)
 	attentionRe = regexp.MustCompile(`^\[注意力\s+分钟=(\d+)(?:\s+备注=(.*))?\]$`)
@@ -174,7 +178,7 @@ func Parse(text string, opt ParseOptions, r Rules) (ChatReply, error) {
 	}
 	var inLong *LongForm
 	var longBody []string
-	longCount := 0
+	longCount, stickers := 0, 0
 	silent := false
 	controlOnly := true
 	for i, raw := range lines {
@@ -182,6 +186,9 @@ func Parse(text string, opt ParseOptions, r Rules) (ChatReply, error) {
 		if strings.Contains(line, "[注意力") && (inLong != nil || i != last || !attentionRe.MatchString(line)) {
 			out.Notes = append(out.Notes, "ATTENTION_NOT_ALLOWED")
 			continue
+		}
+		if stickerLeak.MatchString(line) && (inLong != nil || longOpenRe.MatchString(line)) {
+			return out, &Invalid{Rule: "sticker_format"}
 		}
 		if inLong != nil {
 			if line == "[/长文]" {
@@ -235,7 +242,6 @@ func Parse(text string, opt ParseOptions, r Rules) (ChatReply, error) {
 		case line == "[/长文]":
 			return out, &Invalid{Rule: "long_form_unopened"}
 		}
-		controlOnly = false
 		msg := ReplyMessage{Text: line}
 		if ref, rest, ok := parseQuotePrefix(line); ok {
 			msg.Text = rest
@@ -253,6 +259,23 @@ func Parse(text string, opt ParseOptions, r Rules) (ChatReply, error) {
 		if quoteLeakRe.MatchString(msg.Text) {
 			return out, &Invalid{Rule: "quote_format"}
 		}
+		if stickerLeak.MatchString(msg.Text) {
+			marker := msg.Text
+			if strings.HasPrefix(marker, "【") && strings.HasSuffix(marker, "】") {
+				marker = "[" + strings.TrimSuffix(strings.TrimPrefix(marker, "【"), "】") + "]"
+			}
+			match := stickerRe.FindStringSubmatch(marker)
+			if match == nil {
+				return out, &Invalid{Rule: "sticker_format"}
+			}
+			if stickers >= r.MaxStickers {
+				out.Notes = append(out.Notes, "STICKER_LIMITED")
+				continue
+			}
+			stickers++
+			msg.Text, msg.StickerID = "", match[1]
+		}
+		controlOnly = false
 		out.Messages = append(out.Messages, msg)
 	}
 	if inLong != nil {
@@ -305,7 +328,7 @@ func leaked(text string, r Rules) string {
 
 // Leaked 供 06 发送前的最后检查使用。
 func Leaked(text string, r Rules) bool {
-	return strings.Contains(text, "[注意力") || quoteLeakRe.MatchString(text) || leaked(text, r) != ""
+	return stickerLeak.MatchString(text) || strings.Contains(text, "[注意力") || quoteLeakRe.MatchString(text) || leaked(text, r) != ""
 }
 
 // englishLeak：一条消息有 4 个以上英文单词，并且英文字母多于汉字（E09）。
