@@ -84,7 +84,10 @@ func (b *Builder) recallMemories(ctx context.Context, spec BuildSpec, msgs []sto
 	} else if typ, _, err := core.ParseChat(spec.Chat); err == nil && typ == core.ChatPrivate {
 		kind = "private"
 	}
+	targets, count := visibility.ResolveTargetSpeakers(spec.Chat, msgs, spec.Triggers)
 	aud := visibility.Audience{
+		TargetSpeakers:    targets,
+		SpeakerCount:      count,
 		Chat:              spec.Chat,
 		Kind:              kind,
 		SessionID:         spec.Ses,
@@ -112,19 +115,26 @@ func (b *Builder) recallMemories(ctx context.Context, spec BuildSpec, msgs []sto
 	for _, h := range res.Hits {
 		var line strings.Builder
 		fmt.Fprintf(&line, `<mem id="%s" kind="%s" evidence="%s"`, esc(h.Memory.MemID), esc(h.Memory.Category), esc(h.Memory.EvidenceKind))
-		if h.Memory.SourceChat != "" {
-			fmt.Fprintf(&line, ` source="%s"`, esc(string(h.Memory.SourceChat)))
+		if h.Memory.Tier == memory.TierTemporary {
+			line.WriteString(` tier="temporary"`)
 		}
-		if h.Annotation != "" {
-			fmt.Fprintf(&line, ` note="%s"`, esc(h.Annotation))
-		}
-		line.WriteString(">")
-		if h.Memory.Title != "" {
-			line.WriteString(esc(h.Memory.Title) + "：")
-		}
-		line.WriteString(esc(h.Memory.Content))
-		if h.Memory.EvidenceKind == "playful" {
-			line.WriteString("（玩笑/设定）")
+		if h.HideSourceChat {
+			line.WriteString(` disclosure="shared">` + esc(h.DisclosedContent))
+		} else {
+			if h.Memory.SourceChat != "" {
+				fmt.Fprintf(&line, ` source="%s"`, esc(string(h.Memory.SourceChat)))
+			}
+			if h.Annotation != "" {
+				fmt.Fprintf(&line, ` note="%s"`, esc(h.Annotation))
+			}
+			line.WriteString(">")
+			if h.Memory.Title != "" {
+				line.WriteString(esc(h.Memory.Title) + "：")
+			}
+			line.WriteString(esc(h.Memory.Content))
+			if h.Memory.EvidenceKind == "playful" {
+				line.WriteString("（玩笑/设定）")
+			}
 		}
 		line.WriteString("</mem>")
 		t := line.String()

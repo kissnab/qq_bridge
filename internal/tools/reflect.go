@@ -44,6 +44,17 @@ func (p Reflection) Tools() []gateway.ToolDef {
 				}
 				return writeResult(c, p.Service.WriteMind(ctx, c, a))
 			}},
+		{Name: "familiarity_set", Description: "按实际相处感受暂存人员熟悉度调整，限未锁定人员，每次一档，理由不超过120字。",
+			Enabled: p.Service.FamiliarityEnabled,
+			Kinds: []string{"reflection_main"}, Timeout: 10 * time.Second, MaxPerAttempt: 8, MaxResultTokens: 300,
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"person":{"type":"string"},"level":{"type":"string","enum":["L1","L2","L3"]},"reason":{"type":"string"}},"required":["person","level","reason"],"additionalProperties":false}`),
+			Handler: func(ctx context.Context, c gateway.Call) (gateway.Result, error) {
+				var a review.FamiliaritySetArgs
+				if err := json.Unmarshal(c.Args, &a); err != nil {
+					return gateway.Result{}, gateway.ArgError{Msg: "熟悉度参数无效"}
+				}
+				return writeResult(c, p.Service.SetFamiliarity(ctx, c, a))
+			}},
 		{Name: "note_archive", Description: "归档已处理的便签", Kinds: []string{"reflection_main"}, Timeout: 10*time.Second, MaxResultTokens: 200,
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"note_id":{"type":"string"}},"required":["note_id"],"additionalProperties":false}`),
 			Handler: func(ctx context.Context, c gateway.Call) (gateway.Result, error) {

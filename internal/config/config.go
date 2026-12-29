@@ -250,6 +250,7 @@ func dur(d time.Duration) Duration { return Duration{d} }
 
 // ReflectConfig 控制阶段摘要、每日复盘与阅读版导出。
 type ReflectConfig struct {
+	SummaryExtractMemories bool   `toml:"summary_extract_memories" json:"summary_extract_memories"`
 	DailyBriefToMaintainer bool   `toml:"daily_brief_to_maintainer" json:"daily_brief_to_maintainer"`
 	DailyBriefTime         string `toml:"daily_brief_time" json:"daily_brief_time"`
 	Enabled                bool   `toml:"enabled" json:"enabled"`
@@ -286,6 +287,17 @@ type AutonomyConfig struct {
 	ApprovalExpireDays     int      `toml:"approval_expire_days" json:"approval_expire_days"`
 }
 
+type MemoryDisclosureConfig struct {
+	FamiliarityHintsEnabled bool              `toml:"familiarity_hints_enabled" json:"familiarity_hints_enabled"`
+	CrossChatSharedEnabled  bool              `toml:"cross_chat_shared_enabled" json:"cross_chat_shared_enabled"`
+	AutoEvolveEnabled       bool              `toml:"auto_evolve_enabled" json:"auto_evolve_enabled"`
+	EvolveMinDaysL2         int               `toml:"evolve_min_days_l2" json:"evolve_min_days_l2"`
+	EvolveMinDaysL3         int               `toml:"evolve_min_days_l3" json:"evolve_min_days_l3"`
+	LockedPeople            []string          `toml:"locked_people" json:"locked_people"`
+	PersonFamiliarity       map[string]string `toml:"person_familiarity" json:"person_familiarity"`
+	ChatMaxLevel            map[string]string `toml:"chat_max_level" json:"chat_max_level"`
+}
+
 type ScheduleConfig struct {
 	Enabled            bool     `toml:"enabled" json:"enabled"`
 	QuietHours         string   `toml:"quiet_hours" json:"quiet_hours"`
@@ -295,6 +307,7 @@ type ScheduleConfig struct {
 
 // Config 是 config.toml 的全部内容。
 type Config struct {
+	MemoryDisclosure MemoryDisclosureConfig `toml:"memory_disclosure" json:"memory_disclosure"`
 	Autonomy AutonomyConfig `toml:"autonomy" json:"autonomy"`
 	Schedule ScheduleConfig `toml:"schedule" json:"schedule"`
 	Usage struct {
@@ -428,6 +441,9 @@ type EmbeddingConfig struct {
 func Defaults() Config {
 	var c Config
 	c.Brain.ChatCheckIsolatedChats = []string{}
+	c.MemoryDisclosure = c.MemoryDisclosure.WithEvolutionDefaults()
+	c.MemoryDisclosure.PersonFamiliarity = map[string]string{}
+	c.MemoryDisclosure.ChatMaxLevel = map[string]string{}
 	c.Autonomy.AttentionAllowChats = []string{}
 	c.Autonomy.PlanAllowChats = []string{}
 	c.Autonomy.ActiveSendAllowChats = []string{}
@@ -557,6 +573,7 @@ func decodeConfig(path string, raw []byte) (Config, error) {
 		a.AttentionEnabled, a.PlansEnabled, a.FreeTimeEnabled = false, false, false
 		a.ActiveSendEnabled = false
 	}
+	c.MemoryDisclosure = c.MemoryDisclosure.WithEvolutionDefaults()
 	c.Brain.ChatCheckIsolatedChats = c.IsolatedChats()
 	return c, c.Validate()
 }
@@ -578,10 +595,49 @@ func (c Config) IsolatedChats() []string {
 	return list
 }
 
+func (d MemoryDisclosureConfig) WithEvolutionDefaults() MemoryDisclosureConfig {
+	if d.EvolveMinDaysL2 == 0 {
+		d.EvolveMinDaysL2 = 3
+	}
+	if d.EvolveMinDaysL3 == 0 {
+		d.EvolveMinDaysL3 = 7
+	}
+	return d
+}
+
 // Validate 检查数值是否在合理范围（00 §10）。
 func (c Config) Validate() error {
 	var errs []error
 	bad := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
+	d := c.MemoryDisclosure.WithEvolutionDefaults()
+	if d.EvolveMinDaysL2 < 1 || d.EvolveMinDaysL2 > 90 {
+		bad("memory_disclosure.evolve_min_days_l2 必须在 1 到 90 之间")
+	}
+	if d.EvolveMinDaysL3 < 2 || d.EvolveMinDaysL3 > 180 || d.EvolveMinDaysL3 < d.EvolveMinDaysL2 {
+		bad("memory_disclosure.evolve_min_days_l3 必须在 2 到 180 之间且不小于 evolve_min_days_l2")
+	}
+	for _, key := range d.LockedPeople {
+		if id, err := core.ParsePerson(core.PersonKey(key)); err != nil || string(core.QQPerson(id)) != key {
+			bad("memory_disclosure.locked_people 人员键无效：%q", key)
+		}
+	}
+	validLevel := func(l string) bool { return l == "L1" || l == "L2" || l == "L3" }
+	for key, level := range c.MemoryDisclosure.PersonFamiliarity {
+		if id, err := core.ParsePerson(core.PersonKey(key)); err != nil || string(core.QQPerson(id)) != key {
+			bad("memory_disclosure.person_familiarity 人员键无效：%q", key)
+		}
+		if !validLevel(level) {
+			bad("memory_disclosure.person_familiarity[%q] 必须为 L1、L2 或 L3", key)
+		}
+	}
+	for key, level := range c.MemoryDisclosure.ChatMaxLevel {
+		if typ, id, err := core.ParseChat(core.ChatKey(key)); err != nil || typ != core.ChatGroup || string(core.GroupChat(id)) != key {
+			bad("memory_disclosure.chat_max_level 群聊键无效：%q", key)
+		}
+		if !validLevel(level) {
+			bad("memory_disclosure.chat_max_level[%q] 必须为 L1、L2 或 L3", key)
+		}
+	}
 	if n := c.Search.FetchDailyLimit; n < 1 || n > 500 {
 		bad("search.fetch_daily_limit 必须在 1 到 500 之间")
 	}

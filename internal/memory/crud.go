@@ -36,21 +36,24 @@ var EvidenceConfidenceCap = map[string]float64{
 
 // SaveMemoryRequest 是 memory_save 的输入参数（07 §5.2）。
 type SaveMemoryRequest struct {
-	BatID        string
-	TcID         string
-	Audience     visibility.Audience
-	Fence        WriteFence
-	Op           string // "create" | "update" | "delete"
-	MemID        string // update / delete 必填
-	MergeFrom    []store.MergedRef
-	Category     string
-	EvidenceKind string
-	Subjects     []string
-	Title        string
-	Content      string
-	Tags         []string
-	Confidence   float64
-	SourceRefs   []string // 如 "m1234" 或 "1234"
+	BatID           string
+	TcID            string
+	Audience        visibility.Audience
+	Fence           WriteFence
+	Op              string              // "create" | "update" | "delete"
+	MemID           string              // update / delete 必填
+	Tier            string
+	TTLDays         int
+	DisclosureLevel string
+	MergeFrom       []store.MergedRef
+	Category        string
+	EvidenceKind    string
+	Subjects        []string
+	Title           string
+	Content         string
+	Tags            []string
+	Confidence      float64
+	SourceRefs      []string            // 如 "m1234" 或 "1234"
 }
 
 // SaveMemoryResult 是 memory_save 的返回结果。
@@ -65,6 +68,11 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 	op := strings.TrimSpace(req.Op)
 	if op != "create" && op != "update" && op != "delete" {
 		return SaveMemoryResult{}, errors.New("op 必须是 create、update 或 delete")
+	}
+	switch visibility.DisclosureLevel(req.DisclosureLevel) {
+	case visibility.DisclosureDefault, visibility.DisclosureChatLocal, visibility.DisclosureStrictPrivate:
+	default:
+		return SaveMemoryResult{}, errors.New("disclosure_level 仅允许 chat_local 或 strict_private")
 	}
 	if req.Fence == nil {
 		req.Fence = DefaultWriteFence(req.BatID)
@@ -94,7 +102,11 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 
 	var out SaveMemoryResult
 	now := s.clock.Now()
-	err := s.db.Write(ctx, func(tx *store.Tx) error {
+	tier, expiresAt, err := resolveTier(req.Tier, req.TTLDays, now)
+	if err != nil {
+		return SaveMemoryResult{}, err
+	}
+	err = s.db.Write(ctx, func(tx *store.Tx) error {
 		// 1. 事务内首行执行 WriteFence（MR-03）
 		if err := req.Fence(ctx, tx, req.TcID); err != nil {
 			return err
@@ -126,6 +138,9 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 				return fmt.Errorf("%w: 复盘不得改写聊天可见记忆", ErrTargetForbidden)
 			}
 			curView = mv
+			if req.Tier == "" {
+				tier, expiresAt = curView.Tier, curView.ExpiresAt
+			}
 			curLinks = lks
 			baseVerID = headVer
 		}
@@ -181,26 +196,31 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 		}
 		if op == "delete" {
 			mv := store.MemoryVersion{
-				VerID:        verID,
-				MemID:        memID,
-				BatID:        req.BatID,
-				TcID:         req.TcID,
-				BaseVerID:    baseVerID,
-				Op:           "delete",
-				Category:     curView.Category,
-				EvidenceKind: curView.EvidenceKind,
-				Provider:     curView.Provider,
-				Subjects:     nonNilStrings(curView.Subjects),
-				SourceChat:   curView.SourceChat,
-				Visibility:   curView.Visibility,
-				Scope:        json.RawMessage(`[]`),
-				BasisPos:     curView.BasisPos,
-				Title:        curView.Title,
-				Content:      curView.Content,
-				Tags:         nonNilStrings(curView.Tags),
-				Confidence:   curView.Confidence,
-				MergedFrom:   []store.MergedRef{},
-				CreatedAt:    now,
+				VerID:              verID,
+				MemID:              memID,
+				BatID:              req.BatID,
+				TcID:               req.TcID,
+				BaseVerID:          baseVerID,
+				Op:                 "delete",
+				Category:           curView.Category,
+				EvidenceKind:       curView.EvidenceKind,
+				Provider:           curView.Provider,
+				Subjects:           nonNilStrings(curView.Subjects),
+				SourceChat:         curView.SourceChat,
+				Visibility:         curView.Visibility,
+				Tier:               curView.Tier,
+				ExpiresAt:          curView.ExpiresAt,
+				DisclosureLevel:    string(curView.DisclosureLevel),
+				SharedContent:      curView.SharedContent,
+				ApprovedByProvider: curView.ApprovedByProvider,
+				Scope:              json.RawMessage(`[]`),
+				BasisPos:           curView.BasisPos,
+				Title:              curView.Title,
+				Content:            curView.Content,
+				Tags:               nonNilStrings(curView.Tags),
+				Confidence:         curView.Confidence,
+				MergedFrom:         []store.MergedRef{},
+				CreatedAt:          now,
 			}
 			if err := store.Insert(ctx, tx, &mv); err != nil {
 				return err
@@ -259,6 +279,13 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 			conf = maxMergedConf
 		}
 
+		// 脱敏文案和确认只适用于受审版本，新版本一律不继承；允许更新时直接收紧为 strict_private。
+		level := req.DisclosureLevel
+		if curView.DisclosureLevel == visibility.DisclosureStrictPrivate {
+			level = string(visibility.DisclosureStrictPrivate)
+		} else if curView.DisclosureLevel == visibility.DisclosureSharedOpen && level != string(visibility.DisclosureStrictPrivate) {
+			level = ""
+		}
 		subjects := dedupSorted(req.Subjects)
 		tags := dedupSorted(req.Tags)
 		mergedRefs := req.MergeFrom
@@ -266,26 +293,29 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 			mergedRefs = []store.MergedRef{}
 		}
 		mv := store.MemoryVersion{
-			VerID:        verID,
-			MemID:        memID,
-			BatID:        req.BatID,
-			TcID:         req.TcID,
-			BaseVerID:    baseVerID,
-			Op:           op,
-			Category:     req.Category,
-			EvidenceKind: req.EvidenceKind,
-			Provider:     provider,
-			Subjects:     subjects,
-			SourceChat:   sourceChat,
-			Visibility:   vis,
-			Scope:        json.RawMessage(`[]`),
-			BasisPos:     basisPos,
-			Title:        req.Title,
-			Content:      req.Content,
-			Tags:         tags,
-			Confidence:   conf,
-			MergedFrom:   mergedRefs,
-			CreatedAt:    now,
+			VerID:           verID,
+			MemID:           memID,
+			BatID:           req.BatID,
+			TcID:            req.TcID,
+			BaseVerID:       baseVerID,
+			Op:              op,
+			Category:        req.Category,
+			EvidenceKind:    req.EvidenceKind,
+			Provider:        provider,
+			Subjects:        subjects,
+			SourceChat:      sourceChat,
+			Visibility:      vis,
+			Tier:            tier,
+			ExpiresAt:       expiresAt,
+			DisclosureLevel: level,
+			Scope:           json.RawMessage(`[]`),
+			BasisPos:        basisPos,
+			Title:           req.Title,
+			Content:         req.Content,
+			Tags:            tags,
+			Confidence:      conf,
+			MergedFrom:      mergedRefs,
+			CreatedAt:       now,
 		}
 		if err := store.Insert(ctx, tx, &mv); err != nil {
 			return err
@@ -308,27 +338,32 @@ func (s *Service) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMe
 			}
 			delVerID := core.NewID("ver")
 			delMV := store.MemoryVersion{
-				VerID:        delVerID,
-				MemID:        mb.memID,
-				BatID:        req.BatID,
-				TcID:         req.TcID,
-				BaseVerID:    mb.verID,
-				Op:           "delete",
-				Category:     mb.view.Category,
-				EvidenceKind: mb.view.EvidenceKind,
-				Provider:     mb.view.Provider,
-				Subjects:     nonNilStrings(mb.view.Subjects),
-				SourceChat:   mb.view.SourceChat,
-				Visibility:   mb.view.Visibility,
-				Scope:        json.RawMessage(`[]`),
-				BasisPos:     mb.view.BasisPos,
-				Title:        mb.view.Title,
-				Content:      mb.view.Content,
-				Tags:         nonNilStrings(mb.view.Tags),
-				Confidence:   mb.view.Confidence,
-				MergedFrom:   []store.MergedRef{},
-				RevokeReason: "merged_into:" + memID,
-				CreatedAt:    now,
+				VerID:              delVerID,
+				MemID:              mb.memID,
+				BatID:              req.BatID,
+				TcID:               req.TcID,
+				BaseVerID:          mb.verID,
+				Op:                 "delete",
+				Category:           mb.view.Category,
+				EvidenceKind:       mb.view.EvidenceKind,
+				Provider:           mb.view.Provider,
+				Subjects:           nonNilStrings(mb.view.Subjects),
+				SourceChat:         mb.view.SourceChat,
+				Visibility:         mb.view.Visibility,
+				Tier:               mb.view.Tier,
+				ExpiresAt:          mb.view.ExpiresAt,
+				DisclosureLevel:    string(mb.view.DisclosureLevel),
+				SharedContent:      mb.view.SharedContent,
+				ApprovedByProvider: mb.view.ApprovedByProvider,
+				Scope:              json.RawMessage(`[]`),
+				BasisPos:           mb.view.BasisPos,
+				Title:              mb.view.Title,
+				Content:            mb.view.Content,
+				Tags:               nonNilStrings(mb.view.Tags),
+				Confidence:         mb.view.Confidence,
+				MergedFrom:         []store.MergedRef{},
+				RevokeReason:       "merged_into:"                   + memID,
+				CreatedAt:          now,
 			}
 			if err := store.Insert(ctx, tx, &delMV); err != nil {
 				return err

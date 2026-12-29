@@ -263,6 +263,8 @@ func (r *RuntimeStore) change(ctx context.Context, target string, overrides Mode
 		hot.Autonomy.ApprovalEnabled = r.cfg.Autonomy.ApprovalEnabled
 		hot.Autonomy.ApprovalExpireDays = r.cfg.Autonomy.ApprovalExpireDays
 		hot.Schedule = cfg.Schedule
+		hot.MemoryDisclosure = cfg.MemoryDisclosure
+		hot.Reflect.SummaryExtractMemories = cfg.Reflect.SummaryExtractMemories
 		hot.Brain = cfg.Brain
 		hot.Brain.Slots = r.cfg.Brain.Slots
 		if err := hot.Validate(); err != nil {

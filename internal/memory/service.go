@@ -132,7 +132,12 @@ func New(db *store.DB, cfg Config, embed *EmbedClient, clock core.Clock, log *sl
 }
 
 // Checker 返回底层可见性检查器（供外部或测试复用）。
-func (s *Service) Checker() *visibility.Checker { return s.vis }
+func (s *Service) Checker() *visibility.Checker {
+	if s == nil {
+		return nil
+	}
+	return s.vis
+}
 
 // DefaultWriteFence 返回标准的单写事务写栅栏（MR-03）：
 // 1. 校验 change_batches(bat_id).state == 'open'；
@@ -272,6 +277,10 @@ func RollbackToolCallTx(ctx context.Context, tx *store.Tx, batID, tcID string) e
 	if _, err := store.Delete[store.MindDocVersion](ctx, tx, "bat_id=? AND tc_id=?", batID, tcID); err != nil {
 		return err
 	}
+	if _, err := store.Update[store.PersonFamiliarityEvent](ctx, tx, map[string]any{"state": "discarded"},
+		"bat_id=? AND tc_id=? AND state='staged'", batID, tcID); err != nil {
+		return err
+	}
 	// 删除该 tc_id 产生的 self_note_versions
 	if _, err := store.Delete[store.SelfNoteVersion](ctx, tx, "bat_id = ? AND tc_id = ?", batID, tcID); err != nil {
 		return err
@@ -383,9 +392,15 @@ func publishMemoryEntityTx(ctx context.Context, tx *store.Tx, batID string, be s
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if !ok || mv.BatID != batID || mv.MemID != be.EntityID {
 		return fmt.Errorf("暂存记忆版本不存在：%s", be.StagedVerID)
 	}
+	return PublishMemoryVersionTx(ctx, tx, mv, now)
+}
+
+// PublishMemoryVersionTx 将事务内已写入的版本投影到版本头、主表、全文索引和发布流水。
+func PublishMemoryVersionTx(ctx context.Context, tx *store.Tx, mv store.MemoryVersion, now time.Time) error {
+	batID := mv.BatID
 	deleted := mv.Op == "delete"
 	if err := UpsertEntityHeadTx(ctx, tx, "memory", mv.MemID, mv.VerID, deleted, now, batID); err != nil {
 		return err
@@ -399,46 +414,65 @@ func publishMemoryEntityTx(ctx context.Context, tx *store.Tx, batID string, be s
 		return err
 	}
 	if existed {
+		// 管理员可能在暂存后加锁，披露标注不会移动版本头。
+		if !deleted && cur.DisclosureLevel == "strict_private" && mv.DisclosureLevel != "strict_private" {
+			mv.DisclosureLevel, mv.SharedContent, mv.ApprovedByProvider = "strict_private", "", false
+			if _, err := store.Update[store.MemoryVersion](ctx, tx, map[string]any{
+				"disclosure_level": mv.DisclosureLevel, "shared_content": "", "approved_by_provider": false,
+			}, "ver_id = ?", mv.VerID); err != nil {
+				return err
+			}
+		}
 		subJSON, _ := json.Marshal(nonNilStrings(mv.Subjects))
 		tagJSON, _ := json.Marshal(nonNilStrings(mv.Tags))
 		if _, err := store.Update[store.Memory](ctx, tx, map[string]any{
-			"ver_id":        mv.VerID,
-			"category":      mv.Category,
-			"evidence_kind": mv.EvidenceKind,
-			"provider":      string(mv.Provider),
-			"subjects_json": string(subJSON),
-			"source_chat":   string(mv.SourceChat),
-			"visibility":    mv.Visibility,
-			"scope_json":    string(scope),
-			"basis_pos":     mv.BasisPos,
-			"title":         mv.Title,
-			"content":       mv.Content,
-			"tags_json":     string(tagJSON),
-			"confidence":    mv.Confidence,
-			"deleted":       deleted,
-			"updated_at":    store.Ms(now),
+			"ver_id":               mv.VerID,
+			"category":             mv.Category,
+			"evidence_kind":        mv.EvidenceKind,
+			"provider":             string(mv.Provider),
+			"subjects_json":        string(subJSON),
+			"source_chat":          string(mv.SourceChat),
+			"visibility":           mv.Visibility,
+			"tier":                 mv.Tier,
+			"expires_at":           mv.ExpiresAt,
+			"disclosure_level":     mv.DisclosureLevel,
+			"shared_content":       mv.SharedContent,
+			"approved_by_provider": mv.ApprovedByProvider,
+			"scope_json":           string(scope),
+			"basis_pos":            mv.BasisPos,
+			"title":                mv.Title,
+			"content":              mv.Content,
+			"tags_json":            string(tagJSON),
+			"confidence":           mv.Confidence,
+			"deleted":              deleted,
+			"updated_at":           store.Ms(now),
 		}, "mem_id = ?", mv.MemID); err != nil {
 			return err
 		}
 	} else {
 		row := store.Memory{
-			MemID:        mv.MemID,
-			VerID:        mv.VerID,
-			Category:     mv.Category,
-			EvidenceKind: mv.EvidenceKind,
-			Provider:     mv.Provider,
-			Subjects:     nonNilStrings(mv.Subjects),
-			SourceChat:   mv.SourceChat,
-			Visibility:   mv.Visibility,
-			Scope:        scope,
-			BasisPos:     mv.BasisPos,
-			Title:        mv.Title,
-			Content:      mv.Content,
-			Tags:         nonNilStrings(mv.Tags),
-			Confidence:   mv.Confidence,
-			Deleted:      deleted,
-			CreatedAt:    mv.CreatedAt,
-			UpdatedAt:    now,
+			MemID:              mv.MemID,
+			VerID:              mv.VerID,
+			Category:           mv.Category,
+			EvidenceKind:       mv.EvidenceKind,
+			Provider:           mv.Provider,
+			Subjects:           nonNilStrings(mv.Subjects),
+			SourceChat:         mv.SourceChat,
+			Visibility:         mv.Visibility,
+			Tier:               mv.Tier,
+			ExpiresAt:          mv.ExpiresAt,
+			DisclosureLevel:    mv.DisclosureLevel,
+			SharedContent:      mv.SharedContent,
+			ApprovedByProvider: mv.ApprovedByProvider,
+			Scope:              scope,
+			BasisPos:           mv.BasisPos,
+			Title:              mv.Title,
+			Content:            mv.Content,
+			Tags:               nonNilStrings(mv.Tags),
+			Confidence:         mv.Confidence,
+			Deleted:            deleted,
+			CreatedAt:          mv.CreatedAt,
+			UpdatedAt:          now,
 		}
 		if cur.CreatedAt.IsZero() && row.CreatedAt.IsZero() {
 			row.CreatedAt = now

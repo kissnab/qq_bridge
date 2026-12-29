@@ -39,6 +39,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/tools"
 	"github.com/kissnab/claude_bridge/internal/usage"
+	"github.com/kissnab/claude_bridge/internal/visibility"
 	"github.com/kissnab/claude_bridge/internal/wake"
 )
 
@@ -249,6 +250,25 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	embClient := memory.NewEmbedClient(cfg.Embedding, embKey)
 	a.Memory = memory.New(db, memory.ConfigFromEmbedding(cfg.Embedding), embClient, nil, log)
 	a.Builder.SetMemory(a.Memory)
+	var disclosureMu sync.Mutex
+	refreshDisclosurePolicy := func(ctx context.Context, cfg config.MemoryDisclosureConfig) {
+		disclosureMu.Lock()
+		defer disclosureMu.Unlock()
+		// 热发布和复盘提交可能相邻完成，持锁后始终取最新配置。
+		if a.Runtime != nil {
+			cfg = a.Runtime.Config().MemoryDisclosure
+		}
+		states, err := store.List[store.PersonFamiliarityState](ctx, db, "", 0, "")
+		if err != nil {
+			log.Error("读取熟悉度失败，暂停跨群披露", "err", err)
+			cfg.CrossChatSharedEnabled = false
+			states = nil
+		}
+		p := visibility.DisclosurePolicy(cfg, states)
+		a.Memory.Checker().SetPolicy(p)
+		a.Builder.SetDisclosurePolicy(p)
+	}
+	refreshDisclosurePolicy(ctx, cfg.MemoryDisclosure)
 	// 05 §7：工具网关，只监听回环；工具按能力分在 internal/tools 中
 	a.Gateway = gateway.New(db, nil, log)
 	chatKinds := append(wake.ChatKinds(), wake.KindCheck.Name, wake.KindPlan.Name, wake.KindBrief.Name)
@@ -357,6 +377,9 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	var onClose func(context.Context, *store.Tx, string) error
 	internalTasks := review.New(review.Deps{DB: db, Config: cfg, Scheduler: a.Sched, Memory: a.Memory, Digest: a.Digest,
 		Brain: a.Engine, Gateway: a.Gateway, Ledger: a.Ledger, Runtime: a.Runtime, AttentionList: a.Autonomy.ListAttention})
+	internalTasks.OnFamiliarityPublished = func(ctx context.Context) {
+		refreshDisclosurePolicy(ctx, a.Runtime.Config().MemoryDisclosure)
+	}
 	a.Gateway.Register(tools.Reflection{Service: internalTasks})
 	if cfg.Reflect.Enabled {
 		a.Reflect = internalTasks
@@ -381,6 +404,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Runtime.SetHooks(func(from, to wake.RuntimeSnapshot) {
 		ctx := context.Background()
 		prev, next := from.Config(), to.Config()
+		refreshDisclosurePolicy(ctx, next.MemoryDisclosure)
 		a.Ledger.SetPriorityGuardEnabled(next.Autonomy.Enabled)
 		if err := a.Autonomy.ApplyHotConfig(ctx, next); err != nil {
 			log.Error("热更新自主任务失败", "err", err)
@@ -449,6 +473,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	a.Ops.RegisterWake(a.Wake)
 	a.Ops.RegisterCheck(a.Wake.StartCheck)
 	a.Ops.RegisterBrain(a.Wake)
+	a.Ops.LiveConfig = a.Runtime.Config
 	a.Ops.RegisterMemory(a.Memory)
 	a.Status.SetRuntime(func(ctx context.Context) (wake.RuntimeSnapshot, string) {
 		snap := a.Runtime.Snapshot()

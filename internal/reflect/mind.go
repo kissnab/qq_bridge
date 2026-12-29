@@ -147,7 +147,7 @@ func (s *Service) WriteMind(ctx context.Context, c gateway.Call, a MindWriteArgs
 		for _, ref := range a.SourceRefs {
 			l := store.SourceLink{OwnerType: "mind_doc_ver", OwnerID: v.VerID, SourceType: "reference", SourceRef: ref}
 			if self {
-				id, err := resolvePublic(ctx, tx, r, x, ref)
+				id, err := s.resolvePublic(ctx, tx, r, x, ref)
 				if err != nil {
 					return err
 				}
@@ -165,7 +165,7 @@ func (s *Service) WriteMind(ctx context.Context, c gateway.Call, a MindWriteArgs
 }
 
 // 只从 B 的冻结白名单解析，不能通过猜测 ID 探测 A 的暂存。
-func resolvePublic(ctx context.Context, q store.Querier, r store.ReflectionRun, x Snapshot, ref string) (string, error) {
+func (s *Service) resolvePublic(ctx context.Context, q store.Querier, r store.ReflectionRun, x Snapshot, ref string) (string, error) {
 	ref = strings.TrimPrefix(ref, "memory:")
 	for _, id := range x.Public {
 		m, ok, err := store.Get[store.MemoryVersion](ctx, q, "ver_id=?", id)
@@ -187,7 +187,7 @@ func resolvePublic(ctx context.Context, q store.Querier, r store.ReflectionRun, 
 				continue
 			}
 		}
-		valid, err := publicVersion(ctx, q, id, r)
+		valid, err := publicVersion(ctx, q, id, r, s.Memory.Checker())
 		if err != nil {
 			return "", err
 		}

@@ -104,6 +104,7 @@ type Plan struct {
 	postNotes   []string
 	omittedN    int
 	peopleText   string
+	familiarityText string
 	memoriesText string
 	memAud       visibility.Audience
 	episodes     string
@@ -356,6 +357,7 @@ func (pl *Plan) render(digest string, withOmit bool) string {
 	sec("context", pl.ctxText)
 	sec("system_notice", strings.Join(notice, "\n"))
 	sec("people", pl.peopleText)
+	p.WriteString(pl.familiarityText)
 	sec("memories", pl.memoriesText)
 	sec("recent_episodes", pl.episodes)
 	sec("earlier", pl.earlier)

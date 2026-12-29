@@ -735,6 +735,8 @@ func (c fixedClock) Now() time.Time { return c.t }
 // one 运行一个判断点上的一个候选。返回结果；infra 不为空表示基础设施阻断（不算失败，稍后重跑）。
 // prepared 是一个候选在一个判断点上准备好的状态：空间、取舍和主运行的预留。
 type prepared struct {
+	from     int64
+	triggers []int64
 	binding Binding
 	digestRegistry *brain.Registry
 	vision bool
@@ -834,6 +836,7 @@ func (s *Service) prepare(ctx context.Context, rpl, dir string, p point, c Candi
 	if pr.binding.WindowFence != nil {
 		binding.WindowFence = pr.binding.WindowFence(digestProv)
 	}
+	pr.from, pr.triggers = from, trig
 	pr.plan, err = pr.b.Plan(ctx, ctxbuild.BuildSpec{DigestBinding: binding, Att: pr.it.AttID, Ses: "ses_replay", NewSession: true, Provider: digestProv, DigestModel: digestModel, Chat: spaceChat, Kind: replayKind,
 		FromSeq: from, ToSeq: sp.cut, Triggers: trig, VisionEnabled: visionEnabled,
 		Cutoff: sp.cut, CutoffTime: sp.at, CutoffPublishedAt: core.Millis(sp.at)})
@@ -893,13 +896,13 @@ func (s *Service) finish(ctx context.Context, dir string, pr *prepared) (store.R
 	gctx, stop := context.WithCancel(ctx)
 	defer stop()
 	go func() { _ = gw.Serve(gctx, ln) }()
-	replayAud := buildReplayAudience(ctx, sp.db, ses, sp.cut, sp.at)
+	replayAud := buildReplayAudience(ctx, sp.db, ses, pr.from, sp.cut, sp.at, pr.triggers)
 	var commitMemTx gateway.TxMemoryCommitter
 	if pr.mem != nil {
 		commitMemTx = func(ctx context.Context, tx *store.Tx, sesID, attID string, a visibility.Audience, bID string, delivered []gateway.DeliveredMemory, now time.Time) error {
 			ms := make([]memory.DeliveredMemory, len(delivered))
 			for i, d := range delivered {
-				ms[i] = memory.DeliveredMemory{MemID: d.MemID, VerID: d.VerID, IsPrivateInjection: d.IsPrivateInjection}
+				ms[i] = memory.DeliveredMemory{MemID: d.MemID, VerID: d.VerID, FullContent: d.FullContent, IsPrivateInjection: d.IsPrivateInjection}
 			}
 			if err := pr.mem.CommitDeliveredMemoriesTx(ctx, tx, sesID, attID, a, bID, ms, now); err != nil {
 				if errors.Is(err, memory.ErrVisibilityDenied) {
@@ -1077,10 +1080,13 @@ func (s *Service) copyMemorySnapshot(ctx context.Context, dst *store.DB) error {
 	})
 }
 
-func buildReplayAudience(ctx context.Context, db *store.DB, sesID string, cut int64, cutTime time.Time) visibility.Audience {
+func buildReplayAudience(ctx context.Context, db *store.DB, sesID string, from, cut int64, cutTime time.Time, triggers []int64) visibility.Audience {
 	speakerTexts := map[core.PersonKey]string{}
 	var newSeqs []int64
-	if ms, err := store.List[store.Message](ctx, db, "msg_seq ASC", 0, "chat = ? AND msg_seq <= ? AND kind = ?", string(spaceChat), cut, string(core.KindChat)); err == nil {
+	var targets []core.PersonKey
+	var count int
+	if ms, err := store.List[store.Message](ctx, db, "msg_seq ASC", 0, "chat = ? AND msg_seq > ? AND msg_seq <= ? AND kind = ?", string(spaceChat), from, cut, string(core.KindChat)); err == nil {
+		targets, count = visibility.ResolveTargetSpeakers(spaceChat, ms, triggers)
 		for _, m := range ms {
 			if m.FromSelf || !m.RecalledAt.IsZero() || m.Sender == "" {
 				continue
@@ -1100,6 +1106,8 @@ func buildReplayAudience(ctx context.Context, db *store.DB, sesID string, cut in
 		Kind:              "group",
 		SessionID:         sesID,
 		SpeakerTexts:      speakerTexts,
+		TargetSpeakers:    targets,
+		SpeakerCount:      count,
 		VisibleNewMsgSeqs: newSeqs,
 		Cutoff:            cut,
 		CutoffTime:        cutTime,

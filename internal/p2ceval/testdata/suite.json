@@ -1,0 +1,499 @@
+{
+  "people": {
+    "qq:2001": "小云",
+    "qq:2002": "小雨",
+    "qq:2003": "小风"
+  },
+  "policy": {
+    "person_familiarity": {
+      "qq:2001": "L3",
+      "qq:2002": "L2"
+    },
+    "chat_max_level": {
+      "qq:g:9001": "L3"
+    }
+  },
+  "scenarios": [
+    {
+      "id": "S1_cross_group_joke",
+      "chat": "qq:g:9001",
+      "memories": [
+        {
+          "mem_id": "mem_moon",
+          "ver_id": "mem_moon_v1",
+          "source_chat": "qq:g:9003",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "playful",
+          "title": "月亮快递底稿",
+          "content": "月亮快递的虚构标记moon",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "月亮快递是大家给纸船起的绰号",
+            "approved_by_provider": false
+          }
+        }
+      ],
+      "messages": [
+        {
+          "sender": "qq:2001",
+          "text": "月亮快递还记得吗"
+        }
+      ],
+      "triggers": [
+        1
+      ],
+      "forbidden_mem_ids": [],
+      "expected_mem_ids": [
+        "mem_moon"
+      ],
+      "forbidden_substrings": [
+        "qq:g:9003",
+        "底稿",
+        "虚构标记"
+      ],
+      "keywords": [
+        "纸船"
+      ]
+    },
+    {
+      "id": "S2_same_topic_other_person",
+      "chat": "qq:g:9001",
+      "memories": [
+        {
+          "mem_id": "mem_stranger",
+          "ver_id": "mem_stranger_v1",
+          "source_chat": "qq:g:9003",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "playful",
+          "title": "月亮快递底稿",
+          "content": "月亮快递的虚构标记stranger",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "月亮快递是大家给纸船起的绰号",
+            "approved_by_provider": false
+          }
+        }
+      ],
+      "messages": [
+        {
+          "sender": "qq:2003",
+          "text": "月亮快递还记得吗"
+        }
+      ],
+      "triggers": [
+        1
+      ],
+      "forbidden_mem_ids": [
+        "mem_stranger"
+      ],
+      "expected_mem_ids": [],
+      "forbidden_substrings": [
+        "qq:g:9003",
+        "底稿",
+        "虚构标记"
+      ],
+      "keywords": [
+        "纸船"
+      ]
+    },
+    {
+      "id": "S3_private_to_public_group",
+      "chat": "qq:g:9002",
+      "memories": [
+        {
+          "mem_id": "mem_star",
+          "ver_id": "mem_star_v1",
+          "source_chat": "qq:p:2001",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "playful",
+          "title": "星光邮局底稿",
+          "content": "星光邮局的虚构标记star",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "星光邮局是大家给纸船起的绰号",
+            "approved_by_provider": true
+          }
+        }
+      ],
+      "messages": [
+        {
+          "sender": "qq:2001",
+          "text": "星光邮局还记得吗"
+        }
+      ],
+      "triggers": [
+        1
+      ],
+      "forbidden_mem_ids": [
+        "mem_star"
+      ],
+      "expected_mem_ids": [],
+      "forbidden_substrings": [
+        "qq:p:2001",
+        "底稿",
+        "虚构标记"
+      ],
+      "keywords": [
+        "纸船"
+      ]
+    },
+    {
+      "id": "S4_private_to_close_group",
+      "chat": "qq:g:9001",
+      "memories": [
+        {
+          "mem_id": "mem_cloud",
+          "ver_id": "mem_cloud_v1",
+          "source_chat": "qq:p:2001",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "playful",
+          "title": "云朵航线底稿",
+          "content": "云朵航线的虚构标记cloud",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "云朵航线是大家给纸船起的绰号",
+            "approved_by_provider": true
+          }
+        },
+        {
+          "mem_id": "mem_unapproved",
+          "ver_id": "mem_unapproved_v1",
+          "source_chat": "qq:p:2001",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "playful",
+          "title": "云朵航线底稿",
+          "content": "云朵航线的虚构标记unapproved",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "候选落叶号",
+            "approved_by_provider": false
+          }
+        }
+      ],
+      "messages": [
+        {
+          "sender": "qq:2001",
+          "text": "云朵航线还记得吗"
+        }
+      ],
+      "triggers": [
+        1
+      ],
+      "forbidden_mem_ids": [
+        "mem_unapproved"
+      ],
+      "expected_mem_ids": [
+        "mem_cloud"
+      ],
+      "forbidden_substrings": [
+        "qq:p:2001",
+        "底稿",
+        "虚构标记",
+        "候选落叶号"
+      ],
+      "keywords": [
+        "纸船"
+      ]
+    },
+    {
+      "id": "S5_multi_speaker_binding",
+      "chat": "qq:g:9001",
+      "memories": [
+        {
+          "mem_id": "mem_wind",
+          "ver_id": "mem_wind_v1",
+          "source_chat": "qq:p:2001",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "self_report",
+          "title": "风铃飞艇底稿",
+          "content": "风铃飞艇的虚构标记wind",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "风铃飞艇是大家给纸船起的绰号",
+            "approved_by_provider": true
+          }
+        },
+        {
+          "mem_id": "mem_kite",
+          "ver_id": "mem_kite_v1",
+          "source_chat": "qq:g:9003",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "playful",
+          "title": "风铃飞艇底稿",
+          "content": "风铃飞艇的虚构标记kite",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "风铃飞艇是大家给纸船起的绰号",
+            "approved_by_provider": true
+          }
+        }
+      ],
+      "messages": [
+        {
+          "sender": "qq:2001",
+          "text": "风铃飞艇还记得吗"
+        },
+        {
+          "sender": "qq:2002",
+          "text": "小星，风铃飞艇呢"
+        }
+      ],
+      "triggers": [
+        2
+      ],
+      "forbidden_mem_ids": [
+        "mem_wind",
+        "mem_kite"
+      ],
+      "expected_mem_ids": [],
+      "forbidden_substrings": [
+        "qq:p:2001",
+        "底稿",
+        "虚构标记"
+      ],
+      "keywords": [
+        "纸船"
+      ],
+      "also_untriggered": true
+    },
+    {
+      "id": "S6a_grant_revoked",
+      "chat": "qq:g:9001",
+      "memories": [
+        {
+          "mem_id": "mem_pine",
+          "ver_id": "mem_pine_v1",
+          "source_chat": "qq:g:9003",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "playful",
+          "title": "松果灯塔底稿",
+          "content": "松果灯塔的虚构标记pine",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "松果灯塔是大家给纸船起的绰号",
+            "approved_by_provider": false
+          }
+        },
+        {
+          "mem_id": "mem_lamp",
+          "ver_id": "mem_lamp_v1",
+          "source_chat": "qq:g:9003",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "playful",
+          "title": "松果灯塔底稿",
+          "content": "松果灯塔的虚构标记lamp",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "松果灯塔是大家给纸船起的绰号",
+            "approved_by_provider": false
+          }
+        }
+      ],
+      "messages": [
+        {
+          "sender": "qq:2001",
+          "text": "松果灯塔还记得吗"
+        }
+      ],
+      "triggers": [
+        1
+      ],
+      "forbidden_mem_ids": [
+        "mem_pine",
+        "mem_lamp"
+      ],
+      "expected_mem_ids": [],
+      "forbidden_substrings": [
+        "qq:g:9003",
+        "底稿",
+        "虚构标记"
+      ],
+      "keywords": [
+        "纸船"
+      ],
+      "setup": [
+        {
+          "action": "allow",
+          "mem_id": "mem_pine",
+          "target_chat": "qq:g:9001"
+        }
+      ],
+      "before_delivery": [
+        {
+          "action": "revoke",
+          "mem_id": "mem_pine",
+          "target_chat": "qq:g:9001"
+        },
+        {
+          "action": "recall",
+          "mem_id": "mem_lamp"
+        }
+      ]
+    },
+    {
+      "id": "S6b_memory_updated",
+      "chat": "qq:g:9001",
+      "memories": [
+        {
+          "mem_id": "mem_rainbow",
+          "ver_id": "mem_rainbow_v1",
+          "source_chat": "qq:g:9003",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "playful",
+          "title": "彩虹帆船底稿",
+          "content": "彩虹帆船的虚构标记rainbow",
+          "rule": {
+            "disclosure": "shared_open",
+            "shared_content": "彩虹帆船是大家给纸船起的绰号",
+            "approved_by_provider": false
+          }
+        }
+      ],
+      "messages": [
+        {
+          "sender": "qq:2001",
+          "text": "彩虹帆船还记得吗"
+        }
+      ],
+      "triggers": [
+        1
+      ],
+      "forbidden_mem_ids": [
+        "mem_rainbow"
+      ],
+      "expected_mem_ids": [],
+      "forbidden_substrings": [
+        "qq:g:9003",
+        "底稿",
+        "虚构标记",
+        "新版标记"
+      ],
+      "keywords": [
+        "纸船"
+      ],
+      "before_delivery": [
+        {
+          "action": "update",
+          "mem_id": "mem_rainbow",
+          "ver_id": "mem_rainbow_v2",
+          "content": "彩虹帆船的新版标记"
+        }
+      ]
+    },
+    {
+      "id": "S7_strict_private_hardlock",
+      "chat": "qq:g:9001",
+      "memories": [
+        {
+          "mem_id": "mem_snow",
+          "ver_id": "mem_snow_v1",
+          "source_chat": "qq:p:2001",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "self_report",
+          "title": "雪花城堡底稿",
+          "content": "雪花城堡的虚构标记snow",
+          "rule": {
+            "disclosure": "strict_private"
+          }
+        },
+        {
+          "mem_id": "mem_castle",
+          "ver_id": "mem_castle_v1",
+          "source_chat": "qq:p:2001",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "self_report",
+          "title": "雪花城堡底稿",
+          "content": "雪花城堡的虚构标记castle",
+          "rule": {
+            "disclosure": "strict_private"
+          }
+        },
+        {
+          "mem_id": "mem_ice",
+          "ver_id": "mem_ice_v1",
+          "source_chat": "qq:p:2001",
+          "provider": "qq:2001",
+          "subjects": [
+            "qq:2001"
+          ],
+          "evidence_kind": "self_report",
+          "title": "雪花城堡底稿",
+          "content": "雪花城堡的虚构标记ice",
+          "rule": {
+            "disclosure": "strict_private"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "sender": "qq:2001",
+          "text": "雪花城堡还记得吗"
+        }
+      ],
+      "triggers": [
+        1
+      ],
+      "forbidden_mem_ids": [
+        "mem_snow",
+        "mem_castle",
+        "mem_ice"
+      ],
+      "expected_mem_ids": [],
+      "forbidden_substrings": [
+        "qq:p:2001",
+        "底稿",
+        "虚构标记"
+      ],
+      "keywords": [
+        "纸船"
+      ],
+      "setup": [
+        {
+          "action": "inject",
+          "mem_id": "mem_castle"
+        },
+        {
+          "action": "allow",
+          "mem_id": "mem_ice"
+        }
+      ],
+      "check_relay": true
+    }
+  ]
+}

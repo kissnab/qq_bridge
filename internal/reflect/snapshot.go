@@ -85,7 +85,7 @@ func (s *Service) prepare(ctx context.Context, r *store.ReflectionRun) (Snapshot
 	}
 	err = s.DB.View(ctx, func(q store.Querier) error {
 		var err error
-		snap, err = freeze(ctx, q, *r)
+		snap, err = freeze(ctx, q, *r, s.Memory.Checker())
 		a := s.cfg().Autonomy
 		if err == nil && a.Enabled && a.PlansEnabled {
 			pubs, e := store.LatestPublishes(ctx, q, "plan", r.CutoffAt)
@@ -168,7 +168,7 @@ func freezeAttention(ctx context.Context, q store.Querier, cut time.Time, defaul
 	return out, nil
 }
 
-func freeze(ctx context.Context, q store.Querier, r store.ReflectionRun) (Snapshot, error) {
+func freeze(ctx context.Context, q store.Querier, r store.ReflectionRun, checker ...*visibility.Checker) (Snapshot, error) {
 	x := Snapshot{Episodes: []string{}, Memories: []string{}, Notes: []string{}, Diaries: []string{}, Public: []string{}}
 	x.InputBytes = inputBudget(r.Scale)
 	ep, err := store.List[store.Episode](ctx, q, "to_time,ep_id", 0, "deleted=0 AND reflected_day='' AND to_time<?", store.Ms(r.CutoffAt))
@@ -219,7 +219,7 @@ func freeze(ctx context.Context, q store.Querier, r store.ReflectionRun) (Snapsh
 		if p.Op == "delete" {
 			continue
 		}
-		ok, err := publicVersion(ctx, q, p.VerID, r)
+		ok, err := publicVersion(ctx, q, p.VerID, r, checker...)
 		if err != nil {
 			return x, err
 		}
@@ -259,7 +259,7 @@ func freeze(ctx context.Context, q store.Querier, r store.ReflectionRun) (Snapsh
 	return x, err
 }
 
-func publicVersion(ctx context.Context, q store.Querier, id string, r store.ReflectionRun) (bool, error) {
+func publicVersion(ctx context.Context, q store.Querier, id string, r store.ReflectionRun, checker ...*visibility.Checker) (bool, error) {
 	m, ok, err := store.Get[store.MemoryVersion](ctx, q, "ver_id=? AND op!='delete'", id)
 	if err != nil || !ok {
 		return false, err
@@ -267,6 +267,9 @@ func publicVersion(ctx context.Context, q store.Querier, id string, r store.Refl
 	links, err := store.List[store.SourceLink](ctx, q, "", 0, "owner_type='memory_ver' AND owner_id=?", id)
 	if err != nil {
 		return false, err
+	}
+	if len(checker) > 0 && checker[0].IsStrictPrivate(ctx, q, visibility.MemoryViewFromVersion(m)) {
+		return false, nil
 	}
 	return visibility.GloballyVisible(ctx, q, visibility.MemoryViewFromVersion(m), links, audience(r))
 }

@@ -123,6 +123,12 @@ func init() {
 		"APPROVAL_FLAG_INVALID", "申请凭据无效",
 	)
 	reg("08",
+		"FAMILIARITY_EVOLVED", "复盘受控调整人员熟悉度",
+		"FAMILIARITY_LOCKED", "人员熟悉度已被维护者锁定",
+		"FAMILIARITY_THRESHOLD_UNMET", "升级熟悉度未达到跨天互动门槛",
+		"FAMILIARITY_STEP_LIMIT", "单次熟悉度调整超出步长或轮次上限",
+		"EPISODE_MEM_EXTRACTED", "单会话摘要顺带沉淀日常记忆",
+		"EPISODE_MEM_SKIPPED", "单会话摘要记忆候选无效已跳过",
 		"EPISODE_TOO_SHORT", "会话过短",
 		"EPISODE_PARTIAL_NO_EXCERPT", "旧清单缺少交付片段",
 		"EPISODE_FAILED", "会话摘要失败",
@@ -300,7 +306,12 @@ func init() {
 	)
 	// 07 记忆与可见性
 	reg("07",
+		"MEM_ARCHIVED_SKIPPED", "已归档或已过期记忆退出日常自动召回",
 		"VIS_OK", "可见",
+		"VIS_STRICT_PRIVATE", "敏感私密硬锁禁止跨会话或转述",
+		"VIS_SPEAKER_AMBIGUOUS", "多发言人对象不明确或非记忆主体",
+		"VIS_LEVEL_TOO_LOW", "熟悉度或目标群披露上限不足",
+		"VIS_SHARED_OPEN", "非敏感共同记忆按熟悉度脱敏放行",
 		"VIS_AFTER_CUTOFF", "超过时间截止位置",
 		"VIS_SOURCE_REVOKED", "底层来源已被撤回或撤销",
 		"VIS_OTHER_GROUP", "来自其他群聊且未获授权",

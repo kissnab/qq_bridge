@@ -478,7 +478,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 		if o.enabled(KindPlan.Name, w.Chat) || o.d.Identity.IsMaintainerChat(w.Chat) && a.Enabled && a.PlansEnabled {
 			allowed = append(allowed, "plan_create", "plan_update", "plan_cancel", "plan_list")
 		}
-		aud := o.buildAudience(ctx, w, ses.ID)
+		aud := o.buildAudience(ctx, w, ses.ID, triggers)
 		var commitMemoriesTx gateway.TxMemoryCommitter
 		type memoryCommitter interface {
 			CommitDeliveredMemoriesTx(ctx context.Context, tx *store.Tx, sesID, attID string, aud visibility.Audience, batchID string, delivered []memory.DeliveredMemory, now time.Time) error
@@ -487,7 +487,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 			commitMemoriesTx = func(ctx context.Context, tx *store.Tx, sesID, attID string, a visibility.Audience, batID string, delivered []gateway.DeliveredMemory, now time.Time) error {
 				ms := make([]memory.DeliveredMemory, len(delivered))
 				for i, d := range delivered {
-					ms[i] = memory.DeliveredMemory{MemID: d.MemID, VerID: d.VerID, IsPrivateInjection: d.IsPrivateInjection}
+					ms[i] = memory.DeliveredMemory{MemID: d.MemID, VerID: d.VerID, FullContent: d.FullContent, IsPrivateInjection: d.IsPrivateInjection}
 				}
 				if err := mc.CommitDeliveredMemoriesTx(ctx, tx, sesID, attID, a, batID, ms, now); err != nil {
 					if errors.Is(err, memory.ErrVisibilityDenied) {
@@ -1191,7 +1191,7 @@ func (o *Orchestrator) collectInlineImages(ctx context.Context, w store.Wake, tr
 }
 
 // buildAudience 构造本次尝试的记忆可见性受众（含 MR-01 按发送者分组的本批消息纯文本）。
-func (o *Orchestrator) buildAudience(ctx context.Context, w store.Wake, sesID string) visibility.Audience {
+func (o *Orchestrator) buildAudience(ctx context.Context, w store.Wake, sesID string, triggers []int64) visibility.Audience {
 	kind := "group"
 	if o.d.Identity.IsMaintainerChat(w.Chat) {
 		kind = "maintainer"
@@ -1200,10 +1200,13 @@ func (o *Orchestrator) buildAudience(ctx context.Context, w store.Wake, sesID st
 	}
 	speakerTexts := map[core.PersonKey]string{}
 	var newMsgSeqs []int64
+	var targets []core.PersonKey
+	var count int
 	if w.RangeToSeq > w.RangeFromSeq {
 		if ms, err := store.List[store.Message](ctx, o.d.DB, "msg_seq", 0,
 			"chat = ? AND msg_seq > ? AND msg_seq <= ? AND kind = ?",
 			string(w.Chat), w.RangeFromSeq, w.RangeToSeq, string(core.KindChat)); err == nil {
+			targets, count = visibility.ResolveTargetSpeakers(w.Chat, ms, triggers)
 			for _, m := range ms {
 				if m.FromSelf || !m.RecalledAt.IsZero() || m.Sender == "" {
 					continue
@@ -1226,6 +1229,8 @@ func (o *Orchestrator) buildAudience(ctx context.Context, w store.Wake, sesID st
 		Kind:              kind,
 		SessionID:         sesID,
 		SpeakerTexts:      speakerTexts,
+		TargetSpeakers:    targets,
+		SpeakerCount:      count,
 		VisibleNewMsgSeqs: newMsgSeqs,
 	}
 }

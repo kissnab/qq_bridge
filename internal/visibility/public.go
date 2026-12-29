@@ -13,6 +13,10 @@ func GloballyVisible(ctx context.Context, q store.Querier, m MemoryView, links [
 	if a.CutoffPublishedAt <= 0 || m.BasisPos > a.Cutoff {
 		return false, nil
 	}
+	info, err := inspectSources(ctx, q, m, links, a)
+	if err != nil || info.locked || info.invalid {
+		return false, err
+	}
 	switch m.Visibility {
 	case "public":
 	case "group", "private":

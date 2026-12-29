@@ -32,6 +32,7 @@ type Deps struct {
 	Gate func(context.Context, string) error
 	Slot func(context.Context) (func(), error)
 	FreeSlot func(context.Context) (func(), error)
+	OnFamiliarityPublished func(context.Context)
 	AttentionList func(context.Context, store.Querier, string) ([]store.AttentionState, error)
 }
 

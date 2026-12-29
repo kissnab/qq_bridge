@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/brain"
@@ -95,6 +96,7 @@ func (c Config) Validate() error {
 
 // Builder 组装上下文。
 type Builder struct {
+	policy atomic.Pointer[visibility.Policy]
 	AttentionEnabled func(core.ChatKey) bool
 	db    *store.DB
 	cfg   Config
@@ -584,6 +586,11 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 		return nil, err
 	}
 	items = append(items, peopleItems...)
+	hints := b.familiarity(spec, r, shown, b.cfg.People-Tokens(peopleText))
+	if hints != "" {
+		items = append(items, item{section: "familiarity", kind: "familiarity_hint", key: string(spec.Chat),
+			outcome: "included", tokens: Tokens(hints)})
+	}
 
 	// <memories>：按需自动召回长期记忆（07 §5.3）
 	memText, memItems, memAud, err := b.recallMemories(ctx, spec, msgs)
@@ -737,7 +744,7 @@ func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 	items = append(items, noticeItems...)
 	items = append(items, depItems...)
 	pl := &Plan{spec: spec, now: now, ctxText: ctxText.String(), noticeText: noticeText, preNotes: peopleNotes, omitNotes: omitNotes, postNotes: notes,
-		omittedN: omitted + floodN, peopleText: peopleText, memoriesText: memText, memAud: memAud, episodes: episodes.String(), earlier: earlier.String(), patrol: patrol.String(), quoted: quoted.String(), newMessages: nm.String(), sendText: sendText,
+		omittedN: omitted + floodN, peopleText: peopleText, familiarityText: hints, memoriesText: memText, memAud: memAud, episodes: episodes.String(), earlier: earlier.String(), patrol: patrol.String(), quoted: quoted.String(), newMessages: nm.String(), sendText: sendText,
 		items: items, held: held}
 	b.planDigest(pl, r, omittedMsgs, injected)
 	pl.EstTokens = int64(Tokens(pl.render("", true)))
@@ -1001,6 +1008,7 @@ func (b *Builder) MarkSubmitted(ctx context.Context, tx *store.Tx, manifest stri
 	delivered := make([]memory.DeliveredMemory, 0, len(its))
 	for _, it := range its {
 		delivered = append(delivered, memory.DeliveredMemory{
+			FullContent:        it.Reason != "VIS_SHARED_OPEN",
 			MemID:              it.Key,
 			VerID:              it.Ref,
 			IsPrivateInjection: it.Kind == "private_memory",

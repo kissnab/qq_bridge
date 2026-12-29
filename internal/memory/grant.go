@@ -73,6 +73,9 @@ func (s *Service) RequestGrant(ctx context.Context, in GrantRequestInput) (Grant
 			return fmt.Errorf("%w: 目标记忆不存在或已删除", ErrConfirmChatForbidden)
 		}
 
+		if s.vis.IsStrictPrivate(ctx, tx, mv) {
+			return fmt.Errorf("%w: VIS_STRICT_PRIVATE", ErrConfirmChatForbidden)
+		}
 		// MR-02 / M-C02 确认会话与全来源硬校验：
 		// 1. 仅支持 private / group 记忆，且必须存在底层来源
 		if mv.Visibility != "private" && mv.Visibility != "group" {
@@ -111,7 +114,7 @@ func (s *Service) RequestGrant(ctx context.Context, in GrantRequestInput) (Grant
 		if err != nil {
 			return err
 		}
-		if !vr.Allowed {
+		if !vr.Allowed || vr.HideSourceChat {
 			return fmt.Errorf("%w: 当前会话对部分底层来源不可见或来源已撤回（%s）", ErrConfirmChatForbidden, vr.Reason)
 		}
 
@@ -226,6 +229,13 @@ func (s *Service) ConfirmGrant(ctx context.Context, in GrantConfirmInput) (Grant
 		}
 		if req.ConfirmChat != in.Chat {
 			return fmt.Errorf("%w: 只能在原确认会话核销", ErrConfirmChatForbidden)
+		}
+		v, found, err := store.Get[store.MemoryVersion](ctx, tx, "mem_id=? AND ver_id=?", req.MemID, req.MemVerID)
+		if err != nil {
+			return err
+		}
+		if !found || s.vis.IsStrictPrivate(ctx, tx, visibility.MemoryViewFromVersion(v)) {
+			return fmt.Errorf("%w: 版本不存在或 VIS_STRICT_PRIVATE", ErrConfirmChatForbidden)
 		}
 		// 幂等处理：若已核销过，直接返回已生效而不重复写入 grants
 		if req.State == "confirmed" {

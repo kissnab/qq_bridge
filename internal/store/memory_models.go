@@ -72,50 +72,60 @@ type MergedRef struct {
 
 // MemoryVersion 是 memory_versions 表的一行（07 §2.2）。
 type MemoryVersion struct {
-	VerID        string          `gorm:"column:ver_id;primaryKey"`
-	MemID        string          `gorm:"column:mem_id"`
-	BatID        string          `gorm:"column:bat_id"`
-	TcID         string          `gorm:"column:tc_id"`
-	BaseVerID    string          `gorm:"column:base_ver_id"`
-	Op           string          `gorm:"column:op"`
-	Category     string          `gorm:"column:category"`
-	EvidenceKind string          `gorm:"column:evidence_kind"`
-	Provider     core.PersonKey  `gorm:"column:provider"`
-	Subjects     []string        `gorm:"column:subjects_json;serializer:json"`
-	SourceChat   core.ChatKey    `gorm:"column:source_chat"`
-	Visibility   string          `gorm:"column:visibility"`
-	Scope        json.RawMessage `gorm:"column:scope_json;serializer:json"`
-	BasisPos     int64           `gorm:"column:basis_pos"`
-	Title        string          `gorm:"column:title"`
-	Content      string          `gorm:"column:content"`
-	Tags         []string        `gorm:"column:tags_json;serializer:json"`
-	Confidence   float64         `gorm:"column:confidence"`
-	MergedFrom   []MergedRef     `gorm:"column:merged_from_json;serializer:json"`
-	RevokeReason string          `gorm:"column:revoke_reason"`
-	CreatedAt    time.Time       `gorm:"column:created_at;serializer:millis"`
+	VerID              string          `gorm:"column:ver_id;primaryKey"`
+	MemID              string          `gorm:"column:mem_id"`
+	BatID              string          `gorm:"column:bat_id"`
+	TcID               string          `gorm:"column:tc_id"`
+	BaseVerID          string          `gorm:"column:base_ver_id"`
+	Op                 string          `gorm:"column:op"`
+	Category           string          `gorm:"column:category"`
+	EvidenceKind       string          `gorm:"column:evidence_kind"`
+	Provider           core.PersonKey  `gorm:"column:provider"`
+	Subjects           []string        `gorm:"column:subjects_json;serializer:json"`
+	SourceChat         core.ChatKey    `gorm:"column:source_chat"`
+	Visibility         string          `gorm:"column:visibility"`
+	Tier               string          `gorm:"column:tier"`
+	ExpiresAt          int64           `gorm:"column:expires_at"` // UTC 毫秒，0 表示永不过期
+	DisclosureLevel    string          `gorm:"column:disclosure_level"`
+	SharedContent      string          `gorm:"column:shared_content"`
+	ApprovedByProvider bool            `gorm:"column:approved_by_provider"`
+	Scope              json.RawMessage `gorm:"column:scope_json;serializer:json"`
+	BasisPos           int64           `gorm:"column:basis_pos"`
+	Title              string          `gorm:"column:title"`
+	Content            string          `gorm:"column:content"`
+	Tags               []string        `gorm:"column:tags_json;serializer:json"`
+	Confidence         float64         `gorm:"column:confidence"`
+	MergedFrom         []MergedRef     `gorm:"column:merged_from_json;serializer:json"`
+	RevokeReason       string          `gorm:"column:revoke_reason"`
+	CreatedAt          time.Time       `gorm:"column:created_at;serializer:millis"`
 }
 
 func (MemoryVersion) TableName() string { return "memory_versions" }
 
 // Memory 是 memories 表的当前已发布快照（07 §2.2）。
 type Memory struct {
-	MemID        string          `gorm:"column:mem_id;primaryKey"`
-	VerID        string          `gorm:"column:ver_id"`
-	Category     string          `gorm:"column:category"`
-	EvidenceKind string          `gorm:"column:evidence_kind"`
-	Provider     core.PersonKey  `gorm:"column:provider"`
-	Subjects     []string        `gorm:"column:subjects_json;serializer:json"`
-	SourceChat   core.ChatKey    `gorm:"column:source_chat"`
-	Visibility   string          `gorm:"column:visibility"`
-	Scope        json.RawMessage `gorm:"column:scope_json;serializer:json"`
-	BasisPos     int64           `gorm:"column:basis_pos"`
-	Title        string          `gorm:"column:title"`
-	Content      string          `gorm:"column:content"`
-	Tags         []string        `gorm:"column:tags_json;serializer:json"`
-	Confidence   float64         `gorm:"column:confidence"`
-	Deleted      bool            `gorm:"column:deleted"`
-	CreatedAt    time.Time       `gorm:"column:created_at;serializer:millis"`
-	UpdatedAt    time.Time       `gorm:"column:updated_at;serializer:millis"`
+	MemID              string          `gorm:"column:mem_id;primaryKey"`
+	VerID              string          `gorm:"column:ver_id"`
+	Category           string          `gorm:"column:category"`
+	EvidenceKind       string          `gorm:"column:evidence_kind"`
+	Provider           core.PersonKey  `gorm:"column:provider"`
+	Subjects           []string        `gorm:"column:subjects_json;serializer:json"`
+	SourceChat         core.ChatKey    `gorm:"column:source_chat"`
+	Visibility         string          `gorm:"column:visibility"`
+	Tier               string          `gorm:"column:tier"`
+	ExpiresAt          int64           `gorm:"column:expires_at"` // UTC 毫秒，0 表示永不过期
+	DisclosureLevel    string          `gorm:"column:disclosure_level"`
+	SharedContent      string          `gorm:"column:shared_content"`
+	ApprovedByProvider bool            `gorm:"column:approved_by_provider"`
+	Scope              json.RawMessage `gorm:"column:scope_json;serializer:json"`
+	BasisPos           int64           `gorm:"column:basis_pos"`
+	Title              string          `gorm:"column:title"`
+	Content            string          `gorm:"column:content"`
+	Tags               []string        `gorm:"column:tags_json;serializer:json"`
+	Confidence         float64         `gorm:"column:confidence"`
+	Deleted            bool            `gorm:"column:deleted"`
+	CreatedAt          time.Time       `gorm:"column:created_at;serializer:millis"`
+	UpdatedAt          time.Time       `gorm:"column:updated_at;serializer:millis"`
 }
 
 func (Memory) TableName() string { return "memories" }

@@ -18,14 +18,15 @@ var allModels = []any{
 	&Wake{}, &Attempt{}, &Session{}, &ChatState{}, &Pause{}, &BrainState{}, &BrainRuntime{}, &BrainProviderState{}, &AttemptRun{}, &ReservationRun{}, &Batch{}, &OutboxDep{},
 	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &Media{}, &MediaRef{}, &FileRef{}, &ChatDigest{},
 	&EntityHead{}, &BatchEntity{}, &BatchEntityOp{}, &EntityPublish{}, &MemoryVersion{}, &Memory{}, &SourceLink{}, &GrantRequest{}, &Grant{}, &MemoryVector{}, &MemoryAccess{}, &SelfNoteVersion{}, &SelfNote{},
-	&EpisodeVersion{}, &Episode{}, &MindDocVersion{}, &MindDoc{}, &MindExportState{}, &ReflectionRun{}, &DailyStat{},
+	&EpisodeVersion{}, &Episode{}, &MindDocVersion{}, &MindDoc{}, &MindExportState{}, &PersonFamiliarityState{}, &PersonFamiliarityEvent{},
+	&ReflectionRun{}, &DailyStat{},
 	&AttemptExposure{}, &SessionExposure{}, &AttentionVersion{}, &AttentionState{}, &AttentionRuntime{}, &PlanVersion{}, &Plan{}, &PlanContactItem{}, &PlanDispatch{}, &PlanNotification{}, &AutonomyEvent{}, &ApprovalEvent{}, &Approval{}, &ApprovalAction{},
 }
 
 func TestModelsMatchSchema(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
-	if LatestVersion() != 18 {
+	if LatestVersion() != 21 {
 		t.Fatalf("schema %d", LatestVersion())
 	}
 	for _, m := range allModels {
@@ -163,5 +164,130 @@ func TestUpgradeFileAssets18(t *testing.T) {
 	got.At = row.At
 	if got != row {
 		t.Fatalf("got %+v want %+v", got, row)
+	}
+}
+
+func TestUpgradeMemoryDisclosure19(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v18.db")
+	w, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := (&DB{wsql: w}).migrateTo(ctx, 18); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO memory_versions(ver_id,mem_id,bat_id,op,category,evidence_kind,provider,source_chat,visibility,content,created_at)
+		 VALUES('v','m','b','create','fact','self_report','qq:1','qq:p:1','private','old',1)`,
+		`INSERT INTO memories(mem_id,ver_id,category,evidence_kind,provider,source_chat,visibility,content,created_at,updated_at)
+		 SELECT mem_id,ver_id,category,evidence_kind,provider,source_chat,visibility,content,created_at,1 FROM memory_versions`,
+	} {
+		if _, err := w.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Close()
+	for range 2 {
+		db, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := db.SchemaVersion(ctx); err != nil || n != LatestVersion() {
+			t.Fatal(n, err)
+		}
+		m, ok, err := Get[Memory](ctx, db, "mem_id=?", "m")
+		if err != nil || !ok || m.Content != "old" || m.DisclosureLevel != "" || m.SharedContent != "" || m.ApprovedByProvider {
+			t.Fatal(m, err)
+		}
+		v, ok, err := Get[MemoryVersion](ctx, db, "ver_id=?", "v")
+		if err != nil || !ok || v.Content != "old" || v.DisclosureLevel != "" || v.SharedContent != "" || v.ApprovedByProvider {
+			t.Fatal(v, err)
+		}
+		db.Close()
+	}
+}
+
+func TestUpgradeMemoryTier20(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v19.db")
+	w, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := (&DB{wsql: w}).migrateTo(ctx, 19); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO memory_versions(ver_id,mem_id,bat_id,op,category,evidence_kind,provider,source_chat,visibility,content,created_at)
+		 VALUES('v','m','b','create','fact','self_report','qq:1','qq:p:1','private','old',1)`,
+		`INSERT INTO memories(mem_id,ver_id,category,evidence_kind,provider,source_chat,visibility,content,created_at,updated_at)
+		 SELECT mem_id,ver_id,category,evidence_kind,provider,source_chat,visibility,content,created_at,1 FROM memory_versions`,
+	} {
+		if _, err := w.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Close()
+	for range 2 {
+		db, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := db.SchemaVersion(ctx); err != nil || n != LatestVersion() {
+			t.Fatal(n, err)
+		}
+		m, ok, err := Get[Memory](ctx, db, "mem_id=?", "m")
+		if err != nil || !ok || m.Content != "old" || m.Tier != "permanent" || m.ExpiresAt != 0 {
+			t.Fatal(m, err)
+		}
+		v, ok, err := Get[MemoryVersion](ctx, db, "ver_id=?", "v")
+		if err != nil || !ok || v.Content != "old" || v.Tier != "permanent" || v.ExpiresAt != 0 {
+			t.Fatal(v, err)
+		}
+		db.Close()
+	}
+}
+
+func TestUpgradeFamiliarityEvolution21(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v20.db")
+	w, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := (&DB{wsql: w}).migrateTo(ctx, 20); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	for i := range 2 {
+		db, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := db.SchemaVersion(ctx); err != nil || n != 21 {
+			t.Fatal(n, err)
+		}
+		if i == 0 {
+			err = db.Write(ctx, func(tx *Tx) error {
+				if err := Insert(ctx, tx, &PersonFamiliarityEvent{EvID: "e", Person: "qq:1", State: "published"}); err != nil {
+					return err
+				}
+				return Insert(ctx, tx, &PersonFamiliarityState{Person: "qq:1", Level: "L2", UpdatedAt: time.UnixMilli(1234)})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if v, ok, err := Get[PersonFamiliarityState](ctx, db, "person=?", "qq:1"); err != nil || !ok || v.Level != "L2" || Ms(v.UpdatedAt) != 1234 {
+			t.Fatal(v, err)
+		}
+		if n, err := Count[PersonFamiliarityEvent](ctx, db, "state='published'"); err != nil || n != 1 {
+			t.Fatal(n, err)
+		}
+		db.Close()
 	}
 }

@@ -123,6 +123,9 @@ const schemaSave = `{
   "properties": {
     "op": {"type": "string", "enum": ["create", "update", "delete"]},
     "mem_id": {"type": "string", "description": "update/delete 时必填"},
+    "tier": {"type": "string", "enum": ["permanent", "temporary", "archive"], "description": "新建默认 permanent，更新省略则保留原时效"},
+    "ttl_days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "temporary 有效天数，默认 14 天"},
+    "disclosure_level": {"type": "string", "enum": ["chat_local", "strict_private"], "description": "可选：若涉及真实身份、住址、联系方式、财务、健康、情感秘密、背后评价他人或对方要求保密，请标为 strict_private 以硬锁在原会话"},
     "merge_from": {
       "type": "array",
       "items": {
@@ -249,8 +252,34 @@ func (p Provider) runSearch(ctx context.Context, c gateway.Call) (gateway.Result
 		return out, nil
 	}
 	for _, h := range res.Hits {
-		var line strings.Builder
-		fmt.Fprintf(&line, "[%s] (%s/%s)", h.Memory.MemID, h.Memory.Category, h.Memory.EvidenceKind)
+		out.Items = append(out.Items, searchItem(h))
+	}
+	if res.More {
+		out.Items = append(out.Items, gateway.Item{Control: gateway.CtlMore})
+	}
+	return out, nil
+}
+
+func searchItem(h mem.SearchHit) gateway.Item {
+	var line strings.Builder
+	fmt.Fprintf(&line, "[%s] (%s/%s)", h.Memory.MemID, h.Memory.Category, h.Memory.EvidenceKind)
+	tier := h.EffectiveTier
+	if tier == "" {
+		tier = mem.EffectiveTier(h.Memory.Tier, h.Memory.ExpiresAt, time.Now())
+	}
+	switch tier {
+	case mem.TierArchive:
+		line.WriteString(" [已归档]")
+	case mem.TierTemporary:
+		if h.Memory.ExpiresAt > 0 {
+			fmt.Fprintf(&line, " [阶段性，至 %s]", time.UnixMilli(h.Memory.ExpiresAt).In(time.Local).Format("2006-01-02"))
+		}
+	}
+	sources := h.Sources
+	if h.HideSourceChat {
+		line.WriteString(" " + h.DisclosedContent + " 来源=跨会话共同记忆(已脱敏)")
+		sources = []string{"mem:" + h.Memory.MemID}
+	} else {
 		if h.Memory.Title != "" {
 			fmt.Fprintf(&line, " %s：", h.Memory.Title)
 		} else {
@@ -263,20 +292,17 @@ func (p Provider) runSearch(ctx context.Context, c gateway.Call) (gateway.Result
 		if h.Annotation != "" {
 			fmt.Fprintf(&line, " [%s]", h.Annotation)
 		}
-		out.Items = append(out.Items, gateway.Item{
-			Text:    line.String(),
-			Sources: h.Sources,
-			Memory: &gateway.DeliveredMemory{
-				MemID:              h.Memory.MemID,
-				VerID:              h.Memory.VerID,
-				IsPrivateInjection: h.IsPrivateInjection,
-			},
-		})
 	}
-	if res.More {
-		out.Items = append(out.Items, gateway.Item{Control: gateway.CtlMore})
+	return gateway.Item{
+		Text:    line.String(),
+		Sources: sources,
+		Memory: &gateway.DeliveredMemory{
+			FullContent:        !h.HideSourceChat,
+			MemID:              h.Memory.MemID,
+			VerID:              h.Memory.VerID,
+			IsPrivateInjection: h.IsPrivateInjection,
+		},
 	}
-	return out, nil
 }
 
 func (p Provider) runSave(ctx context.Context, c gateway.Call) (gateway.Result, error) {
@@ -288,17 +314,22 @@ func (p Provider) runSave(ctx context.Context, c gateway.Call) (gateway.Result, 
 		}, nil
 	}
 	var a struct {
-		Op           string            `json:"op"`
-		MemID        string            `json:"mem_id"`
-		MergeFrom    []store.MergedRef `json:"merge_from"`
-		Category     string            `json:"category"`
-		EvidenceKind string            `json:"evidence_kind"`
-		Subjects     []string          `json:"subjects"`
-		Title        string            `json:"title"`
-		Content      string            `json:"content"`
-		Tags         []string          `json:"tags"`
-		Confidence   float64           `json:"confidence"`
-		SourceRefs   []string          `json:"source_refs"`
+		Op                 string            `json:"op"`
+		MemID              string            `json:"mem_id"`
+		Tier               string            `json:"tier"`
+		TTLDays            int               `json:"ttl_days"`
+		DisclosureLevel    string            `json:"disclosure_level"`
+		ApprovedByProvider json.RawMessage   `json:"approved_by_provider"`
+		SharedContent      json.RawMessage   `json:"shared_content"`
+		MergeFrom          []store.MergedRef `json:"merge_from"`
+		Category           string            `json:"category"`
+		EvidenceKind       string            `json:"evidence_kind"`
+		Subjects           []string          `json:"subjects"`
+		Title              string            `json:"title"`
+		Content            string            `json:"content"`
+		Tags               []string          `json:"tags"`
+		Confidence         float64           `json:"confidence"`
+		SourceRefs         []string          `json:"source_refs"`
 	}
 	if len(c.Args) > 0 {
 		if err := json.Unmarshal(c.Args, &a); err != nil {
@@ -309,22 +340,28 @@ func (p Provider) runSave(ctx context.Context, c gateway.Call) (gateway.Result, 
 	if aud.Chat == "" {
 		aud.Chat = c.Chat
 	}
+	if a.ApprovedByProvider != nil || a.SharedContent != nil {
+		return gateway.Result{}, gateway.ArgError{Msg: "memory_save 不允许设置跨群文案或提供者确认"}
+	}
 	res, err := p.Svc.SaveMemory(ctx, mem.SaveMemoryRequest{
-		BatID:        c.BatID,
-		TcID:         c.ID,
-		Audience:     aud,
-		Fence:        c.WriteFence,
-		Op:           a.Op,
-		MemID:        a.MemID,
-		MergeFrom:    a.MergeFrom,
-		Category:     a.Category,
-		EvidenceKind: a.EvidenceKind,
-		Subjects:     a.Subjects,
-		Title:        a.Title,
-		Content:      a.Content,
-		Tags:         a.Tags,
-		Confidence:   a.Confidence,
-		SourceRefs:   a.SourceRefs,
+		BatID:           c.BatID,
+		TcID:            c.ID,
+		Audience:        aud,
+		Fence:           c.WriteFence,
+		Op:              a.Op,
+		MemID:           a.MemID,
+		MergeFrom:       a.MergeFrom,
+		Tier:            a.Tier,
+		TTLDays:         a.TTLDays,
+		DisclosureLevel: a.DisclosureLevel,
+		Category:        a.Category,
+		EvidenceKind:    a.EvidenceKind,
+		Subjects:        a.Subjects,
+		Title:           a.Title,
+		Content:         a.Content,
+		Tags:            a.Tags,
+		Confidence:      a.Confidence,
+		SourceRefs:      a.SourceRefs,
 	})
 	if err != nil {
 		switch {

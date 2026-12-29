@@ -239,22 +239,37 @@ func (p Pair) SaveLocked(id string, c, e []byte) error {
 
 // ColdFields always compares to boot, including after multiple hot applies.
 func ColdFields(boot, disk Config, before, after Secrets) []string {
-	// The form serializes absent lists as empty lists.
+	// The form serializes absent collections as empty collections.
 	for _, c := range []*Config{&boot, &disk} {
+		if len(c.MemoryDisclosure.PersonFamiliarity) == 0 {
+			c.MemoryDisclosure.PersonFamiliarity = nil
+		}
+		if len(c.MemoryDisclosure.ChatMaxLevel) == 0 {
+			c.MemoryDisclosure.ChatMaxLevel = nil
+		}
+		if len(c.Usage.Limits) == 0 {
+			c.Usage.Limits = nil
+		}
 		if len(c.Router.IgnoredSenders) == 0 {
 			c.Router.IgnoredSenders = nil
 		}
-		for _, list := range []*[]string{&c.Identity.Names, &c.Search.Engines} {
+		for _, list := range []*[]string{&c.Identity.Names, &c.Search.Engines, &c.MemoryDisclosure.LockedPeople} {
 			if len(*list) == 0 {
 				*list = nil
 			}
 		}
 	}
 	out := []string{}
+	// Only this reflect setting is applied live.
+	disk.Reflect.SummaryExtractMemories = boot.Reflect.SummaryExtractMemories
 	a, b := reflect.ValueOf(boot), reflect.ValueOf(disk)
 	for i := 0; i < a.NumField(); i++ {
 		name := a.Type().Field(i).Tag.Get("toml")
-		if name != "brain" && name != "autonomy" && name != "schedule" && !reflect.DeepEqual(a.Field(i).Interface(), b.Field(i).Interface()) {
+		switch name {
+		case "brain", "autonomy", "schedule", "memory_disclosure":
+			continue
+		}
+		if !reflect.DeepEqual(a.Field(i).Interface(), b.Field(i).Interface()) {
 			out = append(out, name)
 		}
 	}

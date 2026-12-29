@@ -6,20 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/visibility"
 )
 
 // AdminSearchItem 是维护者 /mem search 返回的单条摘要。
 type AdminSearchItem struct {
-	MemID      string
-	VerID      string
-	Category   string
-	Visibility string
-	Title      string
-	Content    string
-	UpdatedAt  int64
+	Tier               string
+	ExpiresAt          int64
+	MemID              string
+	VerID              string
+	Category           string
+	Visibility         string
+	DisclosureLevel    string
+	ApprovedByProvider bool
+	Title              string
+	Content            string
+	UpdatedAt          int64
 }
 
 // AdminSearch 供维护者 /mem search 使用（不受对话可见性限制；QQ 入口是否隐藏正文由 ops 层控制，07 §6）。
@@ -38,14 +44,166 @@ func (s *Service) AdminSearch(ctx context.Context, query string, limit int) ([]A
 			continue
 		}
 		out = append(out, AdminSearchItem{
-			MemID:      m.MemID,
-			VerID:      m.VerID,
-			Category:   m.Category,
-			Visibility: m.Visibility,
-			Title:      m.Title,
-			Content:    m.Content,
-			UpdatedAt:  core.Millis(m.UpdatedAt),
+			MemID:              m.MemID,
+			VerID:              m.VerID,
+			Category:           m.Category,
+			Visibility:         m.Visibility,
+			Tier:               m.Tier,
+			ExpiresAt:          m.ExpiresAt,
+			DisclosureLevel:    m.DisclosureLevel,
+			ApprovedByProvider: m.ApprovedByProvider,
+			Title:              m.Title,
+			Content:            m.Content,
+			UpdatedAt:          core.Millis(m.UpdatedAt),
 		})
+	}
+	return out, nil
+}
+
+type TierResult struct {
+	MemID     string
+	VerID     string
+	Tier      string
+	ExpiresAt int64
+}
+
+// SetMemoryTier 只标注当前版本，同步检索投影和阅读版导出水位。
+func (s *Service) SetMemoryTier(ctx context.Context, memID, tier string, ttlDays int) (TierResult, error) {
+	memID = strings.TrimSpace(memID)
+	if memID == "" || tier == "" {
+		return TierResult{}, errors.New("缺少 mem_id 或 tier")
+	}
+	var out TierResult
+	err := s.db.Write(ctx, func(tx *store.Tx) error {
+		now := s.clock.Now()
+		level, expiry, err := resolveTier(tier, ttlDays, now)
+		if err != nil {
+			return err
+		}
+		m, ok, err := store.Get[store.Memory](ctx, tx, "mem_id=? AND deleted=0", memID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("记忆不存在或已撤销")
+		}
+		n, err := store.Update[store.MemoryVersion](ctx, tx, map[string]any{
+			"tier": level, "expires_at": expiry,
+		}, "mem_id=? AND ver_id=? AND op <> 'delete'", memID, m.VerID)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.New("记忆当前版本不存在或已撤销")
+		}
+		if _, err := store.Update[store.Memory](ctx, tx, map[string]any{
+			"tier": level, "expires_at": expiry, "updated_at": store.Ms(now),
+		}, "mem_id=? AND ver_id=?", memID, m.VerID); err != nil {
+			return err
+		}
+		out = TierResult{MemID: memID, VerID: m.VerID, Tier: level, ExpiresAt: expiry}
+		if s.OnPublished != nil {
+			return s.OnPublished(ctx, tx)
+		}
+		return nil
+	})
+	if err != nil {
+		return TierResult{}, err
+	}
+	return out, nil
+}
+
+type DiscloseResult struct {
+	MemID              string
+	VerID              string
+	DisclosureLevel    visibility.DisclosureLevel
+	ApprovedByProvider bool
+	LostSessions       int
+	PendingApproval    bool
+}
+
+// SetMemoryDisclosure 仅标注当前发布版本，版本与检索投影在同一事务中更新。
+func (s *Service) SetMemoryDisclosure(ctx context.Context, memID string, level visibility.DisclosureLevel, sharedContent string, approvedByProvider bool) (DiscloseResult, error) {
+	memID = strings.TrimSpace(memID)
+	if memID == "" {
+		return DiscloseResult{}, errors.New("缺少 mem_id")
+	}
+	switch level {
+	case visibility.DisclosureSharedOpen:
+		sharedContent = strings.TrimSpace(sharedContent)
+		if sharedContent == "" {
+			return DiscloseResult{}, errors.New("shared_open 需要非空的 --shared 脱敏文案")
+		}
+	case visibility.DisclosureStrictPrivate, visibility.DisclosureChatLocal:
+		sharedContent, approvedByProvider = "", false
+	default:
+		return DiscloseResult{}, errors.New("披露级别必须为 strict_private、chat_local 或 shared_open")
+	}
+	var out DiscloseResult
+	err := s.db.Write(ctx, func(tx *store.Tx) error {
+		m, ok, err := store.Get[store.Memory](ctx, tx, "mem_id = ?", memID)
+		if err != nil {
+			return err
+		}
+		if !ok || m.Deleted {
+			return errors.New("记忆不存在或已撤销")
+		}
+		if level == visibility.DisclosureSharedOpen {
+			if m.Visibility == "reflection_only" || m.Visibility == "self_only" && (m.Provider != "self" || len(m.Subjects) != 0) {
+				return errors.New("该记忆不允许跨群披露")
+			}
+			out.PendingApproval = m.Visibility == "private" && !approvedByProvider
+		}
+		now := s.clock.Now()
+		fields := map[string]any{
+			"disclosure_level":     string(level),
+			"shared_content":       sharedContent,
+			"approved_by_provider": approvedByProvider,
+		}
+		n, err := store.Update[store.MemoryVersion](ctx, tx, fields, "ver_id = ? AND mem_id = ? AND op <> 'delete'", m.VerID, m.MemID)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.New("记忆当前版本不存在或已撤销")
+		}
+		if _, err := store.Update[store.Memory](ctx, tx, map[string]any{
+			"disclosure_level":     string(level),
+			"shared_content":       sharedContent,
+			"approved_by_provider": approvedByProvider,
+			"updated_at":           store.Ms(now),
+		}, "mem_id = ?", m.MemID); err != nil {
+			return err
+		}
+		if level == visibility.DisclosureStrictPrivate || m.DisclosureLevel == "shared_open" &&
+			(level == visibility.DisclosureChatLocal || m.ApprovedByProvider && !approvedByProvider) {
+			affected := []string{m.MemID}
+			seen := map[string]bool{m.VerID: true}
+			for pending := []string{m.VerID}; len(pending) > 0; {
+				versions, mems, err := findDerivedMemoriesTx(ctx, tx, pending)
+				if err != nil {
+					return err
+				}
+				affected = append(affected, mems...)
+				pending = nil
+				for _, ver := range versions {
+					if !seen[ver] {
+						seen[ver] = true
+						pending = append(pending, ver)
+					}
+				}
+			}
+			out.LostSessions, err = invalidateInjectedSessionsTx(ctx, tx, affected)
+			if err != nil {
+				return err
+			}
+		}
+		out.MemID, out.VerID = m.MemID, m.VerID
+		out.DisclosureLevel, out.ApprovedByProvider = level, approvedByProvider
+		return nil
+	})
+	if err != nil {
+		return DiscloseResult{}, err
 	}
 	return out, nil
 }
@@ -83,26 +241,31 @@ func (s *Service) RevokeMemory(ctx context.Context, memID, reason string) (Revok
 		}
 		newVerID := core.NewID("ver")
 		mv := store.MemoryVersion{
-			VerID:        newVerID,
-			MemID:        m.MemID,
-			BatID:        maintBatID,
-			BaseVerID:    m.VerID,
-			Op:           "delete",
-			Category:     m.Category,
-			EvidenceKind: m.EvidenceKind,
-			Provider:     m.Provider,
-			Subjects:     nonNilStrings(m.Subjects),
-			SourceChat:   m.SourceChat,
-			Visibility:   m.Visibility,
-			Scope:        json.RawMessage(`[]`),
-			BasisPos:     m.BasisPos,
-			Title:        m.Title,
-			Content:      m.Content,
-			Tags:         nonNilStrings(m.Tags),
-			Confidence:   m.Confidence,
-			MergedFrom:   []store.MergedRef{},
-			RevokeReason: reason,
-			CreatedAt:    now,
+			VerID:              newVerID,
+			MemID:              m.MemID,
+			BatID:              maintBatID,
+			BaseVerID:          m.VerID,
+			Op:                 "delete",
+			Category:           m.Category,
+			EvidenceKind:       m.EvidenceKind,
+			Provider:           m.Provider,
+			Subjects:           nonNilStrings(m.Subjects),
+			SourceChat:         m.SourceChat,
+			Visibility:         m.Visibility,
+			Tier:               m.Tier,
+			ExpiresAt:          m.ExpiresAt,
+			DisclosureLevel:    m.DisclosureLevel,
+			SharedContent:      m.SharedContent,
+			ApprovedByProvider: m.ApprovedByProvider,
+			Scope:              json.RawMessage(`[]`),
+			BasisPos:           m.BasisPos,
+			Title:              m.Title,
+			Content:            m.Content,
+			Tags:               nonNilStrings(m.Tags),
+			Confidence:         m.Confidence,
+			MergedFrom:         []store.MergedRef{},
+			RevokeReason:       reason,
+			CreatedAt:          now,
 		}
 		if err := store.Insert(ctx, tx, &mv); err != nil {
 			return err
@@ -230,26 +393,31 @@ func (s *Service) RevokeBatch(ctx context.Context, batID string, skipMoved bool,
 			if t.mv.BaseVerID == "" {
 				// 原操作为新建 → 生成 op='delete' 墓碑版本
 				delMV := store.MemoryVersion{
-					VerID:        newVerID,
-					MemID:        t.mv.MemID,
-					BatID:        maintBatID,
-					BaseVerID:    t.mv.VerID,
-					Op:           "delete",
-					Category:     t.mv.Category,
-					EvidenceKind: t.mv.EvidenceKind,
-					Provider:     t.mv.Provider,
-					Subjects:     nonNilStrings(t.mv.Subjects),
-					SourceChat:   t.mv.SourceChat,
-					Visibility:   t.mv.Visibility,
-					Scope:        json.RawMessage(`[]`),
-					BasisPos:     t.mv.BasisPos,
-					Title:        t.mv.Title,
-					Content:      t.mv.Content,
-					Tags:         nonNilStrings(t.mv.Tags),
-					Confidence:   t.mv.Confidence,
-					MergedFrom:   []store.MergedRef{},
-					RevokeReason: reason,
-					CreatedAt:    now,
+					VerID:              newVerID,
+					MemID:              t.mv.MemID,
+					BatID:              maintBatID,
+					BaseVerID:          t.mv.VerID,
+					Op:                 "delete",
+					Category:           t.mv.Category,
+					EvidenceKind:       t.mv.EvidenceKind,
+					Provider:           t.mv.Provider,
+					Subjects:           nonNilStrings(t.mv.Subjects),
+					SourceChat:         t.mv.SourceChat,
+					Visibility:         t.mv.Visibility,
+					Tier:               t.mv.Tier,
+					ExpiresAt:          t.mv.ExpiresAt,
+					DisclosureLevel:    t.mv.DisclosureLevel,
+					SharedContent:      t.mv.SharedContent,
+					ApprovedByProvider: t.mv.ApprovedByProvider,
+					Scope:              json.RawMessage(`[]`),
+					BasisPos:           t.mv.BasisPos,
+					Title:              t.mv.Title,
+					Content:            t.mv.Content,
+					Tags:               nonNilStrings(t.mv.Tags),
+					Confidence:         t.mv.Confidence,
+					MergedFrom:         []store.MergedRef{},
+					RevokeReason:       reason,
+					CreatedAt:          now,
 				}
 				if err := store.Insert(ctx, tx, &delMV); err != nil {
 					return err
@@ -305,6 +473,8 @@ func (s *Service) RevokeBatch(ctx context.Context, batID string, skipMoved bool,
 					Subjects:     nonNilStrings(v0.Subjects),
 					SourceChat:   v0.SourceChat,
 					Visibility:   v0.Visibility,
+					Tier:         v0.Tier,
+					ExpiresAt:    v0.ExpiresAt,
 					Scope:        v0.Scope,
 					BasisPos:     v0.BasisPos,
 					Title:        v0.Title,
@@ -314,6 +484,12 @@ func (s *Service) RevokeBatch(ctx context.Context, batID string, skipMoved bool,
 					MergedFrom:   []store.MergedRef{},
 					RevokeReason: reason,
 					CreatedAt:    now,
+				}
+				// 补偿版本保留硬锁，跨群放行须重新审核。
+				if v0.DisclosureLevel == "strict_private" || t.mv.DisclosureLevel == "strict_private" {
+					compMV.DisclosureLevel = "strict_private"
+				} else if v0.DisclosureLevel == "chat_local" {
+					compMV.DisclosureLevel = "chat_local"
 				}
 				if len(compMV.Scope) == 0 {
 					compMV.Scope = json.RawMessage(`[]`)
@@ -334,21 +510,26 @@ func (s *Service) RevokeBatch(ctx context.Context, batID string, skipMoved bool,
 				subJSON, _ := json.Marshal(nonNilStrings(v0.Subjects))
 				tagJSON, _ := json.Marshal(nonNilStrings(v0.Tags))
 				if _, err := store.Update[store.Memory](ctx, tx, map[string]any{
-					"ver_id":        newVerID,
-					"category":      v0.Category,
-					"evidence_kind": v0.EvidenceKind,
-					"provider":      string(v0.Provider),
-					"subjects_json": string(subJSON),
-					"source_chat":   string(v0.SourceChat),
-					"visibility":    v0.Visibility,
-					"scope_json":    string(compMV.Scope),
-					"basis_pos":     v0.BasisPos,
-					"title":         v0.Title,
-					"content":       v0.Content,
-					"tags_json":     string(tagJSON),
-					"confidence":    v0.Confidence,
-					"deleted":       restoreDeleted,
-					"updated_at":    store.Ms(now),
+					"ver_id":               newVerID,
+					"category":             v0.Category,
+					"evidence_kind":        v0.EvidenceKind,
+					"provider":             string(v0.Provider),
+					"subjects_json":        string(subJSON),
+					"source_chat":          string(v0.SourceChat),
+					"visibility":           v0.Visibility,
+					"tier":                 v0.Tier,
+					"expires_at":           v0.ExpiresAt,
+					"disclosure_level":     compMV.DisclosureLevel,
+					"shared_content":       compMV.SharedContent,
+					"approved_by_provider": compMV.ApprovedByProvider,
+					"scope_json":           string(compMV.Scope),
+					"basis_pos":            v0.BasisPos,
+					"title":                v0.Title,
+					"content":              v0.Content,
+					"tags_json":            string(tagJSON),
+					"confidence":           v0.Confidence,
+					"deleted":              restoreDeleted,
+					"updated_at":           store.Ms(now),
 				}, "mem_id = ?", t.mv.MemID); err != nil {
 					return err
 				}
@@ -440,7 +621,11 @@ func findDerivedMemoriesTx(ctx context.Context, tx *store.Tx, verIDs []string) (
 			continue
 		}
 		memID := ""
-		if mv, ok, err := store.Get[store.MemoryVersion](ctx, tx, "ver_id = ?", lk.OwnerID); err == nil && ok {
+		mv, ok, err := store.Get[store.MemoryVersion](ctx, tx, "ver_id = ?", lk.OwnerID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
 			memID = mv.MemID
 		}
 		addDerived(lk.OwnerID, memID)

@@ -115,7 +115,18 @@ func (t tree) render(root string) error {
 			chats = append(chats, name)
 			byChat[name] = new(strings.Builder)
 		}
-		fmt.Fprintf(byChat[name], "## %s (%s)\n\n%s\n\n", m.Title, m.MemID, m.Content)
+		var labels []string
+		if m.Tier != "" && m.Tier != "permanent" {
+			labels = append(labels, m.Tier)
+		}
+		if m.DisclosureLevel != "" {
+			labels = append(labels, m.DisclosureLevel)
+		}
+		suffix := ""
+		if len(labels) > 0 {
+			suffix = " [" + strings.Join(labels, " | ") + "]"
+		}
+		fmt.Fprintf(byChat[name], "## %s (%s)%s\n\n%s\n\n", m.Title, m.MemID, suffix, m.Content)
 	}
 	sort.Strings(chats)
 	var index strings.Builder
@@ -379,6 +390,9 @@ func (s *Service) Recover(ctx context.Context) error {
 		}
 		for _, r := range rs {
 			if r.State == "running" {
+				if err = discardFamiliarity(ctx, tx, r.BatID); err != nil {
+					return err
+				}
 				if _, err = store.Update[store.Batch](ctx, tx, map[string]any{"state": "discarded"}, "bat_id=? AND state='open'", r.BatID); err != nil {
 					return err
 				}

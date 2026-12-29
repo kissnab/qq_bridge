@@ -71,6 +71,7 @@ type ImagePart struct {
 
 // DeliveredMemory 表示工具最终实际交付给模型的单条记忆元数据，用于交付边界复查与接触集登记（M-C03 / M-C04）。
 type DeliveredMemory struct {
+	FullContent        bool
 	MemID              string
 	VerID              string
 	IsPrivateInjection bool

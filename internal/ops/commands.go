@@ -64,6 +64,7 @@ type pendingConfirm struct {
 
 // Ops 是命令注册表和两个入口。
 type Ops struct {
+	LiveConfig func() config.Config
 	Publication func(context.Context, string, bool) wake.PublishResult
 	Discover func(context.Context, string) DiscoveryResult
 	db     *store.DB

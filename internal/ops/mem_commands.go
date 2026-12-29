@@ -4,33 +4,44 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/memory"
+	"github.com/kissnab/claude_bridge/internal/store"
+	"github.com/kissnab/claude_bridge/internal/visibility"
 )
 
 // MemoryAdmin 是 07 记忆服务提供给运维命令的接口（07 §6）。
 type MemoryAdmin interface {
 	AdminSearch(ctx context.Context, query string, limit int) ([]memory.AdminSearchItem, error)
+	SetMemoryTier(context.Context, string, string, int) (memory.TierResult, error)
+	SetMemoryDisclosure(context.Context, string, visibility.DisclosureLevel, string, bool) (memory.DiscloseResult, error)
 	RevokeMemory(ctx context.Context, memID, reason string) (memory.RevokeResult, error)
 	RevokeBatch(ctx context.Context, batID string, skipMoved bool, reason string) (memory.RevokeResult, error)
 }
+
+const tierUsage = "tier <mem_id> <permanent|temporary|archive> [--ttl <days>]"
+
+const discloseUsage = "disclose <mem_id> <strict_private|chat_local|shared_open> [--approved] [--shared <脱敏文案>]"
 
 // RegisterMemory 注册 /mem 维护与安全撤销命令（07 §6、MR-05）。
 func (o *Ops) RegisterMemory(m MemoryAdmin) {
 	if m == nil {
 		return
 	}
+	o.Register(&Command{Name: "familiarity", Desc: "查看当前人员熟悉度及来源", QQ: true, Local: true, Run: o.familiarity})
 	o.Register(&Command{
 		Name:  "mem",
-		Usage: "search <关键词> | revoke <mem_id> [原因] | revoke-batch <bat_id> [--skip-moved] [原因]",
-		Desc:  "查询或安全撤销长期记忆（QQ 侧不回显记忆正文）",
+		Usage: "search <关键词> | " + tierUsage + " | " + discloseUsage + " | revoke <mem_id> [原因] | revoke-batch <bat_id> [--skip-moved] [原因]",
+		Desc:  "查询和撤销长期记忆，设置时效与披露级别（QQ 侧不回显记忆正文）",
 		QQ:    true,
 		Local: true,
 		Run: func(ctx context.Context, r Request) (string, error) {
 			if len(r.Args) == 0 {
-				return "用法：/mem search <关键词> | revoke <mem_id> [原因] | revoke-batch <bat_id> [--skip-moved] [原因]", nil
+				return "用法：/mem search <关键词> | " + tierUsage + " | " + discloseUsage + " | revoke <mem_id> [原因] | revoke-batch <bat_id> [--skip-moved] [原因]", nil
 			}
 			sub := strings.ToLower(strings.TrimSpace(r.Args[0]))
 			switch sub {
@@ -41,6 +52,9 @@ func (o *Ops) RegisterMemory(m MemoryAdmin) {
 				}
 				items, err := m.AdminSearch(ctx, q, 10)
 				if err != nil {
+					if r.Entry == EntryQQ {
+						return "", errors.New("记忆查询失败")
+					}
 					return "", err
 				}
 				if len(items) == 0 {
@@ -49,14 +63,80 @@ func (o *Ops) RegisterMemory(m MemoryAdmin) {
 				var b strings.Builder
 				for _, it := range items {
 					ts := fmtTime(core.FromMillis(it.UpdatedAt))
+					level := it.DisclosureLevel
+					if level == "" {
+						level = string(visibility.DisclosureChatLocal)
+					}
+					tier, _ := memory.NormalizeTier(it.Tier)
+					if it.ExpiresAt > 0 {
+						tier += " 至 " + fmtTime(core.FromMillis(it.ExpiresAt))
+					}
+					fmt.Fprintf(&b, "%s [%s/%s/%s] tier=%s %s (%s)\n", it.MemID, it.Category, it.Visibility, level, tier, it.VerID, ts)
 					if r.Entry == EntryLocal {
-						fmt.Fprintf(&b, "%s [%s/%s] %s (%s)\n  %s：%s\n", it.MemID, it.Category, it.Visibility, it.VerID, ts, it.Title, it.Content)
-					} else {
-						// QQ 侧严禁回显记忆正文（07 §6）
-						fmt.Fprintf(&b, "%s [%s/%s] %s (%s)\n", it.MemID, it.Category, it.Visibility, it.VerID, ts)
+						fmt.Fprintf(&b, "  %s：%s\n", it.Title, it.Content)
 					}
 				}
 				return strings.TrimRight(b.String(), "\n"), nil
+
+			case "tier":
+				if len(r.Args) != 3 && len(r.Args) != 5 {
+					return "用法：/mem " + tierUsage, nil
+				}
+				days := 0
+				if len(r.Args) == 5 {
+					n, err := strconv.Atoi(r.Args[4])
+					if r.Args[3] != "--ttl" || err != nil || n < 1 || n > 365 {
+						return "用法：/mem " + tierUsage + "（天数 1–365）", nil
+					}
+					days = n
+				}
+				res, err := m.SetMemoryTier(ctx, r.Args[1], r.Args[2], days)
+				if err != nil {
+					if r.Entry == EntryQQ {
+						return "", errors.New("记忆时效设置失败，请检查记忆编号、时效和天数")
+					}
+					return "", err
+				}
+				msg := fmt.Sprintf("已设置 %s（%s）时效为 %s", res.MemID, res.VerID, res.Tier)
+				if res.ExpiresAt > 0 {
+					msg += "，至 " + fmtTime(core.FromMillis(res.ExpiresAt))
+				}
+				return msg, nil
+
+			case "disclose":
+				if len(r.Args) < 3 {
+					return "用法：/mem " + discloseUsage, nil
+				}
+				var approved bool
+				var shared string
+				for i := 3; i < len(r.Args); {
+					switch r.Args[i] {
+					case "--approved":
+						approved = true
+						i++
+					case "--shared":
+						i++
+						start := i
+						for i < len(r.Args) && !strings.HasPrefix(r.Args[i], "--") {
+							i++
+						}
+						if start == i || shared != "" {
+							return "用法：/mem " + discloseUsage, nil
+						}
+						shared = strings.Join(r.Args[start:i], " ")
+					default:
+						return "用法：/mem " + discloseUsage, nil
+					}
+				}
+				res, err := m.SetMemoryDisclosure(ctx, r.Args[1], visibility.DisclosureLevel(r.Args[2]), shared, approved)
+				if err != nil {
+					return "", err
+				}
+				msg := fmt.Sprintf("已设置 %s（%s）披露级别为 %s，已重置 %d 个受影响会话。", res.MemID, res.VerID, res.DisclosureLevel, res.LostSessions)
+				if res.PendingApproval {
+					msg += "私聊来源尚未确认，当前不会跨群放行。"
+				}
+				return msg, nil
 
 			case "revoke":
 				if len(r.Args) < 2 {
@@ -101,7 +181,7 @@ func (o *Ops) RegisterMemory(m MemoryAdmin) {
 				return formatRevokeResult("已按批次撤销记忆", res), nil
 
 			default:
-				return "未知子命令；用法：/mem search | revoke | revoke-batch", nil
+				return "未知子命令；用法：/mem search | tier | disclose | revoke | revoke-batch", nil
 			}
 		},
 	})
@@ -120,4 +200,44 @@ func formatRevokeResult(prefix string, res memory.RevokeResult) string {
 		fmt.Fprintf(&b, "\n注意：以下派生记忆版本曾引用被撤销记忆：%s", strings.Join(res.DerivedWarnings, ", "))
 	}
 	return b.String()
+}
+
+func (o *Ops) familiarity(ctx context.Context, r Request) (string, error) {
+	cfg := o.cfg.MemoryDisclosure
+	if o.LiveConfig != nil {
+		cfg = o.LiveConfig().MemoryDisclosure
+	}
+	rows, err := store.List[store.PersonFamiliarityState](ctx, o.db, "", 0, "")
+	if err != nil {
+		return "", errors.New("熟悉度查询失败")
+	}
+	p := visibility.DisclosurePolicy(cfg, rows)
+	states := make(map[core.PersonKey]store.PersonFamiliarityState, len(rows))
+	for _, row := range rows {
+		states[row.Person] = row
+	}
+	var people []core.PersonKey
+	for person := range p.PersonFamiliarity {
+		people = append(people, person)
+	}
+	slices.Sort(people)
+	var b strings.Builder
+	for _, person := range people {
+		state, evolved := states[person]
+		source := "维护者基线"
+		if slices.Contains(cfg.LockedPeople, string(person)) {
+			source = "维护者锁定"
+		} else if evolved {
+			source = "复盘演进 " + state.UpdatedDay
+		}
+		fmt.Fprintf(&b, "%s %s %s", person, p.PersonLevel(person), source)
+		if r.Entry == EntryLocal && state.Reason != "" {
+			fmt.Fprintf(&b, "（最近演进理由：%s）", strings.Join(strings.Fields(state.Reason), " "))
+		}
+		b.WriteByte('\n')
+	}
+	if b.Len() == 0 {
+		return "暂无单独设置的人员，默认 L1。", nil
+	}
+	return strings.TrimSpace(b.String()), nil
 }

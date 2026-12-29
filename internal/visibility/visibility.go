@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
@@ -15,6 +16,9 @@ import (
 
 // Audience 表示当前读取/检索记忆的受众与边界上下文（07 §3.2）。
 type Audience struct {
+	TargetSpeakers []core.PersonKey
+	SpeakerCount   int
+	Policy         *Policy `json:"-"`
 	Plans []store.PlanVersion `json:"-"`
 	Attention []store.AttentionState `json:"-"` // reflection_main 冻结的群设置
 	PublicVersions map[string]bool // reflection_self 冻结的公开版本
@@ -41,56 +45,71 @@ func (a Audience) HasMessageCutoff() bool {
 
 // MemoryView 是可见性检查所需的记忆视图（统一已发布快照与本批暂存版本）。
 type MemoryView struct {
-	MemID        string
-	VerID        string
-	Category     string
-	EvidenceKind string
-	Provider     core.PersonKey
-	Subjects     []string
-	SourceChat   core.ChatKey
-	Visibility   string // "private" | "group" | "public" | "self_only"
-	BasisPos     int64
-	Title        string
-	Content      string
-	Tags         []string
-	Confidence   float64
+	MemID              string
+	VerID              string
+	Category           string
+	EvidenceKind       string
+	Provider           core.PersonKey
+	Subjects           []string
+	SourceChat         core.ChatKey
+	Visibility         string          // "private" | "group" | "public" | "self_only"
+	Tier               string
+	ExpiresAt          int64
+	DisclosureLevel    DisclosureLevel
+	SharedContent      string
+	ApprovedByProvider bool
+	BasisPos           int64
+	Title              string
+	Content            string
+	Tags               []string
+	Confidence         float64
 }
 
 // MemoryViewFromPublished 从已发布快照构造 MemoryView。
 func MemoryViewFromPublished(m store.Memory) MemoryView {
 	return MemoryView{
-		MemID:        m.MemID,
-		VerID:        m.VerID,
-		Category:     m.Category,
-		EvidenceKind: m.EvidenceKind,
-		Provider:     m.Provider,
-		Subjects:     m.Subjects,
-		SourceChat:   m.SourceChat,
-		Visibility:   m.Visibility,
-		BasisPos:     m.BasisPos,
-		Title:        m.Title,
-		Content:      m.Content,
-		Tags:         m.Tags,
-		Confidence:   m.Confidence,
+		MemID:              m.MemID,
+		VerID:              m.VerID,
+		Category:           m.Category,
+		EvidenceKind:       m.EvidenceKind,
+		Provider:           m.Provider,
+		Subjects:           m.Subjects,
+		SourceChat:         m.SourceChat,
+		Visibility:         m.Visibility,
+		Tier:               m.Tier,
+		ExpiresAt:          m.ExpiresAt,
+		DisclosureLevel:    DisclosureLevel(m.DisclosureLevel),
+		SharedContent:      m.SharedContent,
+		ApprovedByProvider: m.ApprovedByProvider,
+		BasisPos:           m.BasisPos,
+		Title:              m.Title,
+		Content:            m.Content,
+		Tags:               m.Tags,
+		Confidence:         m.Confidence,
 	}
 }
 
 // MemoryViewFromVersion 从记忆版本构造 MemoryView。
 func MemoryViewFromVersion(v store.MemoryVersion) MemoryView {
 	return MemoryView{
-		MemID:        v.MemID,
-		VerID:        v.VerID,
-		Category:     v.Category,
-		EvidenceKind: v.EvidenceKind,
-		Provider:     v.Provider,
-		Subjects:     v.Subjects,
-		SourceChat:   v.SourceChat,
-		Visibility:   v.Visibility,
-		BasisPos:     v.BasisPos,
-		Title:        v.Title,
-		Content:      v.Content,
-		Tags:         v.Tags,
-		Confidence:   v.Confidence,
+		MemID:              v.MemID,
+		VerID:              v.VerID,
+		Category:           v.Category,
+		EvidenceKind:       v.EvidenceKind,
+		Provider:           v.Provider,
+		Subjects:           v.Subjects,
+		SourceChat:         v.SourceChat,
+		Visibility:         v.Visibility,
+		Tier:               v.Tier,
+		ExpiresAt:          v.ExpiresAt,
+		DisclosureLevel:    DisclosureLevel(v.DisclosureLevel),
+		SharedContent:      v.SharedContent,
+		ApprovedByProvider: v.ApprovedByProvider,
+		BasisPos:           v.BasisPos,
+		Title:              v.Title,
+		Content:            v.Content,
+		Tags:               v.Tags,
+		Confidence:         v.Confidence,
 	}
 }
 
@@ -116,6 +135,8 @@ func DefaultConfig() Config {
 
 // Result 是可见性检查的结论。
 type Result struct {
+	DisclosedContent   string
+	HideSourceChat     bool
 	Allowed            bool
 	Annotation         string
 	Reason             core.ReasonCode
@@ -126,6 +147,7 @@ type Result struct {
 
 // Checker 执行统一的可见性检查。
 type Checker struct {
+	policy   atomic.Pointer[Policy]
 	cfg      Config
 	embedder Embedder
 }
@@ -143,6 +165,28 @@ func NewChecker(cfg Config, embedder Embedder) *Checker {
 
 // Check 逐项检查记忆及其全部底层来源在指定 Audience 下是否可见（07 §3.2）。
 func (c *Checker) Check(ctx context.Context, q store.Querier, mem MemoryView, links []store.SourceLink, aud Audience) (Result, error) {
+	if aud.Policy == nil {
+		aud.Policy = c.policy.Load()
+	}
+	info, err := inspectSources(ctx, q, mem, links, aud)
+	if err != nil {
+		return Result{}, err
+	}
+	if info.locked && aud.Kind != "reflection" && (info.outside || aud.Chat != mem.SourceChat ||
+		aud.Kind == "self" || aud.Kind == "maintainer" && aud.IncludePrivateForRelay) {
+		return Result{Reason: "VIS_STRICT_PRIVATE"}, nil
+	}
+	if info.invalid {
+		return Result{Reason: "VIS_SOURCE_REVOKED"}, nil
+	}
+	for _, l := range info.nested {
+		if aud.HasMessageCutoff() && l.Position > aud.Cutoff {
+			return Result{Reason: "VIS_AFTER_CUTOFF"}, nil
+		}
+		if ok, err := c.isSourceActive(ctx, q, l, aud); err != nil || !ok {
+			return Result{Reason: "VIS_SOURCE_REVOKED"}, err
+		}
+	}
 	// 逐源授权不能放宽全视角生成正文的可见性。
 	if mem.Visibility == "reflection_only" && aud.Kind != "reflection" {
 		return Result{Reason: "VIS_PRIVATE_OTHER"}, nil
@@ -185,6 +229,7 @@ func (c *Checker) Check(ctx context.Context, q store.Querier, mem MemoryView, li
 	}
 
 	// 2. 多来源逐项检查（00 §8.3）：每一个底层来源都必须有效且通过可见性矩阵
+	var denied Result
 	var annotations []string
 	var finalReason core.ReasonCode = "VIS_OK"
 	var isPrivateInj bool
@@ -215,7 +260,13 @@ func (c *Checker) Check(ctx context.Context, q store.Querier, mem MemoryView, li
 			return Result{}, err
 		}
 		if !res.Allowed {
-			return res, nil
+			if aud.Policy == nil || !aud.Policy.EnableCrossChatShared ||
+				(res.Reason != "VIS_OTHER_GROUP" && res.Reason != "VIS_PRIVATE_OTHER") ||
+				(srcVis != "group" && srcVis != "private" && srcVis != "self_only") {
+				return res, nil
+			}
+			denied = res
+			continue // 全部来源有效后才允许脱敏
 		}
 		if res.Annotation != "" && !slices.Contains(annotations, res.Annotation) {
 			annotations = append(annotations, res.Annotation)
@@ -234,6 +285,9 @@ func (c *Checker) Check(ctx context.Context, q store.Querier, mem MemoryView, li
 		}
 	}
 
+	if denied.Reason != "" {
+		return shared(ctx, q, mem, aud, info, denied)
+	}
 	return Result{
 		Allowed:            true,
 		Annotation:         strings.Join(annotations, "；"),
@@ -251,6 +305,9 @@ func (c *Checker) isSourceActive(ctx context.Context, q store.Querier, lk store.
 		seqStr := strings.TrimPrefix(strings.TrimSpace(lk.SourceRef), "m")
 		seq, err := strconv.ParseInt(seqStr, 10, 64)
 		if err != nil || seq <= 0 {
+			return false, nil
+		}
+		if aud.Policy != nil && aud.HasMessageCutoff() && seq > aud.Cutoff {
 			return false, nil
 		}
 		m, ok, err := store.Get[store.Message](ctx, q, "msg_seq = ?", seq)
@@ -378,6 +435,10 @@ func (c *Checker) checkSingleSource(ctx context.Context, q store.Querier, mem Me
 			}
 			// 3. 首次跨会话注入（MR-01 话题绑定）
 			if mem.EvidenceKind == "self_report" || mem.EvidenceKind == "event" {
+				if aud.EffectiveSpeakerCount() > 1 && (!slices.Contains(aud.TargetSpeakers, srcProv) ||
+					len(mem.Subjects) > 0 && !slices.Contains(mem.Subjects, string(srcProv))) {
+					return Result{Reason: "VIS_SPEAKER_AMBIGUOUS"}, nil
+				}
 				speakerText := ""
 				if aud.SpeakerTexts != nil {
 					speakerText = aud.SpeakerTexts[srcProv]
@@ -489,6 +550,13 @@ func (c *Checker) SpeakerRaisedTopic(ctx context.Context, q store.Querier, mem M
 
 // HasActiveGrant 按 07 §2.4 规则检查记忆的指定底层来源在目标会话与截止点下是否有生效的公开授权。
 func HasActiveGrant(ctx context.Context, q store.Querier, memID, verID, sourceRef string, targetChat core.ChatKey, cutoff int64, cutoffTime time.Time) (bool, error) {
+	g, err := latestGrant(ctx, q, memID, targetChat, cutoff, cutoffTime, false)
+	return g.Action == "allow" && verID != "" && g.MemVerID == verID &&
+		(sourceRef == "" || slices.Contains(g.CoveredSources, sourceRef)), err
+}
+
+// latestGrant 在同一截止点解析授权与撤销，禁止回退到旧 allow。
+func latestGrant(ctx context.Context, q store.Querier, memID string, targetChat core.ChatKey, cutoff int64, cutoffTime time.Time, revokeOnly bool) (store.Grant, error) {
 	cond := "mem_id = ? AND (target_scope = 'all' OR (target_scope = 'chat' AND target_chat = ?))"
 	args := []any{memID, string(targetChat)}
 	if cutoff > 0 {
@@ -499,16 +567,20 @@ func HasActiveGrant(ctx context.Context, q store.Querier, memID, verID, sourceRe
 		cond = "mem_id = ? AND target_scope = 'all' AND evidence_seq <= ? AND created_at < ?"
 		args = []any{memID, cutoff, store.Ms(cutoffTime)}
 	}
+	// 独立的脱敏放行不能借另一版本或未覆盖此来源的 allow 消除撤销。
+	if revokeOnly {
+		cond += " AND action = 'revoke'"
+	}
 	grants, err := store.List[store.Grant](ctx, q, "evidence_seq DESC, created_at DESC, grant_id DESC", 0, cond, args...)
 	if err != nil {
-		return false, err
+		return store.Grant{}, err
 	}
 	for _, g := range grants {
 		// 过滤掉在截止点前已被撤回的证据消息
 		if g.EvidenceSeq > 0 {
 			m, ok, err := store.Get[store.Message](ctx, q, "msg_seq = ?", g.EvidenceSeq)
 			if err != nil {
-				return false, err
+				return store.Grant{}, err
 			}
 			if ok && !m.RecalledAt.IsZero() {
 				if cutoff == 0 || cutoffTime.IsZero() || !m.RecalledAt.After(cutoffTime) {
@@ -516,22 +588,11 @@ func HasActiveGrant(ctx context.Context, q store.Querier, memID, verID, sourceRe
 				}
 			}
 		}
-		if g.Action == "revoke" {
-			return false, nil
-		}
-		if g.Action == "allow" {
-			// 先解析最新授权/撤销，再校验正文版本，禁止回退到旧 allow。
-			if verID == "" || g.MemVerID != verID {
-				return false, nil
-			}
-			if sourceRef == "" || slices.Contains(g.CoveredSources, sourceRef) {
-				return true, nil
-			}
-			// 最新 allow 未覆盖该新增来源，不搭便车
-			return false, nil
+		if g.Action == "revoke" || g.Action == "allow" {
+			return g, nil
 		}
 	}
-	return false, nil
+	return store.Grant{}, nil
 }
 
 // isSourceCoveredBySessionInjection 检查 memID 是否已在当前会话注入，且该底层来源属于已注入版本的来源集合（MR-02）。

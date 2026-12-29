@@ -1,0 +1,5 @@
+ALTER TABLE memory_versions ADD COLUMN tier TEXT NOT NULL DEFAULT 'permanent';
+ALTER TABLE memory_versions ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0;
+
+ALTER TABLE memories ADD COLUMN tier TEXT NOT NULL DEFAULT 'permanent';
+ALTER TABLE memories ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0;

@@ -28,6 +28,9 @@ type SearchRequest struct {
 
 // SearchHit 是通过阈值与可见性检查的一条检索命中。
 type SearchHit struct {
+	EffectiveTier      string
+	DisclosedContent   string
+	HideSourceChat     bool
 	Memory             visibility.MemoryView
 	Sources            []string // 底层来源引用（如 ["msg:123"] 或 ["mem:mem_..."]）
 	Annotation         string
@@ -222,6 +225,18 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 				continue
 			}
 
+			effTier := EffectiveTier(view.Tier, view.ExpiresAt, now)
+			if req.TcID == "" && req.Audience.Kind != "reflection" && req.Audience.Kind != "self" && effTier == TierArchive {
+				seenEvaluated[id] = true
+				if req.AttID != "" {
+					accessLogs = append(accessLogs, store.MemoryAccess{
+						At: now, AttID: req.AttID, Chat: req.Audience.Chat, MemID: view.MemID, VerID: view.VerID,
+						Outcome: "filtered", ReasonCode: "MEM_ARCHIVED_SKIPPED", ScoreFTS: scoreFTS, ScoreVec: scoreVec,
+					})
+				}
+				continue
+			}
+
 			// 独立阈值过滤
 			pass := scoreFTS >= s.cfg.FTSThreshold
 			if hybrid {
@@ -243,6 +258,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 			scoreFinal := scoreFTS
 			if hybrid {
 				scoreFinal = 0.45*scoreFTS + 0.55*scoreVec
+			}
+			if effTier == TierTemporary {
+				scoreFinal += 0.015
 			}
 			if !updatedAt.IsZero() {
 				days := now.Sub(updatedAt).Hours() / 24.0
@@ -300,7 +318,10 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 				srcs = append(srcs, "mem:"+c.view.MemID)
 			}
 			hits = append(hits, SearchHit{
+				EffectiveTier:      EffectiveTier(c.view.Tier, c.view.ExpiresAt, now),
 				Memory:             c.view,
+				DisclosedContent:   vres.DisclosedContent,
+				HideSourceChat:     vres.HideSourceChat,
 				Sources:            srcs,
 				Annotation:         vres.Annotation,
 				Reason:             vres.Reason,
@@ -355,6 +376,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 
 // DeliveredMemory 描述最终实际交付给模型的单条记忆（用于交付边界复查与接触集登记，M-C03 / M-C04）。
 type DeliveredMemory struct {
+	FullContent        bool // 已渲染原文，复查时不能降为仅脱敏可见
 	MemID              string
 	VerID              string
 	IsPrivateInjection bool
@@ -375,8 +397,8 @@ func (s *Service) CommitDeliveredMemoriesTx(ctx context.Context, tx *store.Tx, s
 	hasPrivate := false
 	seen := make(map[string]bool, len(delivered))
 	for _, d := range delivered {
-		if d.MemID == "" || d.VerID == "" {
-			continue
+		if d.MemID == "" || d.VerID == "" || s.vis == nil {
+			return fmt.Errorf("%w: 缺少记忆标识、版本或检查器", ErrVisibilityDenied)
 		}
 		dedupKey := d.MemID + "@" + d.VerID
 		if seen[dedupKey] {
@@ -389,22 +411,29 @@ func (s *Service) CommitDeliveredMemoriesTx(ctx context.Context, tx *store.Tx, s
 		if err != nil {
 			return err
 		}
-		if !ok || mvRow.Op == "delete" {
+		if !ok || mvRow.MemID != d.MemID || mvRow.Op == "delete" {
 			return fmt.Errorf("%w: 记忆版本 %s 不存在或已删除", ErrVisibilityDenied, d.VerID)
 		}
 		if aud.CutoffPublishedAt == 0 {
-			// 非历史回放：确认实体当前未在已发布态或本批中被删除
+			// 本批版本优先。没有暂存记录时，即使工具携带 batchID 也必须复查发布头。
+			staged := false
 			if batchID != "" {
-				if be, bok, err := store.Get[store.BatchEntity](ctx, tx, "bat_id = ? AND entity_type = ? AND entity_id = ?", batchID, "memory", d.MemID); err != nil {
+				be, found, err := store.Get[store.BatchEntity](ctx, tx, "bat_id=? AND entity_type='memory' AND entity_id=?", batchID, d.MemID)
+				if err != nil {
 					return err
-				} else if bok && be.Op == "delete" {
-					return fmt.Errorf("%w: 记忆 %s 已在本批次中删除", ErrVisibilityDenied, d.MemID)
 				}
-			} else {
-				if head, hok, err := store.Get[store.EntityHead](ctx, tx, "entity_type = ? AND entity_id = ?", "memory", d.MemID); err != nil {
+				staged = found
+				if found && (be.Op == "delete" || be.StagedVerID != d.VerID) {
+					return fmt.Errorf("%w: 本批记忆 %s 已变更", ErrVisibilityDenied, d.MemID)
+				}
+			}
+			if !staged {
+				head, found, err := store.Get[store.EntityHead](ctx, tx, "entity_type='memory' AND entity_id=?", d.MemID)
+				if err != nil {
 					return err
-				} else if hok && head.Deleted {
-					return fmt.Errorf("%w: 记忆 %s 已被删除", ErrVisibilityDenied, d.MemID)
+				}
+				if !found || head.Deleted || head.VerID != d.VerID {
+					return fmt.Errorf("%w: 已发布记忆 %s 已变更", ErrVisibilityDenied, d.MemID)
 				}
 			}
 		}
@@ -412,14 +441,12 @@ func (s *Service) CommitDeliveredMemoriesTx(ctx context.Context, tx *store.Tx, s
 		if err != nil {
 			return err
 		}
-		if s.vis != nil && (aud.Chat != "" || aud.CutoffPublishedAt > 0 || aud.Kind == "reflection") {
-			vr, err := s.vis.Check(ctx, tx, visibility.MemoryViewFromVersion(mvRow), lks, aud)
-			if err != nil {
-				return err
-			}
-			if !vr.Allowed {
-				return fmt.Errorf("%w: %s (%s)", ErrVisibilityDenied, d.MemID, vr.Reason)
-			}
+		vr, err := s.vis.Check(ctx, tx, visibility.MemoryViewFromVersion(mvRow), lks, aud)
+		if err != nil {
+			return err
+		}
+		if !vr.Allowed || d.FullContent && vr.HideSourceChat {
+			return fmt.Errorf("%w: %s (%s)", ErrVisibilityDenied, d.MemID, vr.Reason)
 		}
 
 		// 2. 登记会话级接触集（普通记忆 + 授权私密记忆 + 首次本人提起私密记忆统一落库）
