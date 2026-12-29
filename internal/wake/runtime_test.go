@@ -245,15 +245,34 @@ func TestRolesFirstInitAndTemporaryChat(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := rt.Snapshot()
-	if first.Gen != 1 || first.Provider != "antigravity" || first.ModelChatLow != "first" || first.ModelCheck != "probe" {
+	if first.Gen != 1 || first.Provider != "antigravity" || first.ModelChatLow != "first" || first.ModelCheck != "probe" || first.HasLegacyOverride() {
 		t.Fatal(first)
 	}
 	temp, err := rt.Switch(f.ctx, "agy", ModelOverrides{Chat: "temporary"}, true, "test")
-	if err != nil || temp.ResolvedRoles["chat_check"].Model != "temporary" || temp.ModelCheck != "probe" {
+	if err != nil || temp.ResolvedRoles["chat_check"].Model != "temporary" || temp.ModelCheck != "probe" || !temp.HasLegacyOverride() {
 		t.Fatal(temp, err)
 	}
 	back, err := rt.Reload(f.ctx, true)
-	if err != nil || back.Gen != 3 || back.LegacyOverride() != first.LegacyOverride() {
+	if err != nil || back.Gen != 3 || back.LegacyOverride() != first.LegacyOverride() || back.HasLegacyOverride() {
 		t.Fatal(back, err)
+	}
+}
+
+func TestHasLegacyOverrideLegacyMode(t *testing.T) {
+	f := setup(t)
+	rt := NewRuntimeStore(f.db, multiCfg(true), nil, nil, nil, nil)
+	if err := rt.Init(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rt.Snapshot().HasLegacyOverride() {
+		t.Fatal("init snapshot should not report legacy override")
+	}
+	sw, err := rt.Switch(f.ctx, "antigravity", ModelOverrides{Chat: "temp-model"}, true, "ctl")
+	if err != nil || !sw.HasLegacyOverride() {
+		t.Fatalf("switched snapshot should report legacy override: err=%v snap=%+v", err, sw)
+	}
+	reloaded, err := rt.Reload(f.ctx, true)
+	if err != nil || reloaded.HasLegacyOverride() {
+		t.Fatalf("reloaded snapshot should clear legacy override: err=%v snap=%+v", err, reloaded)
 	}
 }

@@ -302,6 +302,7 @@ func validateRawTOML(raw []byte) (config.Config, error) {
 	if und := md.Undecoded(); len(und) > 0 {
 		return c, fmt.Errorf("配置中有不认识的项：%v", und)
 	}
+	c.MemoryDisclosure = c.MemoryDisclosure.WithEvolutionDefaults()
 	c.Brain.ChatCheckIsolatedChats = c.IsolatedChats()
 	return c, c.Validate()
 }
@@ -324,6 +325,7 @@ func encodeConfigTOML(cfg config.Config) ([]byte, error) {
 
 // normalizeConfig 清理前端提交的空白字符串、空 map 以及将 json.Number 规整为 int64/float64。
 func normalizeConfig(cfg *config.Config) {
+	cfg.MemoryDisclosure = cfg.MemoryDisclosure.WithEvolutionDefaults()
 	cfg.Brain.ChatCheckIsolatedChats = cfg.IsolatedChats()
 	cfg.Identity.Timezone = strings.TrimSpace(cfg.Identity.Timezone)
 	cfg.Paths.Data = strings.TrimSpace(cfg.Paths.Data)
@@ -452,6 +454,9 @@ func normalizeConfig(cfg *config.Config) {
 }
 
 func ensureNonNilConfigFields(cfg *config.Config) {
+	if cfg.MemoryDisclosure.LockedPeople == nil {
+		cfg.MemoryDisclosure.LockedPeople = []string{}
+	}
 	cfg.Brain.ChatCheckIsolatedChats = cfg.IsolatedChats()
 	if cfg.Brain.API == nil {
 		cfg.Brain.API = map[string]config.APIBrainConfig{}

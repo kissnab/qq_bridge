@@ -842,3 +842,128 @@ func TestPatrolRolloutFormRoundTrip(t *testing.T) {
 		t.Fatal(got.Brain.ChatCheckIsolatedChats, err)
 	}
 }
+
+func TestMemoryDisclosureConfigRoundTrip(t *testing.T) {
+	srv, ts, _ := setupTestWebUI(t)
+	auth := map[string]string{"Authorization": "Bearer " + srv.Token()}
+	boot, sec, _, err := srv.pair().Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	o := &ops.Ops{Publication: func(_ context.Context, id string, query bool) wake.PublishResult {
+		cfg, next, saved, err := srv.pair().Load(id)
+		cold := config.ColdFields(boot, cfg, sec, next)
+		return wake.PublishResult{OpID: id, SavedID: saved, Applied: err == nil && saved == id,
+			ColdFields: cold, RestartNeeded: len(cold) != 0}
+	}}
+	go func() { _ = o.ServeCtl(ctx, srv.sockPath(), fakeStatusSource{}) }()
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		if _, err := os.Stat(srv.sockPath()); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ctl unavailable")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	url := ts.URL + "/api/config"
+	resp, body := doReq(t, http.MethodGet, url, nil, auth, nil)
+	var view struct {
+		Config config.Config `json:"config"`
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &view) != nil {
+		t.Fatal(string(body))
+	}
+	d := &view.Config.MemoryDisclosure
+	if d.AutoEvolveEnabled || d.EvolveMinDaysL2 != 3 || d.EvolveMinDaysL3 != 7 || len(d.LockedPeople) != 0 {
+		t.Fatal(d)
+	}
+	d.LockedPeople = []string{}
+	empty := boot
+	empty.MemoryDisclosure = *d
+	if cold := config.ColdFields(boot, empty, sec, sec); len(cold) != 0 {
+		t.Fatal(cold)
+	}
+	if d.FamiliarityHintsEnabled || d.CrossChatSharedEnabled || d.PersonFamiliarity == nil || d.ChatMaxLevel == nil {
+		t.Fatal(d)
+	}
+	payload := map[string]any{"mode": "structured", "config": &view.Config}
+	save := func() {
+		t.Helper()
+		resp, body := doReq(t, http.MethodPut, url, payload, auth, nil)
+		var result struct {
+			Applied bool     `json:"brain_reloaded"`
+			Restart *bool    `json:"restart_needed"`
+			Cold    []string `json:"cold_fields"`
+		}
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &result) != nil || !result.Applied ||
+			result.Restart == nil || *result.Restart || len(result.Cold) != 0 {
+			t.Fatal(string(body))
+		}
+	}
+	save()
+	if view.Config.Reflect.SummaryExtractMemories {
+		t.Fatal("摘要沉淀应默认关闭")
+	}
+	view.Config.Reflect.SummaryExtractMemories = true
+	save()
+	saved, err := config.Load(srv.configPath())
+	if err != nil || !saved.Reflect.SummaryExtractMemories {
+		t.Fatal(saved.Reflect, err)
+	}
+	saved.Reflect.MinEpisodeMsgs++
+	if cold := config.ColdFields(boot, saved, sec, sec); len(cold) != 1 || cold[0] != "reflect" {
+		t.Fatal(cold)
+	}
+	view.Config.Reflect.SummaryExtractMemories = false
+	save()
+	d.FamiliarityHintsEnabled, d.CrossChatSharedEnabled = true, true
+	d.PersonFamiliarity["qq:123"] = "L3"
+	d.ChatMaxLevel["qq:g:456"] = "L2"
+	d.AutoEvolveEnabled = true
+	d.EvolveMinDaysL2, d.EvolveMinDaysL3 = 4, 9
+	d.LockedPeople = []string{"qq:123", "qq:789"}
+	save()
+	cfg, err := config.Load(srv.configPath())
+	got := cfg.MemoryDisclosure
+	if !got.AutoEvolveEnabled || got.EvolveMinDaysL2 != 4 || got.EvolveMinDaysL3 != 9 ||
+		len(got.LockedPeople) != 2 || got.LockedPeople[0] != "qq:123" || got.LockedPeople[1] != "qq:789" {
+		t.Fatal(got)
+	}
+	if err != nil || !got.FamiliarityHintsEnabled || !got.CrossChatSharedEnabled ||
+		got.PersonFamiliarity["qq:123"] != "L3" || got.ChatMaxLevel["qq:g:456"] != "L2" {
+		t.Fatal(got, err)
+	}
+	d.EvolveMinDaysL2, d.EvolveMinDaysL3 = 0, 0
+	save()
+	defaulted, err := config.Load(srv.configPath())
+	if err != nil || defaulted.MemoryDisclosure.EvolveMinDaysL2 != 3 || defaulted.MemoryDisclosure.EvolveMinDaysL3 != 7 {
+		t.Fatal(defaulted.MemoryDisclosure, err)
+	}
+	for _, invalid := range []config.MemoryDisclosureConfig{
+		{EvolveMinDaysL2: -1}, {EvolveMinDaysL2: 91, EvolveMinDaysL3: 100},
+		{EvolveMinDaysL2: 1, EvolveMinDaysL3: 1}, {EvolveMinDaysL3: 181},
+		{EvolveMinDaysL2: 8, EvolveMinDaysL3: 7},
+		{LockedPeople: []string{"qq:0"}}, {LockedPeople: []string{"qq:g:456"}},
+		{LockedPeople: []string{"qq:001"}}, {LockedPeople: []string{"123"}},
+		{PersonFamiliarity: map[string]string{"qq:0": "L1"}},
+		{PersonFamiliarity: map[string]string{"qq:123": "L4"}},
+		{ChatMaxLevel: map[string]string{"qq:p:456": "L2"}},
+		{ChatMaxLevel: map[string]string{"qq:g:456": "l3"}},
+	} {
+		*d = invalid
+		resp, body = doReq(t, http.MethodPost, url+"/validate", payload, auth, nil)
+		var check struct {
+			Valid *bool `json:"valid"`
+		}
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &check) != nil || check.Valid == nil || *check.Valid {
+			t.Fatal(string(body))
+		}
+		resp, body = doReq(t, http.MethodPut, url, payload, auth, nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatal(string(body))
+		}
+	}
+}

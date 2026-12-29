@@ -28,6 +28,7 @@ type RuntimeSnapshot struct {
 	ModelChatLow string
 	ModelDigest  string
 	ModelCheck   string
+	UpdatedBy    string
 }
 
 // ModelOverrides 用于热切换或热改模型时覆盖配置。
@@ -125,6 +126,35 @@ func (s RuntimeSnapshot) LegacyOverride() config.LegacyRuntimeOverride {
 	}
 }
 
+// HasLegacyOverride 报告当前运行态是否存在偏离配置文件的临时切脑覆盖（如旧 brain use/model 写入）。
+func (s RuntimeSnapshot) HasLegacyOverride() bool {
+	cfg := s.Config()
+	if cfg.Brain.Roles.IsExplicit() {
+		roles, err := cfg.ResolveRoles(nil)
+		if err != nil {
+			return false
+		}
+		chat := roles["chat"]
+		return s.Provider != "" && (s.Provider != chat.Provider || s.ModelChat != chat.Model)
+	}
+	switch s.UpdatedBy {
+	case "", "init", "init:roles", "reload":
+		return false
+	}
+	prof, ok := cfg.BrainProfileFor(cfg.Brain.Provider)
+	if !ok {
+		return s.Provider != ""
+	}
+	disk := config.LegacyRuntimeOverride{
+		Provider:     prof.Provider,
+		ModelChat:    prof.ModelChat,
+		ModelChatLow: prof.ModelChatLow,
+		ModelDigest:  prof.ModelDigest,
+		ModelCheck:   prof.ModelCheck,
+	}
+	return s.LegacyOverride() != disk
+}
+
 // 同一运行行只有一个 provider。跨厂目标仅展示，不能将它的模型名传给主聊驱动。
 func chatProjection(roles config.ResolvedRoles) RuntimeSnapshot {
 	chat := roles["chat"]
@@ -193,12 +223,14 @@ func (r *RuntimeStore) Init(ctx context.Context) error {
 			if err := store.Insert(ctx, tx, &row); err != nil {
 				return err
 			}
+			initSnap.UpdatedBy = row.UpdatedBy
 			loaded = initSnap
 			return nil
 		}
 		loaded = snapshotFromRow(cur)
 		if explicit && (cur.Provider != disk.Provider || loaded.LegacyOverride() != disk.LegacyOverride()) {
 			disk.Gen = cur.Gen + 1
+			disk.UpdatedBy = "init:roles"
 			loaded = disk
 			_, err := store.Update[store.BrainRuntime](ctx, tx, map[string]any{
 				"provider": disk.Provider, "gen": disk.Gen, "model_chat": disk.ModelChat,
@@ -240,6 +272,7 @@ func snapshotFromRow(cur store.BrainRuntime) RuntimeSnapshot {
 		ModelChatLow: cur.ModelChatLow,
 		ModelDigest:  cur.ModelDigest,
 		ModelCheck:   cur.ModelCheck,
+		UpdatedBy:    cur.UpdatedBy,
 	}
 }
 
@@ -476,6 +509,7 @@ func (r *RuntimeStore) publish(ctx context.Context, v *driverSet, target string,
 		next = chatProjection(roles)
 		next.Gen = prev.Gen + 1
 	}
+	next.UpdatedBy = by
 
 	next.set = v
 	next = r.withRoles(next)

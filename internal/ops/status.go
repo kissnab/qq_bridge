@@ -51,16 +51,17 @@ type Status struct {
 		Types []string `json:"types,omitempty"`
 	} `json:"alerts"`
 	Brain struct {
-		CheckMode string `json:"chat_check_mode,omitempty"`
-		ResolvedRoles config.ResolvedRoles          `json:"resolved_roles,omitempty"`
-		Runtime       *config.LegacyRuntimeOverride `json:"runtime,omitempty"`
-		Provider          string `json:"provider,omitempty"`
-		Gen               int64  `json:"gen,omitempty"`
-		State             string `json:"state,omitempty"`
-		ModelChat         string `json:"model_chat,omitempty"`
-		DigestProvider    string `json:"digest_provider,omitempty"`
-		DigestModel       string `json:"digest_model,omitempty"`
-		DigestIndependent bool   `json:"digest_independent,omitempty"`
+		CheckMode         string                        `json:"chat_check_mode,omitempty"`
+		ResolvedRoles     config.ResolvedRoles          `json:"resolved_roles,omitempty"`
+		Runtime           *config.LegacyRuntimeOverride `json:"runtime,omitempty"`
+		HasLegacyOverride bool                          `json:"has_legacy_override,omitempty"`
+		Provider          string                        `json:"provider,omitempty"`
+		Gen               int64                         `json:"gen,omitempty"`
+		State             string                        `json:"state,omitempty"`
+		ModelChat         string                        `json:"model_chat,omitempty"`
+		DigestProvider    string                        `json:"digest_provider,omitempty"`
+		DigestModel       string                        `json:"digest_model,omitempty"`
+		DigestIndependent bool                          `json:"digest_independent,omitempty"`
 	} `json:"brain,omitempty"`
 }
 
@@ -143,7 +144,7 @@ func (w *StatusWriter) Snapshot(ctx context.Context) Status {
 		row := snap.LegacyOverride()
 		s.Brain.CheckMode = checkMode(snap.Config())
 		s.Brain.Provider, s.Brain.Gen, s.Brain.State, s.Brain.ModelChat = snap.Provider, snap.Gen, state, snap.ModelChat
-		s.Brain.Runtime, s.Brain.ResolvedRoles = &row, snap.ResolvedRoles
+		s.Brain.Runtime, s.Brain.ResolvedRoles, s.Brain.HasLegacyOverride = &row, snap.ResolvedRoles, snap.HasLegacyOverride()
 		dt := wake.ResolveDigestTarget(snap, snap.Config())
 		s.Brain.DigestProvider, s.Brain.DigestModel, s.Brain.DigestIndependent = dt.Provider, dt.Model, dt.Independent
 	} else if w.brain != nil {

@@ -88,7 +88,8 @@ function showApp() {
 
 const TAB_TITLES = {
   dashboard: '控制台总览',
-  brain: '大脑与 API 端点',
+  brain: '模型库与 API 连接',
+  roles: '角色路由（免重启热生效）',
   autonomy: '自主能力与群聊/私聊准入',
   system: '系统参数（config.toml）',
   secrets: '凭证密钥（.env）',
@@ -107,7 +108,7 @@ function switchTab(tab) {
   $('sidebar').classList.remove('open');
   if (tab === 'dashboard') refreshStatus(true);
   if (tab === 'autonomy') Promise.all([refreshStatus(true), loadConfig()]);
-  if (tab === 'brain' || tab === 'system') loadConfig();
+  if (tab === 'brain' || tab === 'roles' || tab === 'system') loadConfig();
   if (tab === 'secrets') loadSecrets();
   if (tab === 'docs') loadDocs();
 }
@@ -192,13 +193,15 @@ async function refreshStatus(detail = true) {
       $('st-channel-sub').textContent = data.bridge_error || '暂无状态快照';
     }
 
-    const sel = $('dash-switch-provider');
-    const prev = sel.value || br.provider || '';
-    sel.innerHTML = (data.providers || ['claude', 'antigravity'])
-      .map((p) => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`)
-      .join('');
-    if (prev && [...sel.options].some((o) => o.value === prev)) {
-      sel.value = prev;
+    const overrideBanner = $('dash-legacy-override-banner');
+    if (overrideBanner) {
+      const ov = br.runtime;
+      if (data.bridge_online && br.has_legacy_override && ov && ov.provider) {
+        $('dash-legacy-override-text').textContent = `当前存在旧的临时切脑覆盖（${ov.provider}${ov.model_chat ? ' / ' + ov.model_chat : ''}），会压过角色路由配置。`;
+        overrideBanner.classList.remove('hidden');
+      } else {
+        overrideBanner.classList.add('hidden');
+      }
     }
 
     if (detail) {
@@ -945,11 +948,23 @@ function renderConfigToUI() {
   $('cfg-ops-reply').value = c.ops.reply_max ?? 500;
   $('cfg-ops-ttl').value = c.ops.confirm_ttl || '2m0s';
 
+  const disclosure = c.memory_disclosure || {};
+  $('cfg-familiarity-hints').checked = !!disclosure.familiarity_hints_enabled;
+  $('cfg-cross-chat-shared').checked = !!disclosure.cross_chat_shared_enabled;
+  $('cfg-auto-evolve').checked = !!disclosure.auto_evolve_enabled;
+  $('cfg-evolve-l2').value = disclosure.evolve_min_days_l2 || 3;
+  $('cfg-evolve-l3').value = disclosure.evolve_min_days_l3 || 7;
+  syncEvolutionGuide();
+  $('familiarity-output').textContent = '点击刷新查看已生效的档位与来源。';
+  renderLevels('cfg-person-familiarity', disclosure.person_familiarity, disclosure.locked_people);
+  renderLevels('cfg-chat-max-level', disclosure.chat_max_level);
+
   // Autonomy & Schedule tab
   const au = c.autonomy || {};
   const sc = c.schedule || {};
   const lim = c.usage?.limits || {};
   const rf = c.reflect || {};
+  $('cfg-summary-extract-memories').checked = !!rf.summary_extract_memories;
 
   $('cfg-auto-enabled').checked = au.enabled === true;
   $('cfg-auto-attention').checked = au.attention_enabled === true;
@@ -998,6 +1013,194 @@ function readNonNegInt(id, fallback) {
   if (raw === '' || raw === undefined) return fallback;
   const n = parseInt(raw, 10);
   return Number.isNaN(n) ? fallback : n;
+}
+
+function formatLevelDisplayKey(person, key) {
+  const s = (key || '').trim();
+  if (person) return s.replace(/^qq:(?:p:)?/, '');
+  return s.replace(/^qq:g:/, '');
+}
+
+function normalizeLevelKey(person, raw) {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  if (person) {
+    if (/^[1-9]\d*$/.test(s)) return `qq:${s}`;
+    if (/^qq:[1-9]\d*$/.test(s)) return s;
+    if (/^qq:p:[1-9]\d*$/.test(s)) return `qq:${s.slice(5)}`;
+    return null;
+  }
+  if (/^[1-9]\d*$/.test(s)) return `qq:g:${s}`;
+  if (/^qq:g:[1-9]\d*$/.test(s)) return s;
+  return null;
+}
+
+function lookupDisclosureLabel(person, canonicalKey) {
+  if (!canonicalKey) return '';
+  const all = buildCombinedChatRows();
+  if (person) {
+    const qq = canonicalKey.replace(/^qq:/, '');
+    const maintQQ = state.config?.identity?.maintainer_qq;
+    const priv = all.find((it) => it.key === `qq:p:${qq}`);
+    if (maintQQ && String(maintQQ) === qq) {
+      return priv?.name && priv.name !== priv.key ? `${priv.name} · 维护者` : '维护者';
+    }
+    if (priv?.name && priv.name !== priv.key) return priv.name;
+    return '';
+  }
+  const grp = all.find((it) => it.key === canonicalKey);
+  if (grp?.name && grp.name !== grp.key) return grp.name;
+  return '';
+}
+
+function updateLevelRowHint(row, person) {
+  const input = row.querySelector('input');
+  const hint = row.querySelector('[data-level-hint]');
+  if (!input || !hint) return;
+  const canonical = normalizeLevelKey(person, input.value);
+  const label = canonical ? lookupDisclosureLabel(person, canonical) : '';
+  hint.textContent = label;
+  hint.style.display = label ? '' : 'none';
+}
+
+function refreshDisclosureSuggestions() {
+  const all = buildCombinedChatRows();
+  const dlPeople = $('dl-known-people');
+  if (dlPeople) {
+    dlPeople.replaceChildren();
+    const seen = new Set();
+    const addPersonOpt = (qq, name) => {
+      if (!qq || seen.has(qq)) return;
+      seen.add(qq);
+      const opt = document.createElement('option');
+      opt.value = qq;
+      if (name) opt.label = name;
+      dlPeople.append(opt);
+    };
+    const maintQQ = state.config?.identity?.maintainer_qq;
+    if (maintQQ) addPersonOpt(String(maintQQ), '维护者');
+    for (const ch of all) {
+      if (!ch.key.startsWith('qq:p:')) continue;
+      const qq = ch.key.slice(5);
+      addPersonOpt(qq, ch.name && ch.name !== ch.key ? ch.name : '');
+    }
+  }
+
+  const groups = all.filter((it) => it.key.startsWith('qq:g:'));
+  const dlGroups = $('dl-known-groups');
+  if (dlGroups) {
+    dlGroups.replaceChildren();
+    for (const g of groups) {
+      const gid = g.key.slice(5);
+      const opt = document.createElement('option');
+      opt.value = gid;
+      if (g.name && g.name !== g.key) opt.label = g.name;
+      dlGroups.append(opt);
+    }
+  }
+
+  const picker = $('pick-chat-level');
+  if (picker) {
+    const prev = picker.value;
+    picker.replaceChildren(new Option('从已拉取群聊快捷添加...', ''));
+    for (const g of groups) {
+      const gid = g.key.slice(5);
+      const label = g.name && g.name !== g.key ? `${g.name} (${gid})` : gid;
+      picker.add(new Option(label, gid));
+    }
+    if ([...picker.options].some((o) => o.value === prev)) picker.value = prev;
+  }
+
+  for (const [id, person] of [['cfg-person-familiarity', true], ['cfg-chat-max-level', false]]) {
+    const container = $(id);
+    if (!container) continue;
+    for (const row of container.children) {
+      updateLevelRowHint(row, person);
+    }
+  }
+}
+
+function syncEvolutionGuide() {
+  const status = $('cfg-auto-evolve').checked ? '保存后按以下门槛演进。' : '自动演进已关闭，可提前设置门槛。';
+  $('cfg-evolve-guide').textContent = status + '按不同自然日统计发言，升 L2 至少有 1 天在同一会话互动，升 L3 至少有 2 天。L3 门槛不能低于 L2。';
+}
+
+function addLevelRow(id, key = '', level = '', locked = false) {
+  const person = id === 'cfg-person-familiarity';
+  const row = document.createElement('div');
+  row.className = 'inline-form';
+  row.style.flexWrap = 'wrap';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'grow';
+  input.setAttribute('list', person ? 'dl-known-people' : 'dl-known-groups');
+  input.placeholder = person ? 'QQ 号，如 123456' : '群号，如 123456';
+  input.setAttribute('aria-label', person ? '人员 QQ 号' : '群聊群号');
+  input.value = formatLevelDisplayKey(person, key);
+  const hint = document.createElement('span');
+  hint.className = 'badge badge-gray';
+  hint.dataset.levelHint = '1';
+  hint.style.display = 'none';
+  const select = document.createElement('select');
+  select.style.width = 'auto';
+  select.setAttribute('aria-label', person ? '人员熟悉度' : '群聊披露上限');
+  const labels = person ? ['L1 初识', 'L2 认识', 'L3 常聊熟人'] : ['L1', 'L2 普通群默认', 'L3 熟人群'];
+  labels.forEach(label => select.add(new Option(label, label.slice(0, 2))));
+  select.value = level || (person ? 'L1' : 'L2');
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'btn btn-outline btn-sm';
+  remove.textContent = '删除';
+  remove.addEventListener('click', () => row.remove());
+  input.addEventListener('input', () => updateLevelRowHint(row, person));
+  row.append(input, hint, select);
+  if (person) {
+    const label = document.createElement('label');
+    const lock = document.createElement('input');
+    lock.type = 'checkbox';
+    lock.checked = locked;
+    label.append(lock, '🔒锁定');
+    row.append(label);
+    if (locked && !level) row.dataset.lockOnly = '1';
+  }
+  row.append(remove);
+  $(id).append(row);
+  updateLevelRowHint(row, person);
+  if (!key) input.focus();
+}
+
+function renderLevels(id, levels, lockedPeople) {
+  $(id).replaceChildren();
+  const locked = new Set(lockedPeople || []);
+  const keys = new Set([...Object.keys(levels || {}), ...locked]);
+  for (const key of keys) addLevelRow(id, key, levels?.[key], locked.has(key));
+  refreshDisclosureSuggestions();
+}
+
+function collectLevels(id, lockedPeople) {
+  const seen = new Set();
+  const person = id === 'cfg-person-familiarity';
+  const levels = Object.create(null);
+  for (const row of $(id).children) {
+    const input = row.querySelector('input');
+    const raw = input.value.trim();
+    const key = normalizeLevelKey(person, raw);
+    if (!raw || key === null) {
+      input.focus();
+      throw new Error(person
+        ? `人员 QQ 号无效：${raw || '不能为空'}（请直接填纯数字 QQ 号或 qq:<QQ号>）`
+        : `群号无效：${raw || '不能为空'}（请直接填纯数字群号或 qq:g:<群号>）`);
+    }
+    if (seen.has(key)) {
+      input.focus();
+      throw new Error('请删除重复的熟悉度配置：' + formatLevelDisplayKey(person, key));
+    }
+    seen.add(key);
+    if (person && row.querySelector('input[type="checkbox"]').checked) lockedPeople.push(key);
+    const level = row.querySelector('select').value;
+    if (!row.dataset.lockOnly || level !== 'L1') levels[key] = level;
+  }
+  return levels;
 }
 
 function syncAutonomySubCardsState() {
@@ -1144,6 +1347,7 @@ function renderChatRowHTML(item) {
 }
 
 function renderAutonomyChatsTable() {
+  refreshDisclosureSuggestions();
   const tbody = $('autonomy-chats-tbody');
   if (!tbody) return;
   updateAllowModeBadges();
@@ -1345,6 +1549,23 @@ function collectConfigFromForms() {
   c.ops.reply_max = parseInt($('cfg-ops-reply').value, 10) || 500;
   c.ops.confirm_ttl = $('cfg-ops-ttl').value.trim();
 
+  const lockedPeople = [];
+  const l2 = $('cfg-evolve-l2');
+  const l3 = $('cfg-evolve-l3');
+  if (!l2.checkValidity() || !l3.checkValidity() || l3.valueAsNumber < l2.valueAsNumber) {
+    throw new Error('升 L2 需 1–90 天，升 L3 需 2–180 天且不能少于 L2');
+  }
+  c.memory_disclosure = {
+    auto_evolve_enabled: $('cfg-auto-evolve').checked,
+    evolve_min_days_l2: l2.valueAsNumber,
+    evolve_min_days_l3: l3.valueAsNumber,
+    familiarity_hints_enabled: $('cfg-familiarity-hints').checked,
+    cross_chat_shared_enabled: $('cfg-cross-chat-shared').checked,
+    person_familiarity: collectLevels('cfg-person-familiarity', lockedPeople),
+    locked_people: lockedPeople,
+    chat_max_level: collectLevels('cfg-chat-max-level'),
+  };
+
   // Autonomy, Schedule, Usage Limits & Reflect Brief
   const allowErrs = [];
   const allowLabel = { attention: '注意力巡群白名单', active_send: '主动发言白名单', plan: '主动计划白名单' };
@@ -1400,6 +1621,7 @@ function collectConfigFromForms() {
   c.usage.limits.free_time = readNonNegInt('cfg-limit-free-time', 200000);
 
   c.reflect = c.reflect || {};
+  c.reflect.summary_extract_memories = $('cfg-summary-extract-memories').checked;
   c.reflect.daily_brief_to_maintainer = $('cfg-reflect-brief').checked;
   c.reflect.daily_brief_time = $('cfg-reflect-brief-time').value.trim();
 
@@ -2035,10 +2257,12 @@ function bindEvents() {
   $('btn-banner-restart').addEventListener('click', triggerRestartBridge);
 
   // Dashboard
-  $('btn-hot-switch').addEventListener('click', () => {
-    const prov = $('dash-switch-provider').value;
-    if (prov) runCtl(`brain use ${prov}`);
-  });
+  $('btn-goto-brain-tab')?.addEventListener('click', () => switchTab('roles'));
+  $('btn-brain-goto-roles')?.addEventListener('click', () => switchTab('roles'));
+  $('btn-roles-goto-brain')?.addEventListener('click', () => switchTab('brain'));
+  $('btn-roles-validate')?.addEventListener('click', () => validateOrSaveConfig(false, 'structured'));
+  $('btn-roles-save')?.addEventListener('click', () => validateOrSaveConfig(true, 'structured'));
+  $('btn-clear-legacy-override')?.addEventListener('click', () => runCtl('brain reset'));
   document.querySelectorAll('[data-ctl]').forEach((btn) => {
     btn.addEventListener('click', () => runCtl(btn.dataset.ctl));
   });
@@ -2098,6 +2322,29 @@ function bindEvents() {
     document.querySelectorAll('#dash-alerts-list .select-row').forEach((r) => {
       r.classList.toggle('selected', val === r.dataset.alertId);
     });
+  });
+
+  $('cfg-auto-evolve').addEventListener('change', syncEvolutionGuide);
+  $('btn-refresh-familiarity').addEventListener('click', async () => {
+    const res = await runCtl('familiarity', false);
+    $('familiarity-output').textContent = res?.text || '未能读取当前熟悉度。';
+  });
+  $('btn-add-person-level').addEventListener('click', () => addLevelRow('cfg-person-familiarity'));
+  $('btn-add-chat-level').addEventListener('click', () => addLevelRow('cfg-chat-max-level'));
+  $('btn-pick-chat-level').addEventListener('click', () => {
+    const gid = ($('pick-chat-level')?.value || '').trim();
+    if (!gid) {
+      toast('请先从下拉框选择一个群聊', 'warn');
+      return;
+    }
+    const existing = [...$('cfg-chat-max-level').children].some(
+      (row) => normalizeLevelKey(false, row.querySelector('input')?.value) === `qq:g:${gid}`
+    );
+    if (existing) {
+      toast(`群 ${gid} 已在列表中`, 'warn');
+      return;
+    }
+    addLevelRow('cfg-chat-max-level', gid, 'L3');
   });
 
   // Brain, Autonomy & System
