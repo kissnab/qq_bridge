@@ -25,6 +25,8 @@ var chatTools = []string{
 	"memory_search", "memory_save", "memory_grant_request", "memory_grant_confirm", "memory_grant_revoke", "note_save",
 }
 
+var interactiveTools = append(chatTools, "view_video")
+
 // ChatKinds 是聊天唤醒的类型名，工具登记时用。
 func ChatKinds() []string { return []string{KindPrivate.Name, KindMention.Name, KindFollowUp.Name} }
 
@@ -36,9 +38,9 @@ var (
 	KindFreeTime       = Kind{Name: "free_time", Priority: 7, Scope: usage.ScopeFreeTime, Tools: []string{"memory_search", "note_save", "mind_write"}}
 	KindReflectionMain = Kind{Name: "reflection_main", Priority: 8, Scope: usage.ScopeReflection, Tools: []string{"memory_search", "memory_save", "note_archive", "mind_write", "history_search"}}
 	KindReflectionSelf = Kind{Name: "reflection_self", Priority: 8, Scope: usage.ScopeReflection, Tools: []string{"memory_search", "mind_write"}}
-	KindPrivate        = Kind{Name: "chat_private", Priority: 2, Scope: usage.ScopePrivate, Quiet: 3 * time.Second, MaxWait: 10 * time.Second, Tools: chatTools}
-	KindMention        = Kind{Name: "chat_mention", Priority: 2, Scope: usage.ScopeMention, Quiet: 3 * time.Second, MaxWait: 8 * time.Second, Tools: chatTools}
-	KindFollowUp       = Kind{Name: "chat_follow_up", Priority: 3, Scope: usage.ScopeFollowUp, Quiet: 3 * time.Second, MaxWait: 8 * time.Second, Tools: chatTools}
+	KindPrivate        = Kind{Name: "chat_private", Priority: 2, Scope: usage.ScopePrivate, Quiet: 3 * time.Second, MaxWait: 10 * time.Second, Tools: interactiveTools}
+	KindMention        = Kind{Name: "chat_mention", Priority: 2, Scope: usage.ScopeMention, Quiet: 3 * time.Second, MaxWait: 8 * time.Second, Tools: interactiveTools}
+	KindFollowUp       = Kind{Name: "chat_follow_up", Priority: 3, Scope: usage.ScopeFollowUp, Quiet: 3 * time.Second, MaxWait: 8 * time.Second, Tools: interactiveTools}
 )
 
 // Kinds 按名字查找唤醒类型。

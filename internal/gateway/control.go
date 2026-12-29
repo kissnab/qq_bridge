@@ -27,6 +27,13 @@ const (
 	CtlSearchBlocked ControlID = "search_blocked"
 	CtlSearchDaily   ControlID = "search_daily"
 	CtlSearchDown    ControlID = "search_down"
+	CtlVideoPending     ControlID = "video_pending"
+	CtlVideoExpired     ControlID = "video_expired"
+	CtlVideoLimit       ControlID = "video_limit"
+	CtlVideoUnavailable ControlID = "video_unavailable"
+	CtlVideoDisabled    ControlID = "video_disabled"
+	CtlVideoQuota       ControlID = "video_quota"
+	CtlVideoBudget      ControlID = "video_budget"
 	// 看图（10 §5-6）
 	CtlMediaPending        ControlID = "media_pending"
 	CtlMediaExpired        ControlID = "media_expired"
@@ -67,6 +74,13 @@ var controlText = map[ControlID]string{
 	CtlSearchBlocked: "搜索词里有不该发出去的信息，没有搜索。",
 	CtlSearchDaily:   "今天搜得太多了，先不搜了。",
 	CtlSearchDown:       "搜索暂时用不了。",
+	CtlVideoPending:          "视频正在保存，稍后再试。",
+	CtlVideoExpired:          "视频已过期。",
+	CtlVideoLimit:            "视频时长、分辨率或体积超过处理上限。",
+	CtlVideoUnavailable:      "视频暂时无法解析。",
+	CtlVideoDisabled:         "未启用视频解析角色",
+	CtlVideoQuota:            "今日视频解析下载次数已达上限",
+	CtlVideoBudget:           "今日视频解析额度不足",
 	CtlMediaPending:     "这张图还在保存中，稍后再试。",
 	CtlMediaExpired:     "这张图已经过期清理，看不到了。",
 	CtlMediaUnsafeSVG:   "该 SVG 包含不安全内容，无法预览",

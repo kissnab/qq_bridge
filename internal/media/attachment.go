@@ -54,8 +54,12 @@ func (s *Service) downloadAttachment(ctx context.Context, a AttachmentIngestSpec
 	if resolver == nil {
 		return downloadedFile{}, "no_url"
 	}
+	segType := "file"
+	if a.ExpectedKind == "video" {
+		segType = "video"
+	}
 	resolved, err := resolver.Resolve(ctx, onebot.AttachmentQuery{
-		Chat: a.Chat, SegType: "file", File: a.File, FileID: a.FileID, BusID: a.BusID,
+		Chat: a.Chat, SegType: segType, File: a.File, FileID: a.FileID, BusID: a.BusID,
 	})
 	if err != nil {
 		return downloadedFile{}, "resolve_failed"
@@ -77,6 +81,10 @@ func (s *Service) transitionAttachment(ctx context.Context, a AttachmentIngestSp
 }
 
 func (s *Service) IngestAttachment(ctx context.Context, a AttachmentIngestSpec) {
+	// 视频只在 ViewVideo 核对下载配额后才可排队。
+	if a.ExpectedKind == "video" {
+		return
+	}
 	if cap(s.jobs) > 0 && len(s.jobs) == cap(s.jobs) {
 		return
 	}

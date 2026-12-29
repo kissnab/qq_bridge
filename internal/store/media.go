@@ -88,3 +88,33 @@ ORDER BY CASE state WHEN 'saved' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THE
 LIMIT 1`, chat, medID, core.KindChat, chat, medID, core.KindChat).Scan(&ref)
 	return ref, result.RowsAffected > 0, result.Error
 }
+
+type MediaProbe struct {
+	MedID         string    `gorm:"column:med_id;primaryKey"`
+	Format        string    `gorm:"column:format"`
+	VideoCodec    string    `gorm:"column:video_codec"`
+	AudioCodec    string    `gorm:"column:audio_codec"`
+	DurationMs    int64     `gorm:"column:duration_ms"`
+	DisplayWidth  int       `gorm:"column:display_width"`
+	DisplayHeight int       `gorm:"column:display_height"`
+	Rotation      int       `gorm:"column:rotation"`
+	HasAudio      bool      `gorm:"column:has_audio"`
+	State         string    `gorm:"column:state"`
+	Reason        string    `gorm:"column:reason"`
+	ProbedAt      time.Time `gorm:"column:probed_at;serializer:millis"`
+}
+
+func (MediaProbe) TableName() string { return "media_probe" }
+
+type MediaSummary struct {
+	SHA256     string    `gorm:"column:sha256;primaryKey"`
+	RoleKey    string    `gorm:"column:role_key;primaryKey"`
+	PromptVer  string    `gorm:"column:prompt_ver;primaryKey"`
+	Summary    string    `gorm:"column:summary"`
+	DurationMs int64     `gorm:"column:duration_ms"`
+	HasAudio   bool      `gorm:"column:has_audio"`
+	CreatedAt  time.Time `gorm:"column:created_at;serializer:millis"`
+	LastUsedAt time.Time `gorm:"column:last_used_at;serializer:millis"`
+}
+
+func (MediaSummary) TableName() string { return "media_summaries" }

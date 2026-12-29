@@ -16,7 +16,7 @@ var allModels = []any{
 	&Message{}, &ForwardNode{}, &PendingRecall{}, &Outbox{}, &Alert{},
 	&UsageRequest{}, &Reservation{}, &Settlement{}, &ProWindow{},
 	&Wake{}, &Attempt{}, &Session{}, &ChatState{}, &Pause{}, &BrainState{}, &BrainRuntime{}, &BrainProviderState{}, &AttemptRun{}, &ReservationRun{}, &Batch{}, &OutboxDep{},
-	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &Media{}, &MediaRef{}, &FileRef{}, &ChatDigest{},
+	&Manifest{}, &ManifestItem{}, &Injection{}, &NoticeAck{}, &HeldMessage{}, &AttemptRef{}, &FollowupState{}, &Job{}, &ToolCall{}, &RelationSnapshot{}, &Sample{}, &SampleMessage{}, &SampleSource{}, &SampleAlias{}, &SamplePoint{}, &SampleBaseline{}, &SampleMedia{}, &ReplayRun{}, &ReplayItem{}, &ReplayScore{}, &MediaProbe{}, &MediaSummary{}, &Media{}, &MediaRef{}, &FileRef{}, &ChatDigest{},
 	&EntityHead{}, &BatchEntity{}, &BatchEntityOp{}, &EntityPublish{}, &MemoryVersion{}, &Memory{}, &SourceLink{}, &GrantRequest{}, &Grant{}, &MemoryVector{}, &MemoryAccess{}, &SelfNoteVersion{}, &SelfNote{},
 	&EpisodeVersion{}, &Episode{}, &MindDocVersion{}, &MindDoc{}, &MindExportState{}, &PersonFamiliarityState{}, &PersonFamiliarityEvent{},
 	&ReflectionRun{}, &DailyStat{},
@@ -26,8 +26,11 @@ var allModels = []any{
 func TestModelsMatchSchema(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
-	if LatestVersion() != 21 {
+	if LatestVersion() != 22 {
 		t.Fatalf("schema %d", LatestVersion())
+	}
+	if !db.w.Migrator().HasIndex(&MediaSummary{}, "media_summaries_last_used") {
+		t.Fatal("missing media_summaries_last_used")
 	}
 	for _, m := range allModels {
 		want, err := columnsOf(m)
@@ -268,7 +271,7 @@ func TestUpgradeFamiliarityEvolution21(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n, err := db.SchemaVersion(ctx); err != nil || n != 21 {
+		if n, err := db.SchemaVersion(ctx); err != nil || n != LatestVersion() {
 			t.Fatal(n, err)
 		}
 		if i == 0 {

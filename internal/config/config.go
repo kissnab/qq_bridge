@@ -698,7 +698,7 @@ func (c Config) Validate() error {
 	}
 	for scope, limit := range c.Usage.Limits {
 		switch scope {
-		case "plan", "check", "check_floor", "free_time", "private", "mention", "follow_up", "reflection", "maintenance", "digest", "replay", "total":
+		case "plan", "check", "check_floor", "free_time", "private", "mention", "follow_up", "reflection", "maintenance", "digest", "replay", "total", "media_analysis":
 			if limit < 0 {
 				bad("usage.limits.%s 不能为负数", scope)
 			}

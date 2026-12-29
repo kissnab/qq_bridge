@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/media/video"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/weburl"
 )
@@ -52,6 +53,7 @@ type nameSource interface {
 }
 
 type renderer struct {
+	videoEnabled  bool
 	b             *Builder
 	src           nameSource
 	attrMax       int
@@ -184,7 +186,7 @@ func (r *renderer) body(m store.Message) (string, bool) {
 		case "record":
 			b.WriteString("[语音，现在还听不了]")
 		case "video":
-			b.WriteString("[视频]")
+			b.WriteString(r.videoSeg(m, segIdx, str("file_size")))
 		case "forward":
 			// 转发中的嵌套节点、媒体或超限内容只交付渲染结果。
 			partial = true
@@ -214,6 +216,46 @@ func (r *renderer) body(m store.Message) (string, bool) {
 		}
 	}
 	return b.String(), partial
+}
+
+func (r *renderer) videoSeg(m store.Message, idx int, rawSize string) string {
+	if !r.videoEnabled || r.src == nil {
+		return "[视频]"
+	}
+	ref, ok := r.src.segFile(m, idx)
+	if !ok || ref.Kind != "video" {
+		return "[视频]"
+	}
+	size, _ := strconv.ParseInt(rawSize, 10, 64)
+	label := ""
+	if size >= 1<<20 {
+		label = fmt.Sprintf("，%.1fMB", float64(size)/(1<<20))
+	} else if size > 0 {
+		label = fmt.Sprintf("，%dKB", max(1, size/1024))
+	}
+	var id string
+	switch ref.State {
+	case "saved":
+		id = esc(ref.MedID)
+	case "remote":
+		if size > video.MaxDownloadBytes {
+			return "[视频，超过处理上限]"
+		}
+		id = fmt.Sprintf("m%d#%d", m.Seq, idx)
+	case "pending":
+		return "[视频，正在保存]"
+	case "expired":
+		return "[视频，已过期]"
+	case "failed":
+		if ref.Reason == "too_large" {
+			return "[视频，超过处理上限]"
+		}
+		return "[视频，无法解析]"
+	}
+	if id == "" {
+		return "[视频]"
+	}
+	return "[视频 " + id + label + "，可用 view_video 解析]"
 }
 
 func (r *renderer) fileSeg(m store.Message, idx int, name string) string {

@@ -21,6 +21,7 @@ type BrainRolesConfig struct {
 	Reflection        RoleTarget `toml:"reflection" json:"reflection"`
 	ReflectionCompact RoleTarget `toml:"reflection_compact" json:"reflection_compact"`
 	FreeTime          RoleTarget `toml:"free_time" json:"free_time"`
+	MediaAnalysis     RoleTarget `toml:"media_analysis" json:"media_analysis"`
 }
 
 func (r BrainRolesConfig) IsExplicit() bool { return r != (BrainRolesConfig{}) }
@@ -34,7 +35,7 @@ type LegacyRuntimeOverride struct {
 }
 
 type ResolvedRole struct {
-	ProviderRev int64 `json:"provider_rev,omitempty"`
+	ProviderRev   int64    `json:"provider_rev,omitempty"`
 	Role          string   `json:"role"`
 	Provider      string   `json:"provider"`
 	Model         string   `json:"model"`
@@ -46,7 +47,7 @@ type ResolvedRole struct {
 type ResolvedRoles map[string]ResolvedRole
 
 func RoleNames() []string {
-	return []string{"chat", "chat_low", "chat_check", "healthcheck", "digest", "summary", "reflection", "reflection_compact", "free_time"}
+	return []string{"chat", "chat_low", "chat_check", "healthcheck", "digest", "summary", "reflection", "reflection_compact", "free_time", "media_analysis"}
 }
 
 func (c Config) legacyRoles(runtime *LegacyRuntimeOverride) (BrainRolesConfig, error) {
@@ -122,10 +123,15 @@ func (c Config) ResolveRoles(legacy *LegacyRuntimeOverride) (ResolvedRoles, erro
 		{"chat_check", "chat_low", r.ChatCheck}, {"healthcheck", "chat", r.Healthcheck},
 		{"digest", "chat", r.Digest}, {"summary", "digest", r.Summary},
 		{"reflection", "chat", r.Reflection}, {"reflection_compact", compact, r.ReflectionCompact},
-		{"free_time", "chat", r.FreeTime},
+		{"free_time", "chat", r.FreeTime}, {"media_analysis", "", r.MediaAnalysis},
 	} {
 		t := entry.target
 		v := ResolvedRole{Role: entry.name, Source: source, Warnings: []string{}}
+		if entry.name == "media_analysis" && t == (RoleTarget{}) {
+			v.Source = "disabled"
+			out[entry.name] = v
+			continue
+		}
 		if t == (RoleTarget{}) && entry.parent != "" {
 			parent := out[entry.parent]
 			t = RoleTarget{parent.Provider, parent.Model}
@@ -157,6 +163,9 @@ func (c Config) ResolveRoles(legacy *LegacyRuntimeOverride) (ResolvedRoles, erro
 			v.Source = "legacy"
 		}
 		v.Provider, v.Model = t.Provider, t.Model
+		if entry.name == "media_analysis" && !SupportsVideoAnalysis(c, t.Provider) {
+			v.Warnings = append(v.Warnings, "该驱动暂不支持原生视频解析，建议改绑 Gemini 原生 API 或 Antigravity")
+		}
 		if entry.name == "digest" && t.Provider == "antigravity" {
 			v.Warnings = append(v.Warnings, "该驱动不支持硬输出上限，不能运行同步概要，同步积压概要将被跳过，建议改绑 API 驱动")
 		}
@@ -168,6 +177,13 @@ func (c Config) ResolveRoles(legacy *LegacyRuntimeOverride) (ResolvedRoles, erro
 	return out, nil
 }
 
+func SupportsVideoAnalysis(c Config, provider string) bool {
+	name, api := strings.CutPrefix(provider, "api:")
+	return provider == "antigravity" || api && name != "" && c.Brain.API[name].Dialect == "gemini-native"
+}
+
+func (r ResolvedRole) Disabled() bool { return r.Provider == "" || r.Source == "disabled" }
+
 func (c Config) CheckProviderReferences(provider string) []string {
 	if provider == "agy" {
 		provider = "antigravity"
@@ -175,7 +191,7 @@ func (c Config) CheckProviderReferences(provider string) []string {
 	roles, _ := c.ResolveRoles(nil)
 	var refs []string
 	for _, name := range RoleNames() {
-		if provider != "" && roles[name].Provider == provider {
+		if !roles[name].Disabled() && roles[name].Provider == provider {
 			refs = append(refs, name)
 		}
 	}
@@ -183,11 +199,11 @@ func (c Config) CheckProviderReferences(provider string) []string {
 }
 
 type RolesMigrationPreview struct {
-	Runtime   ResolvedRoles         `json:"runtime"`
-	Disk      ResolvedRoles         `json:"disk"`
-	Suggested BrainRolesConfig      `json:"suggested"`
-	Resolved  ResolvedRoles         `json:"resolved_roles"`
-	Notes     []string              `json:"notes"`
+	Runtime   ResolvedRoles          `json:"runtime"`
+	Disk      ResolvedRoles          `json:"disk"`
+	Suggested BrainRolesConfig       `json:"suggested"`
+	Resolved  ResolvedRoles          `json:"resolved_roles"`
+	Notes     []string               `json:"notes"`
 	Override  *LegacyRuntimeOverride `json:"override,omitempty"`
 }
 
@@ -203,6 +219,9 @@ func (c Config) BuildRolesMigrationPreview(legacy *LegacyRuntimeOverride) RolesM
 	}
 	for _, key := range RoleNames() {
 		a, b := p.Disk[key], p.Runtime[key]
+		if a.Disabled() && b.Disabled() {
+			continue
+		}
 		if a.Provider != b.Provider || a.Model != b.Model {
 			p.Notes = append(p.Notes, fmt.Sprintf("%s 磁盘 %s/%s → 运行 %s/%s", key, a.Provider, a.Model, b.Provider, b.Model))
 		}
@@ -219,6 +238,9 @@ func (c Config) BuildRolesMigrationPreview(legacy *LegacyRuntimeOverride) RolesM
 	p.Resolved, err = c.ResolveRoles(nil)
 	for _, key := range RoleNames() {
 		a, b := p.Runtime[key], p.Resolved[key]
+		if a.Disabled() && b.Disabled() {
+			continue
+		}
 		if a.Provider != b.Provider || a.Model != b.Model {
 			p.Notes = append(p.Notes, fmt.Sprintf("%s 迁移后将使用 %s/%s", key, b.Provider, b.Model))
 		}

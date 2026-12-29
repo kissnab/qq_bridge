@@ -700,6 +700,10 @@ func PrepareIsolatedAuthHome(srcHome, dstHome string) error {
 const agyOffloadVisionHint = "\n\n（看图补充：若 `<system_notice>` 已列出本轮预加载的本地图片路径，请直接调用 `view_file` 查看（多图可同时并行调用），无需再调用 `view_image`；若需查看更早的图片，再调用 `view_image`，其返回 `[Resource offloaded to file:///...]` 路径时再用 `view_file` 查看；严禁使用 `view_file` 读取上述以外的任何本地文件。）\n"
 
 func writeAgentFile(workDir string, systemPrompt []byte, allowOffloadImageRead bool) error {
+	return writeAgent(workDir, systemPrompt, allowOffloadImageRead, allowOffloadImageRead)
+}
+
+func writeAgent(workDir string, systemPrompt []byte, allowOffloadImageRead, includeImageHint bool) error {
 	dir := filepath.Join(workDir, ".agents", "agents", agentName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -718,7 +722,7 @@ func writeAgentFile(workDir string, systemPrompt []byte, allowOffloadImageRead b
 	if len(systemPrompt) > 0 && systemPrompt[len(systemPrompt)-1] != '\n' {
 		buf.WriteByte('\n')
 	}
-	if allowOffloadImageRead {
+	if includeImageHint {
 		buf.WriteString(agyOffloadVisionHint)
 	}
 	return os.WriteFile(filepath.Join(dir, "agent.md"), buf.Bytes(), 0o600)

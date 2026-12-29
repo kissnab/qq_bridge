@@ -325,7 +325,7 @@ func roleSummary(roles config.ResolvedRoles, mode string) string {
 	var b strings.Builder
 	b.WriteString("\n角色配置（" + mode + "）")
 	for _, name := range config.RoleNames() {
-		if v, ok := roles[name]; ok {
+		if v, ok := roles[name]; ok && !v.Disabled() {
 			fmt.Fprintf(&b, "\n%s=%s/%s", name, v.Provider, v.Model)
 			if v.InheritedFrom != "" {
 				fmt.Fprintf(&b, " ← %s", v.InheritedFrom)

@@ -24,7 +24,9 @@ func (s RuntimeSnapshot) ForRole(name string) RuntimeSnapshot {
 func (s RuntimeSnapshot) RoleProviders() []string {
 	var names []string
 	for _, role := range config.RoleNames() {
-		names = append(names, s.ResolvedRoles[role].Provider)
+		if r := s.ResolvedRoles[role]; !r.Disabled() {
+			names = append(names, r.Provider)
+		}
 	}
 	return uniqueStrings(names...)
 }

@@ -38,6 +38,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/scheduler"
 	"github.com/kissnab/claude_bridge/internal/store"
 	"github.com/kissnab/claude_bridge/internal/tools"
+	toolsmedia "github.com/kissnab/claude_bridge/internal/tools/media"
 	"github.com/kissnab/claude_bridge/internal/usage"
 	"github.com/kissnab/claude_bridge/internal/visibility"
 	"github.com/kissnab/claude_bridge/internal/wake"
@@ -275,6 +276,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 	chatKinds := append(wake.ChatKinds(), wake.KindCheck.Name, wake.KindPlan.Name, wake.KindBrief.Name)
 	a.Gateway.Register(tools.All(tools.Deps{History: a.Builder, ChatKinds: chatKinds, Web: searcher(cfg, db, a.Alerter),
 		WebFetch: fetcher(cfg, db, httpsProxy, noProxy), Media: a.Media, Memory: a.Memory})...)
+	a.Gateway.Register(toolsmedia.VideoProvider{V: a.Media, Kinds: wake.ChatKinds()})
 	var gwURL string
 	if a.gwLn, gwURL, err = a.Gateway.Listen("127.0.0.1:0"); err != nil {
 		db.Close()
@@ -391,6 +393,7 @@ func Build(ctx context.Context, cfg config.Config, sec config.Secrets, log *slog
 		a.registerReflectJobs()
 	}
 	a.Wake = wake.New(wake.Deps{DB: db, Active: a.Autonomy, OnReturnToSchedule: a.Autonomy.Return, OnSessionClosed: onClose, Brain: a.Engine, Runtime: a.Runtime, Builder: a.Builder, Ledger: a.Ledger, Stager: a.Sender, Gateway: a.Gateway, Memory: a.Memory, Media: a.Media, Identity: id, Config: wcfg, Log: log})
+	a.Media.SetVideoAnalyzer(a.Wake.MediaAnalyzer())
 	a.Gateway.KindEnabled = a.Wake.AllowsTools
 	a.Autonomy.Wake = a.Wake
 	a.Autonomy.Register()

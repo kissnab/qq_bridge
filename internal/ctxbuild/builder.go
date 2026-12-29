@@ -188,6 +188,7 @@ func (b *Builder) SystemFor(visionEnabled bool) ([]byte, string, map[string]stri
 
 // BuildSpec 是一次组装的输入（04 §2）。
 type BuildSpec struct {
+	VideoEnabled      bool
 	RouteTrack        string
 	ChatEpoch         int64
 	DigestBinding DigestBinding
@@ -322,7 +323,7 @@ func (s *source) forwardNodes(seq int64) []store.ForwardNode {
 func (b *Builder) Plan(ctx context.Context, spec BuildSpec) (*Plan, error) {
 	now := b.clock.Now()
 	src := newSource(ctx, b.db, b.mediaSource(), now)
-	r := &renderer{b: b, src: src, attrMax: b.cfg.AttrMax, visionEnabled: spec.VisionEnabled}
+	r := &renderer{b: b, src: src, attrMax: b.cfg.AttrMax, visionEnabled: spec.VisionEnabled, videoEnabled: spec.VideoEnabled}
 	typ, _, _ := core.ParseChat(spec.Chat)
 	chat, _, err := b.db.GetChat(ctx, spec.Chat)
 	if err != nil {

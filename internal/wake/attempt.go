@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -385,7 +386,8 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if ses.State == "transient" {
 		track = "transient_chat_check"
 	}
-	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{RouteTrack: track, ChatEpoch: epoch, Plans: plans, BriefDay: briefDay, ReadOnlyCheck: readOnlyCheck, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
+	videoEnabled := slices.Contains(k.Tools, "view_video") && o.VideoAnalysisEnabled()
+	plan, err := o.d.Builder.Plan(ctx, ctxbuild.BuildSpec{VideoEnabled: videoEnabled, RouteTrack: track, ChatEpoch: epoch, Plans: plans, BriefDay: briefDay, ReadOnlyCheck: readOnlyCheck, Att: att.ID, Ses: ses.ID, NewSession: newSes, Provider: snap.Provider,
 		DigestBinding:  ctxbuild.DigestBinding{Driver: dt.Driver, AllowProd: dt.AllowProd, Identity: dt.Identity, Gen: snap.Gen, ProviderRev: dt.ProviderRev, WindowFence: snap.WindowFence(dt.Provider)},
 		DigestProvider: dt.Provider, DigestModel: dt.Model, DigestIndependent: dt.Independent,
 		Chat: w.Chat, Kind: w.Kind, FromSeq: w.RangeFromSeq, ToSeq: w.RangeToSeq, Triggers: triggers, VisionEnabled: visionEnabled})
@@ -484,7 +486,7 @@ func (o *Orchestrator) attempt(ctx context.Context, w store.Wake, seq int, attID
 	if o.d.Gateway != nil && len(k.Tools) > 0 {
 		allowed := make([]string, 0, len(k.Tools))
 		for _, t := range k.Tools {
-			if t == "view_image" && !visionEnabled {
+			if t == "view_video" && !videoEnabled || t == "view_image" && !visionEnabled {
 				continue
 			}
 			allowed = append(allowed, t)

@@ -42,7 +42,7 @@ func TestTextMediaDelivery(t *testing.T) {
 			}
 			msg := fmt.Sprintf("msg:%d", seq)
 			const summary = "<video_summary>secret</video_summary>"
-			tool := ToolDef{Name: "test_media", Timeout: 5 * time.Second, Handler: func(ctx context.Context, _ Call) (Result, error) {
+			tool := ToolDef{Name: "view_video", Timeout: 5 * time.Second, Handler: func(ctx context.Context, _ Call) (Result, error) {
 				item := Item{Text: summary, Media: true, Sources: []string{msg, "med:med_1", msg}}
 				err := db.Write(ctx, func(tx *store.Tx) error {
 					switch mode {
@@ -58,7 +58,7 @@ func TestTextMediaDelivery(t *testing.T) {
 				return Result{Items: []Item{item}}, err
 			}}
 			checked := false
-			spec := OpenSpec{Att: "att_a", Ses: "ses_a", Wak: "wak_a", Chat: chat, Kind: "chat",
+			spec := OpenSpec{Att: "att_a", Ses: "ses_a", Wak: "wak_a", Chat: chat, Kind: "chat_private",
 				VisibilityTx: func(ctx context.Context, tx *store.Tx, k core.ChatKey, sources []string) error {
 					checked = true
 					if k != chat || strings.Join(sources, ",") != msg+",med:med_1,"+msg {

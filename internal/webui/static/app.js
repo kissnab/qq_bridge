@@ -687,11 +687,11 @@ function secretPresentMap() {
 const roleLabels = {
   chat: '主聊', chat_low: '低档', chat_check: '群注意力巡群', healthcheck: '/check 自检',
   digest: '同步积压概要', summary: '后台会话摘要', reflection: '完整复盘',
-  reflection_compact: '压缩复盘', free_time: '内部自由时间',
+  reflection_compact: '压缩复盘', free_time: '内部自由时间', media_analysis: '媒体解析（视频/音频）',
 };
 const roleKeys = Object.keys(roleLabels);
 const hasTarget = t => !!(t?.provider || t?.model);
-const targetText = t => hasTarget(t) ? [t.provider, t.model].join(' / ') : '—';
+const targetText = t => t?.source === 'disabled' ? '未启用' : hasTarget(t) ? [t.provider, t.model].join(' / ') : '—';
 const poolLines = value => [...new Set(value.split(/\r?\n/).map(s => s.trim()).filter(Boolean))];
 const poolOwner = (brain, p) => p.startsWith('api:') ? brain.api[p.slice(4)] : brain[p];
 
@@ -766,7 +766,7 @@ function showResolved(roles, error = '') {
   for (const key of roleKeys) {
     const v = roles?.[key];
     const hint = $('hint-' + key);
-    const source = v?.inherited_from ? '继承 ' + v.inherited_from : v?.source;
+    const source = v?.source === 'disabled' ? '不开放 view_video' : v?.inherited_from ? '继承 ' + v.inherited_from : v?.source;
     hint.textContent = v ? [targetText(v), source, ...(v.warnings || [])].filter(Boolean).join(' · ') : '待配置';
     hint.classList.toggle('route-warning', !!v?.warnings?.length);
   }
@@ -811,7 +811,7 @@ function renderRoleSelects() {
     title.textContent = roleLabels[key] + ' · ' + key;
     const sel = document.createElement('select');
     sel.disabled = !explicit;
-    sel.add(new Option(!explicit ? '兼容模式' : key === 'chat' ? '请选择主聊（必填）' : '留空继承', ''));
+    sel.add(new Option(key === 'media_analysis' ? '未启用（不开放 view_video）' : !explicit ? '兼容模式' : key === 'chat' ? '请选择主聊（必填）' : '留空继承', ''));
     const current = state.roleDraft[key];
     for (const t of options) {
       const selected = current?.provider === t.provider && current?.model === t.model;

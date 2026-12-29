@@ -18,7 +18,7 @@ func TestRolesInheritanceAndCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := c.ResolveRoles(&LegacyRuntimeOverride{Provider: "obsolete"})
-	if err != nil || len(r) != 9 || r["chat_check"].Provider != "antigravity" ||
+	if err != nil || len(r) != 10 || r["media_analysis"].Source != "disabled" || r["chat_check"].Provider != "antigravity" ||
 		r["reflection_compact"].InheritedFrom != "chat_low" || r["summary"].Model != "digest" ||
 		r["healthcheck"].Provider != "claude" || r["free_time"].Model != "same" {
 		t.Fatal(r, err)
@@ -107,5 +107,40 @@ func TestLegacyRolesMigrationPreservesCheckAndDigest(t *testing.T) {
 	r, err := c.ResolveRoles(row)
 	if err != nil || r["digest"].Model != "local" || len(r["digest"].Warnings) == 0 {
 		t.Fatal(r, err)
+	}
+}
+
+func TestOptionalMediaRole(t *testing.T) {
+	c := baseValidConfig()
+	if len(RoleNames()) != 10 {
+		t.Fatal(RoleNames())
+	}
+	preview := c.BuildRolesMigrationPreview(nil)
+	for _, roles := range []ResolvedRoles{preview.Runtime, preview.Disk, preview.Resolved} {
+		v := roles["media_analysis"]
+		if v.Source != "disabled" || v.Provider != "" || v.Model != "" || v.Warnings == nil {
+			t.Fatal(v)
+		}
+	}
+	yes := true
+	c.Brain.Antigravity.AllowProd = &yes
+	c.Brain.Roles.Chat = RoleTarget{"claude", "main"}
+	c.Brain.API = map[string]APIBrainConfig{"native": {Dialect: "gemini-native", APIKeyEnv: "NATIVE_KEY", BaseURL: "https://example.com", AllowProd: &yes}}
+	for _, provider := range []string{"antigravity", "api:native", "claude"} {
+		c.Brain.Roles.MediaAnalysis = RoleTarget{provider, "v"}
+		roles, err := c.ResolveRoles(nil)
+		v := roles["media_analysis"]
+		if err != nil || v.Source != "explicit" || v.Provider != provider || SupportsVideoAnalysis(c, provider) != (provider != "claude") || (len(v.Warnings) > 0) != (provider == "claude") || !slices.Contains(c.CheckProviderReferences(provider), "media_analysis") {
+			t.Fatal(v, err)
+		}
+	}
+	c.Brain.Roles.MediaAnalysis = RoleTarget{Provider: "api:native"}
+	if _, err := c.ResolveRoles(nil); err == nil {
+		t.Fatal("accepted incomplete video role")
+	}
+	c.Brain.Roles.MediaAnalysis = RoleTarget{}
+	c.Usage.Limits["media_analysis"] = 500000
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

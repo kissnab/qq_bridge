@@ -33,7 +33,7 @@ RUN apt-get update \
 
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates tini tzdata \
+ && apt-get install -y --no-install-recommends ca-certificates tini tzdata ffmpeg \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -m -u 1000 agent
 COPY --from=resvg /out/resvg /usr/local/bin/resvg

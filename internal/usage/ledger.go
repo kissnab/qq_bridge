@@ -34,7 +34,8 @@ const (
 	ScopeMaintenance      Scope = "maintenance"
 	ScopeReflection       Scope = "reflection"
 	ScopeDigest           Scope = "digest" // 积压概要（04 §4.7）
-	ScopeTotal            Scope = "total"  // 总上限：所有范围合计
+	ScopeMediaAnalysis    Scope = "media_analysis"
+	ScopeTotal            Scope = "total" // 总上限：所有范围合计
 )
 
 // Config 是账本的参数 [初始值]。
@@ -57,7 +58,7 @@ func DefaultConfig() Config {
 		OverrunFraction: 0.2, RejectedBackoff: 30 * time.Minute, StaleAfter: 6 * time.Hour,
 		Limits: map[Scope]int64{ScopeTotal: 10_000_000, ScopePrivate: 3_000_000, ScopeMention: 5_000_000, ScopeFollowUp: 1_000_000,
 			ScopePlan: 250_000, ScopeCheck: 1_000_000, ScopeCheckFloor: 150_000, ScopeFreeTime: 200_000,
-			ScopeReplay: 300_000, ScopeMaintenance: 100_000, ScopeDigest: 1_000_000, ScopeReflection: 1_500_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
+			ScopeMediaAnalysis: 500_000, ScopeReplay: 300_000, ScopeMaintenance: 100_000, ScopeDigest: 1_000_000, ScopeReflection: 1_500_000}} // 维护：一次 /check 的预留约 5.4 万（05 §6.4），实际约 1,300
 }
 
 // ErrInsufficient 表示额度不足（预留失败）。

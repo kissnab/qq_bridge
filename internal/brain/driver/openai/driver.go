@@ -21,6 +21,7 @@ import (
 	"github.com/kissnab/claude_bridge/internal/brain"
 	"github.com/kissnab/claude_bridge/internal/config"
 	"github.com/kissnab/claude_bridge/internal/core"
+	"github.com/kissnab/claude_bridge/internal/media/video"
 )
 
 // Config 是一个命名 OpenAI 兼容 API 驱动的固定配置。
@@ -224,6 +225,11 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 		return fail(brain.ErrConfig, err.Error())
 	}
 
+	for _, im := range req.InlineImages {
+		if !strings.HasPrefix(im.MIME, "image/") && (d.dialect.Name != "gemini-native" || len(im.Data) > video.MaxTranscodedBytes) {
+			return fail(brain.ErrConfig, "unsupported or oversized inline media")
+		}
+	}
 	// 工具发现（走本地直连 MCP 客户端，绝不经过 API 外部代理）。
 	var (
 		mcp   *mcpClient

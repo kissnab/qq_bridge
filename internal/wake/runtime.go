@@ -180,6 +180,9 @@ func (r *RuntimeStore) withRoles(s RuntimeSnapshot) RuntimeSnapshot {
 	s.ResolvedRoles, _ = cfg.ResolveRoles(&row)
 	s.ProviderRev = s.Revision(s.Provider)
 	for name, role := range s.ResolvedRoles {
+		if role.Disabled() {
+			continue
+		}
 		role.ProviderRev = s.Revision(role.Provider)
 		s.ResolvedRoles[name] = role
 	}
@@ -517,6 +520,9 @@ func (r *RuntimeStore) publish(ctx context.Context, v *driverSet, target string,
 	if r.reg != nil && r.factory != nil {
 		if cfg.Brain.Roles.IsExplicit() {
 			for _, role := range next.ResolvedRoles {
+				if role.Disabled() {
+					continue
+				}
 				if d := next.Driver(role.Provider); d == nil || d.ReadyCheck() != nil {
 					return RuntimeSnapshot{}, fmt.Errorf("角色 %s 驱动未就绪", role.Role)
 				}
@@ -663,6 +669,9 @@ func (r *RuntimeStore) publish(ctx context.Context, v *driverSet, target string,
 	for key := range r.modelErrors {
 		keep := false
 		for _, role := range next.ResolvedRoles {
+			if role.Disabled() {
+				continue
+			}
 			if key == (modelKey{role.Provider, role.Model, role.ProviderRev}) {
 				keep = true
 				break

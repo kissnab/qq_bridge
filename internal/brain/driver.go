@@ -79,13 +79,13 @@ type InlineImage struct {
 type InvokeRequest struct {
 	AttemptDir        string
 	RunNo             int
-	Kind              string // "main" | "format_fix"
+	Kind              string // "main" | "format_fix" | "media_analysis"
 	Model             string
 	ExternalSessionID string
 	BaselineUsage     ModelUsage
 	SystemPrompt      []byte
 	Prompt            []byte
-	InlineImages      []InlineImage // 仅 main 且原生视觉 API 驱动消费
+	InlineImages      []InlineImage // main 内联图片或 media_analysis 单轮媒体
 	Deadline          time.Time
 	MaxTurns          int
 	MaxOutputTokens   int

@@ -112,7 +112,7 @@ func TestRegisterBrainAndStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	stored, err := ReadStatusFile(sw.path)
-	if err != nil || len(stored.Brain.ResolvedRoles) != 9 || stored.Brain.Runtime == nil ||
+	if err != nil || len(stored.Brain.ResolvedRoles) != 10 || stored.Brain.ResolvedRoles["media_analysis"].Source != "disabled" || stored.Brain.Runtime == nil ||
 		stored.Brain.Runtime.ModelCheck != fb.view.Runtime.ModelCheck {
 		t.Fatal(stored.Brain, err)
 	}

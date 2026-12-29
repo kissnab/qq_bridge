@@ -695,7 +695,7 @@ func TestRolesLibraryMigrationAndDelete(t *testing.T) {
 			Roles   config.ResolvedRoles          `json:"resolved_roles"`
 			Preview *config.RolesMigrationPreview `json:"roles_migration_preview"`
 		}
-		if err := json.Unmarshal(raw, &data); err != nil || resp.StatusCode != 200 || len(data.Roles) != 9 ||
+		if err := json.Unmarshal(raw, &data); err != nil || resp.StatusCode != 200 || len(data.Roles) != 10 || (data.Roles["media_analysis"].Source == "disabled") != (data.Config.Brain.Roles.MediaAnalysis == (config.RoleTarget{})) ||
 			data.Models == nil || (data.Preview == nil) != data.Config.Brain.Roles.IsExplicit() {
 			t.Fatal(err, string(raw))
 		}
@@ -719,6 +719,16 @@ func TestRolesLibraryMigrationAndDelete(t *testing.T) {
 	}}
 	c.Brain.Roles.Chat = config.RoleTarget{Provider: "api:one", Model: "manual"}
 	save(200)
+	c.Brain.Roles.MediaAnalysis = config.RoleTarget{Provider: "api:one", Model: "video"}
+	save(200)
+	if get().Brain.Roles.MediaAnalysis != c.Brain.Roles.MediaAnalysis {
+		t.Fatal("media role not saved")
+	}
+	c.Brain.Roles.MediaAnalysis = config.RoleTarget{}
+	save(200)
+	if get().Brain.Roles.MediaAnalysis != (config.RoleTarget{}) {
+		t.Fatal("media role not cleared")
+	}
 	resp, _ := doReq(t, http.MethodPost, ts.URL+"/api/models/fetch", map[string]string{"provider": "api", "base_url": "://invalid"}, auth, nil)
 	if resp.StatusCode < 400 {
 		t.Fatal("expected fetch failure")

@@ -266,6 +266,11 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 		}
 	}
 
+	if req.Kind == "media_analysis" {
+		req.NoPersist = true
+		req.AllowedTools = nil
+		req.MCPServerURL, req.MCPBearerToken, req.ExternalSessionID = "", "", ""
+	}
 	stagedFiles, promptBytes, inlineAllowed := stageInlineImages(authHome, req)
 	if len(stagedFiles) > 0 {
 		defer func() {
@@ -273,6 +278,9 @@ func (d *Driver) Invoke(ctx context.Context, req brain.InvokeRequest, sink brain
 				_ = os.Remove(p)
 			}
 		}()
+	}
+	if req.Kind == "media_analysis" && len(stagedFiles) == 0 {
+		return fail(brain.ErrConfig, "media staging failed")
 	}
 	inputLine, err := marshalUserInput(promptBytes)
 	if err != nil {
@@ -508,13 +516,13 @@ func (d *Driver) invokeOneShot(ctx context.Context, req brain.InvokeRequest, sin
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return fail(brain.ErrConfig, "work_dir: "+err.Error())
 	}
-	allowVisionRead := req.Kind != "format_fix" && hasViewImageTool(normalizeTools(req.AllowedTools))
-	if err := writeAgentFile(workDir, req.SystemPrompt, allowVisionRead); err != nil {
+	allowVisionRead := allowInlineRead(req)
+	if err := writeAgent(workDir, req.SystemPrompt, allowVisionRead, allowVisionRead && req.Kind != "media_analysis"); err != nil {
 		return fail(brain.ErrConfig, "agent_file: "+err.Error())
 	}
 
 	settingsPath := filepath.Join(req.AttemptDir, fmt.Sprintf("r%d.agy-settings.json", req.RunNo))
-	if err := d.writeSettings(settingsPath, authHome, req); err != nil {
+	if err := d.writeSettings(settingsPath, authHome, req, inlineAllowed); err != nil {
 		return fail(brain.ErrConfig, "agy_settings: "+err.Error())
 	}
 	defer os.Remove(settingsPath)
@@ -732,7 +740,25 @@ func hasViewImageTool(tools []string) bool {
 	return false
 }
 
-func (d *Driver) writeSettings(path, authHome string, req brain.InvokeRequest) error {
+func allowInlineRead(req brain.InvokeRequest) bool {
+	if req.Kind == "media_analysis" {
+		return len(req.InlineImages) > 0
+	}
+	return req.Kind != "format_fix" && hasViewImageTool(normalizeTools(req.AllowedTools))
+}
+
+func (d *Driver) writeSettings(path, authHome string, req brain.InvokeRequest, staged ...map[string]bool) error {
+	if req.Kind == "media_analysis" {
+		var paths []string
+		for _, files := range staged {
+			for p, ok := range files {
+				if ok {
+					paths = append(paths, p)
+				}
+			}
+		}
+		return d.writeSettingsForTools(path, authHome, nil, paths...)
+	}
 	var tools []string
 	if req.Kind != "format_fix" {
 		tools = normalizeTools(req.AllowedTools)
@@ -740,7 +766,7 @@ func (d *Driver) writeSettings(path, authHome string, req brain.InvokeRequest) e
 	return d.writeSettingsForTools(path, authHome, tools)
 }
 
-func (d *Driver) writeSettingsForTools(path, authHome string, tools []string) error {
+func (d *Driver) writeSettingsForTools(path, authHome string, tools []string, mediaPaths ...string) error {
 	deny := []string{
 		"command(*)",
 		"write_file(*)",
@@ -752,7 +778,7 @@ func (d *Driver) writeSettingsForTools(path, authHome string, tools []string) er
 	// <authHome>/.gemini/antigravity-cli/brain/<conv>/.system_generated/steps/<n>/media_*.jpg，
 	// 仅在启用 view_image 时为该路径放行 read_file，同时用显式 deny 封死系统与业务敏感目录，
 	// 并在 handle() 中做实时路径白名单校验（双重防护）。纯文本模式仍维持全局 read_file(*) 禁令。
-	if hasViewImageTool(tools) {
+	if hasViewImageTool(tools) || len(mediaPaths) > 0 {
 		deny = append(deny, sensitiveReadDenyRules(authHome)...)
 	} else {
 		deny = append(deny, "read_file(*)")
@@ -772,6 +798,12 @@ func (d *Driver) writeSettingsForTools(path, authHome string, tools []string) er
 		perms["allow"] = allow
 	} else {
 		perms["deny"] = append(deny, "mcp(*)")
+		if len(mediaPaths) > 0 {
+			for _, p := range mediaPaths {
+				allow = append(allow, "read_file("+p+")")
+			}
+			perms["allow"] = allow
+		}
 	}
 	cfg := map[string]any{
 		"toolPermission":          "request-review",
@@ -943,6 +975,12 @@ func inlineMediaRoot(authHome string) string {
 
 func inlineImageExt(mime string) string {
 	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "video/mp4":
+		return ".mp4"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/ogg":
+		return ".ogg"
 	case "image/png":
 		return ".png"
 	case "image/webp":
@@ -957,7 +995,7 @@ func inlineImageExt(mime string) string {
 // stageInlineImages 把已通过可见性校验的本轮压缩图落盘到独立单层临时文件，供 agy 首轮直接调用 view_file，
 // 省去 MCP view_image 往返与 offload 落盘，将看图从 3 跳降为 2 跳（支持多图并行查看）。
 func stageInlineImages(authHome string, req brain.InvokeRequest) ([]string, []byte, map[string]bool) {
-	if req.Kind == "format_fix" || len(req.InlineImages) == 0 || !hasViewImageTool(normalizeTools(req.AllowedTools)) {
+	if len(req.InlineImages) == 0 || !allowInlineRead(req) {
 		return nil, req.Prompt, nil
 	}
 	root := inlineMediaRoot(authHome)
@@ -1006,6 +1044,9 @@ func stageInlineImages(authHome string, req brain.InvokeRequest) ([]string, []by
 	}
 	note := "\n<system_notice>\n以下本轮图片已预加载到本地文件，请直接调用 view_file 查看（多张图可同时并行调用），无需再调用 view_image：\n" +
 		strings.Join(lines, "\n") + "\n</system_notice>\n"
+	if req.Kind == "media_analysis" {
+		note = "\n<system_notice>\n以下媒体文件已预加载到本地路径，请调用 view_file 查看后按指令输出客观摘要：\n" + strings.Join(lines, "\n") + "\n</system_notice>\n"
+	}
 	prompt := append(append([]byte(nil), req.Prompt...), []byte(note)...)
 	return staged, prompt, allowed
 }
@@ -1018,7 +1059,7 @@ func (d *Driver) args(req brain.InvokeRequest, authHome, settingsPath string) []
 		"--disable-slash-commands",
 		"--settings", settingsPath,
 	}
-	if req.Kind != "format_fix" && hasViewImageTool(normalizeTools(req.AllowedTools)) {
+	if allowInlineRead(req) {
 		if root := inlineMediaRoot(authHome); root != "" {
 			if err := os.MkdirAll(root, 0o700); err == nil {
 				a = append(a, "--add-dir", root)
@@ -1099,13 +1140,17 @@ func (d *Driver) handle(req brain.InvokeRequest, authHome string, inlineAllowed 
 				stop("tool_in_format_fix", brain.ErrInvalidOutput)
 				return
 			}
+			if req.Kind == "media_analysis" && su.ToolName != "view_file" {
+				stop("unallowed_media_tool", brain.ErrInvalidOutput)
+				return
+			}
 			if su.ToolName == "read_file" || su.ToolName == "view_file" {
 				target := extractReadFilePath(su.ToolInfo)
 				cleanTarget := ""
 				if filepath.IsAbs(target) {
 					cleanTarget = filepath.Clean(target)
 				}
-				if !hasViewImageTool(normalizeTools(req.AllowedTools)) || (!isAllowedOffloadMediaPath(authHome, target) && !inlineAllowed[cleanTarget]) {
+				if !allowInlineRead(req) || !inlineAllowed[cleanTarget] && (req.Kind == "media_analysis" || !isAllowedOffloadMediaPath(authHome, target)) {
 					stop("unallowed_read_file", brain.ErrInvalidOutput)
 					return
 				}

@@ -22,11 +22,19 @@ import (
 
 	"github.com/kissnab/claude_bridge/internal/core"
 	"github.com/kissnab/claude_bridge/internal/media/svg"
+	"github.com/kissnab/claude_bridge/internal/media/video"
 	"github.com/kissnab/claude_bridge/internal/store"
 )
 
 // Config 是下载、清理与看图的参数 [初始值，10 §3.1]。
 type Config struct {
+	FFmpegBin, FFprobeBin string
+	VideoMaxBytes         int64
+	VideoKeep             time.Duration
+	VideoMaxDiskMB        int
+	VideoDailyPerChat     int
+	VideoDailyGlobal      int
+
 	CacheDir    string
 	ResvgBin    string
 	FontsDir    string
@@ -44,6 +52,8 @@ type Config struct {
 // DefaultConfig 返回初始值。
 func DefaultConfig(dir string) Config {
 	return Config{
+		FFmpegBin: "ffmpeg", FFprobeBin: "ffprobe", VideoMaxBytes: video.MaxDownloadBytes, VideoKeep: video.VideoKeep,
+		VideoMaxDiskMB: video.MaxVideoDiskMB, VideoDailyPerChat: video.DailyPerChatLimit, VideoDailyGlobal: video.DailyGlobalLimit,
 		CacheDir: filepath.Join(filepath.Dir(dir), "media_cache"),
 		ResvgBin: "resvg", FontsDir: "/usr/share/fonts/opentype/noto",
 		Dir: dir, Workers: 2, Queue: 200, MaxBytes: 20 << 20, Timeout: 30 * time.Second,
@@ -94,6 +104,15 @@ func (j job) record(ctx context.Context, tx *store.Tx, state, reason, id string,
 
 // Service 下载、清理并向看图工具提供图片。实现 ingest.MediaSink。
 type Service struct {
+	analyzer     VideoAnalyzer // protected by clientMu
+	videoDlSem   chan struct{}
+	videoQuotaMu sync.Mutex
+	videoDay     string
+	videoChats   map[core.ChatKey]int
+	videoTotal   int
+	videoWork    sync.Map // sha256 -> completion channel
+	transcoder   *video.Transcoder
+
 	db        *store.DB
 	cfg       Config
 	clientMu  sync.RWMutex
@@ -124,7 +143,25 @@ func New(db *store.DB, cfg Config, clock core.Clock, log *slog.Logger) *Service 
 	if cfg.CacheDir == "" {
 		cfg.CacheDir = filepath.Join(filepath.Dir(cfg.Dir), "media_cache")
 	}
-	s := &Service{db: db, cfg: cfg, clock: clock, log: log.With("module", "10"), jobs: make(chan job, cfg.Queue)}
+	if cfg.VideoMaxBytes <= 0 || cfg.VideoMaxBytes > video.MaxDownloadBytes {
+		cfg.VideoMaxBytes = video.MaxDownloadBytes
+	}
+	if cfg.VideoKeep <= 0 {
+		cfg.VideoKeep = video.VideoKeep
+	}
+	if cfg.VideoMaxDiskMB <= 0 {
+		cfg.VideoMaxDiskMB = video.MaxVideoDiskMB
+	}
+	if cfg.VideoDailyPerChat <= 0 {
+		cfg.VideoDailyPerChat = video.DailyPerChatLimit
+	}
+	if cfg.VideoDailyGlobal <= 0 {
+		cfg.VideoDailyGlobal = video.DailyGlobalLimit
+	}
+	s := &Service{
+		videoDlSem: make(chan struct{}, 1),
+		transcoder: &video.Transcoder{FFmpegBin: cfg.FFmpegBin, CacheDir: filepath.Join(cfg.CacheDir, "video")},
+		db:         db, cfg: cfg, clock: clock, log: log.With("module", "10"), jobs: make(chan job, cfg.Queue)}
 	s.renderer = svg.NewRenderer(svg.Options{CacheDir: s.svgCacheDir(), ResvgBin: cfg.ResvgBin,
 		FontsDir: cfg.FontsDir, MaxEdge: cfg.MaxEdge})
 	s.SetHTTPClient(nil)
@@ -214,6 +251,21 @@ func (s *Service) save(ctx context.Context, j job) {
 	var d downloadedFile
 	var reason string
 	limit := s.cfg.MaxBytes
+	if kind == "video" {
+		limit = s.cfg.VideoMaxBytes
+		select {
+		case <-ctx.Done():
+			return
+		case s.videoDlSem <- struct{}{}:
+			defer func() { <-s.videoDlSem }()
+		}
+		if j.attachment != nil {
+			if ok, err := s.videoVisible(ctx, s.db, *j.attachment); err != nil || !ok {
+				s.fail(ctx, j, errNotAdmitted.Error())
+				return
+			}
+		}
+	}
 	if kind == "svg" {
 		limit = min(limit, svg.MaxBytes)
 	}
@@ -260,6 +312,13 @@ func (s *Service) save(ctx context.Context, j job) {
 			refused = true
 			os.Remove(tmp)
 			return j.record(ctx, tx, "failed", errNotAdmitted.Error(), "", now)
+		}
+		if kind == "video" && j.attachment != nil {
+			if visible, err := s.videoVisible(ctx, tx, *j.attachment); err != nil {
+				return err
+			} else if !visible {
+				return j.record(ctx, tx, "failed", errNotAdmitted.Error(), "", now)
+			}
 		}
 		med, found, err := store.Get[store.Media](ctx, tx, "sha256 = ?", sum)
 		if err != nil {
@@ -395,18 +454,32 @@ func setSegment(ctx context.Context, tx *store.Tx, seq int64, idx int, medID str
 // Path 返回一张图的文件路径（以后看图用）。
 func (s *Service) Path(m store.Media) string { return filepath.Join(s.cfg.Dir, m.SHA256+m.Ext) }
 
-// Cleanup 执行三步清理（10 §3.2、IMG-01）：
-// 1. 删除超过 1 小时的孤儿临时文件 .tmp-*；
-// 2. 删除超过 Keep 未再出现的图片（ttl_expired）及超出 MaxDiskMB 的最旧图片（evicted_disk_limit 至 90% 水位）；
-// 3. 持 publishMu 扫描并删除无数据库记录且超过 1 小时的孤儿原图文件。
-// 返回淘汰的媒体记录张数。
+// Cleanup 独立计算视频和其他媒体的保留期与磁盘水位。
 func (s *Service) Cleanup(ctx context.Context, now time.Time) (int, error) {
 	s.cleanupTempFiles(now)
-	evicted := 0
+	n, err := s.cleanupPool(ctx, now, false, s.cfg.Keep, s.cfg.MaxDiskMB)
+	if err != nil {
+		return n, err
+	}
+	v, err := s.cleanupPool(ctx, now, true, s.cfg.VideoKeep, s.cfg.VideoMaxDiskMB)
+	if err != nil {
+		return n + v, err
+	}
+	s.cleanupOrphanFiles(ctx, now)
+	s.cleanupSVGCache(ctx, now)
+	s.cleanupVideoCache(ctx, now)
+	return n + v, nil
+}
 
+func (s *Service) cleanupPool(ctx context.Context, now time.Time, videos bool, keep time.Duration, diskMB int) (int, error) {
+	filter := "kind <> 'video'"
+	if videos {
+		filter = "kind = 'video'"
+	}
+	evicted := 0
 	// 1. TTL 过期清理
-	cutoff := now.Add(-s.cfg.Keep)
-	old, err := store.List[store.Media](ctx, s.db, "last_seen_at", 0, "last_seen_at < ?", store.Ms(cutoff))
+	cutoff := now.Add(-keep)
+	old, err := store.List[store.Media](ctx, s.db, "last_seen_at", 0, filter+" AND last_seen_at < ?", store.Ms(cutoff))
 	if err != nil {
 		return 0, err
 	}
@@ -418,7 +491,7 @@ func (s *Service) Cleanup(ctx context.Context, now time.Time) (int, error) {
 			s.beforeEvict(cand.ID)
 		}
 		ok, err := s.evictOne(ctx, cand.ID, func(cur store.Media) bool {
-			return cur.LastSeenAt.Before(cutoff)
+			return (cur.Kind == "video") == videos && cur.LastSeenAt.Before(cutoff)
 		}, "ttl_expired")
 		if err != nil {
 			return evicted, err
@@ -429,14 +502,14 @@ func (s *Service) Cleanup(ctx context.Context, now time.Time) (int, error) {
 	}
 
 	// 2. 容量 LRU 淘汰（周期性软上限：超过 MaxDiskMB 时压回至 90% 水位线）
-	if s.cfg.MaxDiskMB > 0 {
-		limit := int64(s.cfg.MaxDiskMB) << 20
+	if diskMB > 0 {
+		limit := int64(diskMB) << 20
 		target := limit * 9 / 10
 		for {
 			if ctx.Err() != nil {
 				return evicted, ctx.Err()
 			}
-			all, err := store.List[store.Media](ctx, s.db, "last_seen_at ASC, created_at ASC", 0, "")
+			all, err := store.List[store.Media](ctx, s.db, "last_seen_at ASC, created_at ASC", 0, filter)
 			if err != nil {
 				return evicted, err
 			}
@@ -460,7 +533,7 @@ func (s *Service) Cleanup(ctx context.Context, now time.Time) (int, error) {
 				}
 				snapLastSeen := cand.LastSeenAt
 				ok, err := s.evictOne(ctx, cand.ID, func(cur store.Media) bool {
-					return !cur.LastSeenAt.After(snapLastSeen)
+					return (cur.Kind == "video") == videos && !cur.LastSeenAt.After(snapLastSeen)
 				}, "evicted_disk_limit")
 				if err != nil {
 					return evicted, err
@@ -477,9 +550,6 @@ func (s *Service) Cleanup(ctx context.Context, now time.Time) (int, error) {
 		}
 	}
 
-	// 3. 孤儿原图扫描（IMG-01 复核：目录枚举在锁外，年龄复查 + DB 确认 + 删除在 publishMu 锁内）
-	s.cleanupOrphanFiles(ctx, now)
-	s.cleanupSVGCache(ctx, now)
 	return evicted, nil
 }
 
@@ -488,7 +558,7 @@ func (s *Service) evictOne(ctx context.Context, medID string, stillEligible func
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 
-	var path, sum string
+	var path, sum, videoSum string
 	removed := false
 	err := s.db.Write(ctx, func(tx *store.Tx) error {
 		cur, found, err := store.Get[store.Media](ctx, tx, "med_id = ?", medID)
@@ -508,6 +578,16 @@ func (s *Service) evictOne(ctx context.Context, medID string, stillEligible func
 			return err
 		}
 		path = s.Path(cur)
+		if _, err := store.Delete[store.MediaProbe](ctx, tx, "med_id = ?", cur.ID); err != nil {
+			return err
+		}
+		// media.sha256 is unique, so the deleted row was its last owner.
+		if _, err := store.Delete[store.MediaSummary](ctx, tx, "sha256 = ?", cur.SHA256); err != nil {
+			return err
+		}
+		if cur.Kind == "video" {
+			videoSum = cur.SHA256
+		}
 		if cur.Kind == "svg" {
 			sum = cur.SHA256
 		}
@@ -520,6 +600,9 @@ func (s *Service) evictOne(ctx context.Context, medID string, stillEligible func
 	// 事务已提交：再删文件；若删文件失败只记日志，后续由孤儿原图扫描回收，不留悬挂 saved 引用
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		s.log.Error("删除已淘汰图片文件失败", "med", medID, "path", filepath.Base(path), "err", err)
+	}
+	if videoSum != "" {
+		s.removeVideoCache(videoSum)
 	}
 	if sum != "" {
 		s.removeSVGCache(sum)
